@@ -127,6 +127,25 @@ function prepareRuntimeGoogleCredentials(): void {
 prepareRuntimeGoogleCredentials();
 const serviceAccountCredential = loadServiceAccountCredential();
 
+function authRevocationCheckEnabled(): boolean {
+  if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) return true;
+  const raw = process.env.GOOGLE_CREDENTIALS_JSON?.trim();
+  if (!raw) return true;
+  try {
+    const parsed = JSON.parse(raw) as { type?: unknown };
+    return parsed.type === 'service_account';
+  } catch {
+    return true;
+  }
+}
+
+const AUTH_REVOCATION_CHECK = authRevocationCheckEnabled();
+if (!AUTH_REVOCATION_CHECK && process.env.NODE_ENV === 'production') {
+  console.warn(
+    '[tg-startup-warning] Firebase Auth token revocation checks are disabled because GOOGLE_CREDENTIALS_JSON uses authorized-user credentials; use a service account to enable checkRevoked.',
+  );
+}
+
 const adminApp = isValidProject
   ? getApps().length > 0
     ? getApp()
@@ -474,8 +493,10 @@ async function resolveCaller(req: Request): Promise<{
     };
   }
   try {
-    // checkRevoked=true rejects tokens from disabled/revoked sessions.
-    const decoded = await getAuth(adminApp).verifyIdToken(token, true);
+    // checkRevoked uses the Admin Auth API and is enabled when a service
+    // account is configured; authorized-user credentials fall back to JWT
+    // verification only because they cannot call accounts:lookup.
+    const decoded = await getAuth(adminApp).verifyIdToken(token, AUTH_REVOCATION_CHECK);
     return {
       authenticated: true,
       uid: decoded.uid,
