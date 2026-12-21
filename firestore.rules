@@ -87,8 +87,9 @@ service cloud.firestore {
     }
 
     function isValidTenant(data) {
-      return data.keys().hasAll(['id', 'name', 'slug', 'ownerId', 'plan', 'isDemo', 'retentionDays', 'aiEnabled', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'name', 'slug', 'ownerId', 'plan', 'isDemo', 'retentionDays', 'aiEnabled', 'createdAt', 'updatedAt']) &&
+      return         data.keys().hasAll(['id', 'name', 'slug', 'ownerId', 'plan', 'isDemo', 'retentionDays', 'aiEnabled', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'slug', 'ownerId', 'plan', 'inheritedFromTenantId', 'isDemo', 'retentionDays', 'aiEnabled', 'createdAt', 'updatedAt']) &&
+        (!('inheritedFromTenantId' in data) || isValidId(data.inheritedFromTenantId)) &&
         isValidId(data.id) &&
         data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
         data.slug is string && data.slug.size() >= 2 && data.slug.size() <= 80 && data.slug.matches('^[a-z0-9_\\-]+$') &&

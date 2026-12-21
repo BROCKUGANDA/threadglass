@@ -263,11 +263,20 @@ export async function updateTenantBillingState(
   return next;
 }
 
-async function updateTenantPlan(db: Firestore, tenantId: string, plan: TenantPlan): Promise<void> {
+export async function updateTenantPlan(db: Firestore, tenantId: string, plan: TenantPlan): Promise<void> {
   await db.collection('tenants').doc(tenantId).set(
     { plan, updatedAt: FieldValue.serverTimestamp() },
     { merge: true },
   );
+  const inherited = await db
+    .collection('tenants')
+    .where('inheritedFromTenantId', '==', tenantId)
+    .limit(50)
+    .get();
+  for (const child of inherited.docs) {
+    await child.ref.set({ plan, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    await updateTenantBillingState(db, child.id, { plan });
+  }
 }
 
 /**

@@ -52,6 +52,7 @@ import {
   saveBillingTransaction,
   saveUsageSnapshot,
   updateTenantBillingState,
+  updateTenantPlan,
   verifyPaystackTransaction,
 } from './server/billing.ts';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
@@ -2098,11 +2099,16 @@ Analyst question: ${safeQuery}`;
       const ownedSnap = await db.collection('tenants').where('ownerId', '==', caller.uid).limit(50).get();
       const planRank: Record<TenantPlan, number> = { foundation: 0, professional: 1, enterprise: 2 };
       let inheritedPlan: TenantPlan = DEFAULT_NEW_TENANT_PLAN;
+      let inheritedSourceTenantId: string | null = null;
       if (!caller.platformAdmin) {
         for (const ownedDoc of ownedSnap.docs) {
           const ownedContext = await getTenantBillingContext(ownedDoc.id).catch(() => null);
           const candidate = ownedContext?.effectivePlan ?? normalizeStoredPlan(ownedDoc.data()?.plan);
-          if (planRank[candidate] > planRank[inheritedPlan]) inheritedPlan = candidate;
+          if (planRank[candidate] > planRank[inheritedPlan]) {
+            inheritedPlan = candidate;
+            inheritedSourceTenantId =
+              candidate === 'foundation' ? null : ownedDoc.id;
+          }
         }
       }
       const plan = caller.platformAdmin && parsed.data.plan ? parsed.data.plan : inheritedPlan;
@@ -2127,6 +2133,7 @@ Analyst question: ${safeQuery}`;
         slug,
         ownerId: caller.uid,
         plan,
+        ...(inheritedSourceTenantId ? { inheritedFromTenantId: inheritedSourceTenantId } : {}),
         isDemo: true,
         retentionDays: getDefaultRetentionDays(plan),
         aiEnabled: entitlements.aiAnalyst,
@@ -2207,7 +2214,7 @@ Analyst question: ${safeQuery}`;
       const ref = db.collection('tenants').doc(tenantId);
       const snap = await ref.get();
       if (!snap.exists) return res.status(404).json({ error: 'Tenant not found' });
-      await ref.update({ plan: parsed.data.plan, updatedAt: FieldValue.serverTimestamp() });
+      await updateTenantPlan(db, tenantId, parsed.data.plan);
       const billing = await getTenantBillingState(db, tenantId);
       await db.collection('tenants').doc(tenantId).collection('billing').doc('state').set(
         {
@@ -3038,10 +3045,7 @@ Analyst question: ${safeQuery}`;
           cancelAtPeriodEnd: false,
           canceledAt: nowIso,
         });
-        await db.collection('tenants').doc(parsed.data.tenantId).set(
-          { plan: 'foundation', updatedAt: FieldValue.serverTimestamp() },
-          { merge: true },
-        );
+        await updateTenantPlan(db, parsed.data.tenantId, 'foundation');
         await appendBillingEvent(db, {
           tenantId: parsed.data.tenantId,
           type: 'subscription.canceled',
