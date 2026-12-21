@@ -75,3 +75,9 @@ Exit codes: `0` (all pass), `1` (rule failure or inconclusive evidence), `2` (va
 - Deploy Firestore rules to the named database: `firebase deploy --only firestore:rules` (configured in `firebase.json`).
 - Set `GEMINI_API_KEY` to enable the AI Security Analyst; configure `RESEND_API_KEY` + `EMAIL_TO` for security notifications.
 - Verify `/api/v1/health`, `/robots.txt`, `/sitemap.xml`, `/llms.txt` and `/og-image.png` after deploy.
+
+## Tests
+
+- `npm test` — engine, server helpers and static rules tests (87+)
+- `npm run test:rules` — Firestore Emulator rule suite (`tests/firestore.rules.emu.mjs`, requires Java + Firebase CLI)
+- `npm run test:all` — lint + unit tests + emulator rule suite

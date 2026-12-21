@@ -1,5 +1,13 @@
 import { createHash } from 'node:crypto';
+import type { Firestore } from 'firebase-admin/firestore';
 import { parsePositiveIntEnv } from './httpSecurity.ts';
+
+let sharedEmailDb: Firestore | null = null;
+
+/** Enables the multi-instance Firestore-backed email queue when Admin is configured. */
+export function configureSharedEmailQueue(db: Firestore | null): void {
+  sharedEmailDb = db;
+}
 
 export type EmailEventType =
   | 'integration_import'
@@ -159,7 +167,110 @@ export function createEmailNotifier(): EmailNotifier {
     }
   }
 
+  async function reserveSharedSend(db: Firestore, now: number): Promise<boolean> {
+    const ref = db.collection('emailState').doc('budget');
+    return db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const data = snap.exists ? snap.data() : undefined;
+      let windowStart = typeof data?.windowStart === 'number' ? data.windowStart : 0;
+      let count = typeof data?.count === 'number' ? data.count : 0;
+      if (now - windowStart >= 3_600_000) {
+        windowStart = now;
+        count = 0;
+      }
+      if (count >= maxPerHour) return false;
+      count += 1;
+      tx.set(ref, { windowStart, count, updatedAt: now });
+      return true;
+    });
+  }
+
+  async function sharedFlushOnce() {
+    const db = sharedEmailDb;
+    const result = { attempted: 0, sent: 0, failed: 0, skipped: 0 };
+    if (!db || flushing) return result;
+    flushing = true;
+    try {
+      const reason = misconfiguredReason();
+      const controlSnap = await db.collection('emailState').doc('control').get();
+      const sharedPaused = paused || controlSnap.data()?.paused === true;
+      if (sharedPaused) {
+        const pending = await db.collection('emailEvents').where('status', '==', 'pending').limit(50).get();
+        result.skipped = pending.size;
+        return result;
+      }
+      const pendingSnap = await db
+        .collection('emailEvents')
+        .where('status', '==', 'pending')
+        .limit(25)
+        .get();
+      const docs = pendingSnap.docs
+        .slice()
+        .sort((a, b) => Number(a.data().createdAtMs ?? 0) - Number(b.data().createdAtMs ?? 0))
+        .slice(0, batchCap);
+      for (const docSnap of docs) {
+        const ref = docSnap.ref;
+        const eventId = docSnap.id;
+        if (reason) {
+          await ref.update({ lastError: reason, lastAttemptAt: isoNow() });
+          result.skipped += 1;
+          continue;
+        }
+        if (!(await reserveSharedSend(db, Date.now()))) {
+          result.skipped += docs.length - result.attempted;
+          break;
+        }
+        const current = await ref.get();
+        const data = current.data();
+        if (!current.exists || data?.status !== 'pending') continue;
+        const attempts = Number(data.attempts ?? 0) + 1;
+        const event: EmailEvent = {
+          id: eventId,
+          type: (data.type ?? 'admin_action') as EmailEventType,
+          createdAt: String(data.createdAt ?? isoNow()),
+          summary: String(data.summary ?? ''),
+          recipient: typeof data.recipient === 'string' ? data.recipient : null,
+          status: 'pending',
+          attempts,
+          lastError: null,
+          lastAttemptAt: isoNow(),
+          sentAt: null,
+        };
+        await ref.update({ status: 'sending', attempts, lastAttemptAt: event.lastAttemptAt });
+        result.attempted += 1;
+        const ok = await sendOne(event);
+        if (ok) {
+          const sentAt = isoNow();
+          await ref.update({
+            status: 'sent',
+            attempts,
+            sentAt,
+            lastSendAt: sentAt,
+            lastError: null,
+          });
+          lastSendAt = sentAt;
+          lastSendOk = true;
+          result.sent += 1;
+        } else {
+          const failedFinal = attempts >= maxAttempts;
+          await ref.update({
+            status: failedFinal ? 'failed' : 'pending',
+            attempts,
+            lastError: event.lastError,
+            sentAt: null,
+          });
+          if (failedFinal) result.failed += 1;
+          else result.skipped += 1;
+        }
+      }
+      return result;
+    } finally {
+      flushing = false;
+    }
+  }
+
   async function flushOnce() {
+    if (sharedEmailDb) return sharedFlushOnce();
     let attempted = 0;
     let sent = 0;
     let failed = 0;
@@ -241,6 +352,14 @@ export function createEmailNotifier(): EmailNotifier {
       };
       events.push(event);
       if (events.length > 500) events.splice(0, events.length - 500);
+      if (sharedEmailDb) {
+        // Multi-instance queue: persist the event so any instance can deliver it.
+        void sharedEmailDb
+          .collection('emailEvents')
+          .doc(event.id)
+          .set({ ...event, createdAtMs: Date.now() })
+          .catch((err) => console.warn('[tg-email-queue-write]', err instanceof Error ? err.message : String(err)));
+      }
       return event;
     },
     start() {
@@ -262,6 +381,19 @@ export function createEmailNotifier(): EmailNotifier {
       return flushOnce();
     },
     async resend(eventIds) {
+      if (sharedEmailDb) {
+        const snap = await sharedEmailDb.collection('emailEvents').limit(100).get();
+        const queued: string[] = [];
+        for (const docSnap of snap.docs) {
+          const data = docSnap.data();
+          if (data.status !== 'failed' && data.status !== 'pending' && data.status !== 'sending') continue;
+          if (eventIds && eventIds.length > 0 && !eventIds.includes(docSnap.id)) continue;
+          await docSnap.ref.update({ status: 'pending', attempts: 0, lastError: null });
+          queued.push(docSnap.id);
+        }
+        const outcome = await flushOnce();
+        return { queued, attempted: outcome.attempted, paused };
+      }
       const targets = events.filter(
         (e) =>
           (e.status === 'failed' || e.status === 'pending') &&
@@ -277,10 +409,16 @@ export function createEmailNotifier(): EmailNotifier {
     },
     pause() {
       paused = true;
+      if (sharedEmailDb) {
+        void sharedEmailDb.collection('emailState').doc('control').set({ paused: true }, { merge: true }).catch(() => undefined);
+      }
       return true;
     },
     resume() {
       paused = false;
+      if (sharedEmailDb) {
+        void sharedEmailDb.collection('emailState').doc('control').set({ paused: false }, { merge: true }).catch(() => undefined);
+      }
       return true;
     },
     status() {

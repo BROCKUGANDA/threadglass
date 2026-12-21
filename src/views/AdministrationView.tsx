@@ -16,6 +16,7 @@ import {
   useWorkspace,
 } from '../context/WorkspaceContext';
 import { browserStorage, resetPersistedWorkspace } from '../engine/persistence';
+import { getPlanEntitlements } from '../engine/plans';
 import { TenantWorkspace } from '../engine/types';
 
 export const AdministrationView: React.FC = () => {
@@ -40,6 +41,7 @@ export const AdministrationView: React.FC = () => {
     hasPermission,
   } = useWorkspace();
   const canManageSettings = hasPermission('manage_members');
+  const planEntitlements = getPlanEntitlements(activeTenant.plan);
 
   const handleResetLocalState = () => {
     if (
@@ -330,10 +332,18 @@ export const AdministrationView: React.FC = () => {
           <div className="rounded-lg border border-[#293638] bg-[#0B1012] p-4 space-y-1">
             <div className="font-medium text-[#E9E7DF]">Active Plan Tier</div>
             <div className="font-mono text-[#E99A65] uppercase">
-              {activeTenant.plan}
+              {planEntitlements.label}
+            </div>
+            <div className="text-[11px] text-[#A3B1AC] leading-relaxed">
+              {planEntitlements.maxIdentities.toLocaleString()} identities ·{' '}
+              {planEntitlements.maxPathSpecRules} PathSpec rules · {planEntitlements.maxMembers} members ·{' '}
+              AI Analyst {planEntitlements.aiAnalyst ? 'enabled' : 'unavailable'}
             </div>
             <div className="text-[11px] text-[#A3B1AC]">
               {auditLogs.length} audit events recorded in active chain
+            </div>
+            <div className="text-[10px] text-[#A3B1AC]/80">
+              Plan upgrades are provisioned by AI AZIMARA platform admins.
             </div>
           </div>
         </div>

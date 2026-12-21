@@ -1,3 +1,5 @@
+import type { TenantPlan } from './plans';
+
 export type IdentityCategory =
   | 'human'
   | 'privileged'
@@ -303,7 +305,7 @@ export interface TenantWorkspace {
   id: string;
   name: string;
   slug: string;
-  plan: 'foundation' | 'professional' | 'enterprise';
+  plan: TenantPlan;
   isDemo: boolean;
   retentionDays: number;
   aiEnabled: boolean;

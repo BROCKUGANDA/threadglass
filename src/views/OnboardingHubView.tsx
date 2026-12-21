@@ -68,14 +68,14 @@ export const OnboardingHubView: React.FC = () => {
     return onboardingChecklist.filter((s) => s.category === categoryFilter);
   }, [onboardingChecklist, categoryFilter]);
 
-  const handleInviteSubmit = (e: React.FormEvent) => {
+  const handleInviteSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const check = validateTeamInviteEmail(inviteEmail);
     if (!check.valid) {
       setInviteError(check.error);
       return;
     }
-    const res = inviteTeamMember(inviteEmail, inviteRole);
+    const res = await inviteTeamMember(inviteEmail, inviteRole);
     if (!res.ok) {
       setInviteError(res.message);
       return;
@@ -85,9 +85,12 @@ export const OnboardingHubView: React.FC = () => {
   };
 
   const copyShareableLink = (id: string, email: string) => {
+    const record = teamInvites.find((invite) => invite.id === id);
     const origin =
-      typeof window !== 'undefined' ? window.location.origin : 'https://threadglass.app';
-    const url = `${origin}/?autostart=1&tenant=${encodeURIComponent(activeTenant.slug)}&invite=${encodeURIComponent(email)}`;
+      typeof window !== 'undefined' ? window.location.origin : 'https://threadglass.aiazimara.com';
+    const url =
+      record?.inviteUrl ??
+      `${origin}/?tenant=${encodeURIComponent(activeTenant.slug)}&invite=${encodeURIComponent(email)}`;
     navigator.clipboard?.writeText(url).catch(() => {});
     setCopiedInviteId(id);
     window.setTimeout(() => {

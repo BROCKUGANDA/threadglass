@@ -1,5 +1,6 @@
 import { User } from 'firebase/auth';
 import {
+  auth,
   collection,
   db,
   doc,
@@ -13,7 +14,6 @@ import {
   setDoc,
   updateDoc,
   where,
-  writeBatch,
 } from './client';
 import {
   AuditEvent,
@@ -36,176 +36,78 @@ export interface CloudWorkspaceSnapshot {
   auditLogs: AuditEvent[];
 }
 
+async function apiRequest<T>(
+  path: string,
+  options: RequestInit = {},
+): Promise<T> {
+  const currentUser = auth?.currentUser;
+  if (!currentUser) throw new Error('Sign-in is required for cloud workspace operations.');
+  const token = await currentUser.getIdToken();
+  const response = await fetch(path, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+      ...(options.headers ?? {}),
+    },
+  });
+  const data = (await response.json().catch(() => ({}))) as T & {
+    error?: string;
+    code?: string;
+    details?: unknown;
+  };
+  if (!response.ok) {
+    const detail = Array.isArray((data as { details?: unknown }).details)
+      ? (data as { details: unknown[] }).details.map(String).join('; ')
+      : '';
+    throw Object.assign(
+      new Error(detail || data.error || `Cloud request failed (${response.status}).`),
+      { status: response.status, code: data.code },
+    );
+  }
+  return data;
+}
+
 export async function bootstrapUserAndDefaultTenant(
-  user: User,
+  _user: User,
   orgName = 'NORTHSTAR INDUSTRIES',
 ): Promise<TenantWorkspace | null> {
-  if (!db) return null;
-  const uid = user.uid;
-  const tenantId = `org-${uid.slice(0, 10)}-northstar`.replace(/[^a-zA-Z0-9_-]/g, '');
-  const slug = tenantId.toLowerCase();
-
   try {
-    // Updates must preserve immutable createdAt; only include it on create.
-    const userRef = doc(db, 'users', uid);
-    const existingUser = await getDoc(userRef);
-    const batch = writeBatch(db);
-    if (existingUser.exists()) {
-      batch.set(
-        userRef,
-        {
-          displayName: (user.displayName || 'Security Operator').slice(0, 100),
-          activeTenantId: tenantId,
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true },
-      );
-    } else {
-      batch.set(userRef, {
-        uid,
-        displayName: (user.displayName || 'Security Operator').slice(0, 100),
-        activeTenantId: tenantId,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    if (user.email) {
-      const privRef = doc(db, 'users', uid, 'private', 'profile');
-      batch.set(
-        privRef,
-        {
-          uid,
-          email: user.email.slice(0, 200),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true },
-      );
-    }
-
-    const tenantRef = doc(db, 'tenants', tenantId);
-    batch.set(tenantRef, {
-      id: tenantId,
-      name: orgName.slice(0, 120),
-      slug,
-      ownerId: uid,
-      plan: 'enterprise',
-      isDemo: true,
-      retentionDays: 365,
-      aiEnabled: true,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+    const data = await apiRequest<{ tenant: TenantWorkspace }>('/api/v1/tenants', {
+      method: 'POST',
+      body: JSON.stringify({ name: orgName.slice(0, 120) }),
     });
-
-    const memberRef = doc(db, 'tenants', tenantId, 'members', uid);
-    batch.set(memberRef, {
-      uid,
-      tenantId,
-      role: 'owner',
-      displayName: (user.displayName || 'Workspace Owner').slice(0, 100),
-      status: 'active',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    await batch.commit();
-
-    return {
-      id: tenantId,
-      name: orgName,
-      slug,
-      plan: 'enterprise',
-      isDemo: true,
-      retentionDays: 365,
-      aiEnabled: true,
-      lastSyncAt: new Date().toISOString(),
-      snapshotId: `snap-${Date.now().toString(36)}`,
-    };
+    return data.tenant;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `tenants/${tenantId}`);
+    if ((error as { status?: number }).status === 403) return null;
+    throw error;
   }
 }
 
 export async function createCustomTenant(
-  user: User,
+  _user: User,
   orgName: string,
   plan: TenantWorkspace['plan'],
 ): Promise<TenantWorkspace | null> {
-  if (!db) return null;
-  const uid = user.uid;
-  const rawSlug = orgName
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '')
-    .slice(0, 28);
-  const cleanSlug = rawSlug.length >= 2 ? rawSlug : `org-${rawSlug || 'workspace'}`;
-  const tenantId = `t-${cleanSlug}-${Date.now().toString(36)}`;
-
   try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'tenants', tenantId), {
-      id: tenantId,
-      name: orgName.slice(0, 120),
-      slug: cleanSlug,
-      ownerId: uid,
-      plan,
-      isDemo: true,
-      retentionDays: 365,
-      aiEnabled: true,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+    const data = await apiRequest<{ tenant: TenantWorkspace }>('/api/v1/tenants', {
+      method: 'POST',
+      body: JSON.stringify({ name: orgName.slice(0, 120), plan }),
     });
-    batch.set(doc(db, 'tenants', tenantId, 'members', uid), {
-      uid,
-      tenantId,
-      role: 'owner',
-      displayName: (user.displayName || 'Workspace Owner').slice(0, 100),
-      status: 'active',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
-    return {
-      id: tenantId,
-      name: orgName,
-      slug: cleanSlug,
-      plan,
-      isDemo: true,
-      retentionDays: 365,
-      aiEnabled: true,
-      lastSyncAt: new Date().toISOString(),
-      snapshotId: `snap-${Date.now().toString(36)}`,
-    };
+    return data.tenant;
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `tenants/${tenantId}`);
+    if ((error as { status?: number }).status === 403) throw error;
+    throw error;
   }
 }
 
-export async function loadUserTenants(uid: string): Promise<TenantWorkspace[]> {
-  if (!db) return [];
+export async function loadUserTenants(_uid: string): Promise<TenantWorkspace[]> {
   try {
-    const q = query(
-      collection(db, 'tenants'),
-      where('ownerId', '==', uid),
-      limit(10),
-    );
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: data.id,
-        name: data.name,
-        slug: data.slug,
-        plan: data.plan || 'enterprise',
-        isDemo: Boolean(data.isDemo),
-        retentionDays: Number(data.retentionDays || 365),
-        aiEnabled: Boolean(data.aiEnabled ?? true),
-        lastSyncAt: new Date().toISOString(),
-        snapshotId: 'snap-cloud',
-      };
-    });
+    const data = await apiRequest<{ tenants: TenantWorkspace[] }>('/api/v1/me/tenants');
+    return Array.isArray(data.tenants) ? data.tenants : [];
   } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, 'tenants');
+    console.warn('[tg-cloud-tenants]', error instanceof Error ? error.message : String(error));
+    return [];
   }
 }
 
@@ -325,93 +227,27 @@ function timestampMillis(value: unknown): number {
   return 0;
 }
 
-function latestChainHash(docs: Array<Record<string, unknown>>): string {
-  if (docs.length === 0) return 'GENESIS';
-  const latest = docs
-    .slice()
-    .sort((a, b) => timestampMillis(b.createdAt) - timestampMillis(a.createdAt))[0];
-  const hash = latest?.hash;
-  return typeof hash === 'string' && hash.length > 0 ? hash : 'GENESIS';
-}
-
-async function getLatestChainHash(
-  tenantId: string,
-  subcollection: 'auditLogs' | 'evidence',
-): Promise<string> {
-  if (!db) return 'GENESIS';
-  try {
-    // Rules require every list query to filter on tenantId.
-    const snap = await getDocs(
-      query(
-        collection(db, 'tenants', tenantId, subcollection),
-        where('tenantId', '==', tenantId),
-      ),
-    );
-    return latestChainHash(snap.docs.map((d) => d.data() as Record<string, unknown>));
-  } catch (error) {
-    console.warn('[tg-cloud-chain-read]', subcollection, error instanceof Error ? error.message : String(error));
-    return 'GENESIS';
-  }
-}
-
 export async function appendAuditAndEvidenceToCloud(
   tenantId: string,
-  uid: string,
-  role: TenantRole,
+  _uid: string,
+  _role: TenantRole,
   action: string,
   targetType: string,
   targetId: string,
   summary: string,
   category: EvidenceRecord['category'] = 'remediation',
 ): Promise<void> {
-  const firestore = db;
-  if (!firestore) return;
-  const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  const logId = `log-${suffix}`;
-  const evId = `ev-${suffix}`;
-  try {
-    const [auditPrevHash, evidencePrevHash] = await Promise.all([
-      getLatestChainHash(tenantId, 'auditLogs'),
-      getLatestChainHash(tenantId, 'evidence'),
-    ]);
-    const auditAction = `${role}:${action}`.slice(0, 120);
-    const auditHash = computeTamperEvidentHash(
-      `audit|${tenantId}|${uid}|${auditAction}|${targetType}|${targetId}|${summary}`,
-      auditPrevHash,
-    );
-    const evidenceHash = computeTamperEvidentHash(
-      `evidence|${tenantId}|${uid}|${targetType}|${targetId}|${summary}`,
-      evidencePrevHash,
-    );
-    const batch = writeBatch(firestore);
-    batch.set(doc(firestore, 'tenants', tenantId, 'auditLogs', logId), {
-      id: logId,
+  await apiRequest('/api/v1/audit/append', {
+    method: 'POST',
+    body: JSON.stringify({
       tenantId,
-      actorUid: uid,
-      action: auditAction,
-      targetType: targetType.slice(0, 80),
-      targetId: targetId.slice(0, 128),
-      hash: auditHash,
-      prevHash: auditPrevHash,
-      createdAt: serverTimestamp(),
-    });
-    batch.set(doc(firestore, 'tenants', tenantId, 'evidence', evId), {
-      id: evId,
-      tenantId,
+      action,
+      targetType,
+      targetId,
+      summary,
       category,
-      sourceSystem: 'THREADGLASS Workspace',
-      summary: summary.slice(0, 1000),
-      confidence: 'simulated',
-      hash: evidenceHash,
-      prevHash: evidencePrevHash,
-      relatedEntityId: targetId.slice(0, 128),
-      createdBy: uid,
-      createdAt: serverTimestamp(),
-    });
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `tenants/${tenantId}/auditLogs/${logId}`);
-  }
+    }),
+  });
 }
 
 export interface RemediationCloudTransition {
@@ -640,4 +476,76 @@ export async function loadTenantCloudWorkspace(
     });
 
   return { rules, simulations, remediations, evidence, auditLogs };
+}
+
+export interface CloudInviteRecord {
+  id: string;
+  email: string;
+  role: TenantRole;
+  status: 'pending' | 'accepted';
+  invitedAt: string;
+  expiresAt?: string;
+  tenantId: string;
+  inviteUrl?: string;
+}
+
+export async function createInviteInCloud(
+  tenantId: string,
+  email: string,
+  role: TenantRole,
+): Promise<CloudInviteRecord> {
+  const data = await apiRequest<{
+    invite: { id: string; email: string; role: TenantRole; status: 'pending'; invitedAt: string; expiresAt: string };
+    inviteUrl: string;
+  }>(`/api/v1/tenants/${encodeURIComponent(tenantId)}/invites`, {
+    method: 'POST',
+    body: JSON.stringify({ email, role }),
+  });
+  return {
+    ...data.invite,
+    tenantId,
+    inviteUrl: data.inviteUrl,
+  };
+}
+
+export async function listInvitesInCloud(tenantId: string): Promise<CloudInviteRecord[]> {
+  try {
+    const data = await apiRequest<{ invites: Omit<CloudInviteRecord, 'tenantId'>[] }>(
+      `/api/v1/tenants/${encodeURIComponent(tenantId)}/invites`,
+    );
+    return (data.invites ?? []).map((invite) => ({ ...invite, tenantId }));
+  } catch {
+    return [];
+  }
+}
+
+export async function revokeInviteInCloud(tenantId: string, inviteId: string): Promise<void> {
+  await apiRequest(
+    `/api/v1/tenants/${encodeURIComponent(tenantId)}/invites/${encodeURIComponent(inviteId)}/revoke`,
+    { method: 'POST', body: '{}' },
+  );
+}
+
+export interface InviteAcceptanceResult {
+  accepted: boolean;
+  tenantId: string;
+  role: TenantRole;
+  tenant?: TenantWorkspace;
+}
+
+export async function acceptInviteToken(token: string): Promise<InviteAcceptanceResult> {
+  return apiRequest<InviteAcceptanceResult>('/api/v1/invites/accept', {
+    method: 'POST',
+    body: JSON.stringify({ token }),
+  });
+}
+
+export async function updateTenantPlanAsAdmin(
+  tenantId: string,
+  plan: TenantWorkspace['plan'],
+): Promise<void> {
+  await apiRequest(`/api/v1/tenants/${encodeURIComponent(tenantId)}/plan`, {
+    method: 'POST',
+    body: JSON.stringify({ plan }),
+  });
 }

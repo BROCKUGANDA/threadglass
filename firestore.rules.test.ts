@@ -8,9 +8,10 @@ test('Firestore rules enforce global default-deny safety net', () => {
   assert.match(rules, /match \/{document=\*\*} \{\s*allow read, write: if false;/);
 });
 
-test('Firestore rules contain no hardcoded personal admin emails and protect owner role', () => {
+test('Firestore rules contain no hardcoded personal admin emails and keep memberships server-only', () => {
   assert.doesNotMatch(rules, /request\.auth\.token\.email\s*==/);
-  assert.match(rules, /existing\(\)\.role != 'owner' && incoming\(\)\.role != 'owner'/);
+  assert.match(rules, /match \/members\/\{memberId\}[\s\S]*allow create, update, delete: if false;/);
+  assert.match(rules, /Tenant creation, plan assignment and membership provisioning are[\s\S]*allow create: if false;/);
 });
 
 test('Firestore rules harden remediation transitions and prohibit self-approval', () => {
@@ -32,14 +33,14 @@ test('Firestore rules enforce verified email, strict key checks, and PII isolati
   assert.match(rules, /request\.auth\.uid != existing\(\)\.proposedBy/);
 });
 
-test('Firestore rules enforce append-only evidence and auditLogs', () => {
-  assert.match(rules, /match \/evidence\/\{evId\}[\s\S]*allow update, delete: if false;/);
-  assert.match(rules, /match \/auditLogs\/\{logId\}[\s\S]*allow update, delete: if false;/);
+test('Firestore rules enforce server-only evidence and auditLogs', () => {
+  assert.match(rules, /match \/evidence\/\{evId\}[\s\S]*allow create, update, delete: if false;/);
+  assert.match(rules, /match \/auditLogs\/\{logId\}[\s\S]*allow create, update, delete: if false;/);
+  assert.match(rules, /match \/chainHeads\/\{headId\}[\s\S]*allow read, write: if false;/);
 });
 
 test('Firestore rules block CISO owner creation and owner revocation', () => {
-  assert.match(rules, /incoming\(\)\.role != 'owner' \|\| tenantRole\(tenantId\) == 'owner'/);
-  assert.match(rules, /existing\(\)\.role != 'owner' \|\| isAdmin\(\) \|\| request\.auth\.uid == existing\(\)\.uid/);
+  assert.match(rules, /Membership provisioning, role changes and revocation go through the/);
   assert.ok(
     !/isTenantEditor\(tenantId\)[\s\S]{0,200}integration_admin/.test(rules),
     'integration_admin must not be granted editor writes',
@@ -51,9 +52,12 @@ test('Firestore rules allow remediation apply/verify/rollback transitions', () =
   assert.match(rules, /existing\(\)\.status in \['applied_sim', 'verified'\] &&[\s\S]*incoming\(\)\.status == 'rolled_back'/);
 });
 
-test('Cloud sync queries filter by tenantId and persist remediation transitions', async () => {
+test('Cloud sync queries filter by tenantId and route audit appends through the server', async () => {
   const sync = fs.readFileSync('src/firebase/workspaceSync.ts', 'utf8');
+  const server = fs.readFileSync('server.ts', 'utf8');
   assert.match(sync, /where\('tenantId', '==', tenantId\)/);
   assert.match(sync, /updateRemediationTransitionInCloud/);
-  assert.match(sync, /runTransaction|writeBatch/);
+  assert.match(sync, /\/api\/v1\/audit\/append/);
+  assert.match(server, /collection\('chainHeads'\)/);
+  assert.match(server, /runTransaction/);
 });

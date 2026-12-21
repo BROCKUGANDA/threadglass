@@ -212,6 +212,11 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'activeTenantId', 'updatedAt']);
       allow delete: if false;
 
+      match /memberships/{tenantId} {
+        allow get, list: if isValidId(tenantId) && isOwner(userId) && isVerified();
+        allow write: if false;
+      }
+
       match /private/{docId} {
         allow get: if isValidId(userId) && isValidId(docId) && isOwner(userId);
         allow list: if isValidId(userId) && isOwner(userId);
@@ -226,12 +231,9 @@ service cloud.firestore {
     match /tenants/{tenantId} {
       allow get: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
       allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isTenantMember(tenantId) || isAdmin());
-      allow create: if isValidId(tenantId) && isVerified() &&
-        isValidTenant(incoming()) &&
-        incoming().id == tenantId &&
-        incoming().ownerId == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+      // Tenant creation, plan assignment and membership provisioning are
+      // server-mediated (/api/v1/tenants) so plan limits are enforced.
+      allow create: if false;
       allow update: if isValidId(tenantId) && isVerified() && (isTenantAdmin(tenantId) || isAdmin()) &&
         isValidTenant(incoming()) &&
         incoming().id == existing().id &&
@@ -245,38 +247,10 @@ service cloud.firestore {
       match /members/{memberId} {
         allow get: if isValidId(tenantId) && isValidId(memberId) && (isTenantMember(tenantId) || isAdmin());
         allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
-        allow create: if isValidId(tenantId) && isValidId(memberId) && isVerified() &&
-          isValidTenantMember(incoming()) &&
-          incoming().tenantId == tenantId &&
-          incoming().uid == memberId &&
-          incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time &&
-          (
-            (
-              memberId == request.auth.uid &&
-              incoming().role == 'owner' &&
-              getAfter(/databases/$(database)/documents/tenants/$(tenantId)).data.ownerId == request.auth.uid
-            ) ||
-            (
-              isTenantAdmin(tenantId) &&
-              (incoming().role != 'owner' || tenantRole(tenantId) == 'owner')
-            ) ||
-            isAdmin()
-          );
-        allow update: if isValidId(tenantId) && isValidId(memberId) && isVerified() && (isTenantAdmin(tenantId) || isAdmin()) &&
-          isValidTenantMember(incoming()) &&
-          incoming().uid == existing().uid &&
-          incoming().tenantId == existing().tenantId &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time &&
-          (
-            isAdmin() ||
-            incoming().role == existing().role ||
-            (existing().role != 'owner' && incoming().role != 'owner' && isTenantAdmin(tenantId))
-          ) &&
-          (existing().role != 'owner' || isAdmin() || request.auth.uid == existing().uid) &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['role', 'displayName', 'status', 'updatedAt']);
-        allow delete: if false;
+        // Membership provisioning, role changes and revocation go through the
+        // server (invite acceptance / admin APIs) so email binding and plan
+        // member limits are enforced and CISO escalation is impossible.
+        allow create, update, delete: if false;
       }
 
       match /pathspecRules/{ruleId} {
@@ -379,25 +353,19 @@ service cloud.firestore {
       match /evidence/{evId} {
         allow get: if isValidId(tenantId) && isValidId(evId) && (isTenantMember(tenantId) || isAdmin());
         allow list: if isValidId(tenantId) && (resource.data.tenantId == tenantId && (isTenantMember(tenantId) || isAdmin()));
-        allow create: if isValidId(tenantId) && isValidId(evId) && isVerified() && (isTenantEditor(tenantId) || isAdmin()) &&
-          isValidEvidence(incoming()) &&
-          incoming().id == evId &&
-          incoming().tenantId == tenantId &&
-          incoming().createdBy == request.auth.uid &&
-          incoming().createdAt == request.time;
-        allow update, delete: if false;
+        // Evidence is written only by the server-side transactional audit appender.
+        allow create, update, delete: if false;
       }
 
       match /auditLogs/{logId} {
         allow get: if isValidId(tenantId) && isValidId(logId) && (isTenantMember(tenantId) || isAdmin());
         allow list: if isValidId(tenantId) && (resource.data.tenantId == tenantId && (isTenantMember(tenantId) || isAdmin()));
-        allow create: if isValidId(tenantId) && isValidId(logId) && isVerified() && (isTenantMember(tenantId) || isAdmin()) &&
-          isValidAuditLog(incoming()) &&
-          incoming().id == logId &&
-          incoming().tenantId == tenantId &&
-          incoming().actorUid == request.auth.uid &&
-          incoming().createdAt == request.time;
-        allow update, delete: if false;
+        // Audit log entries are written only by the server-side transaction.
+        allow create, update, delete: if false;
+      }
+
+      match /chainHeads/{headId} {
+        allow read, write: if false;
       }
     }
   }

@@ -62,6 +62,7 @@ const WIZARD_STEPS = [
 
 export const ConfigurationWizardView: React.FC = () => {
   const {
+    user,
     activeTenant,
     integrations,
     applyWizardConfiguration,
@@ -566,6 +567,12 @@ export const ConfigurationWizardView: React.FC = () => {
                       );
                     })}
                   </div>
+                  {config.mode === 'create' && user && (
+                    <div className="text-[11px] text-[#A3B1AC] rounded-lg border border-[#293638] bg-[#0B1012]/60 p-3">
+                      New cloud workspaces start on the Foundation plan. Professional and Enterprise
+                      upgrades are provisioned by AI AZIMARA platform admins.
+                    </div>
+                  )}
                 </div>
               </div>
             )}

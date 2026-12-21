@@ -281,6 +281,12 @@ export interface TeamInviteRecord {
   role: TenantRole;
   invitedAt: string;
   status: 'pending' | 'accepted';
+  /** Tenant the invite belongs to (older local records may omit it). */
+  tenantId?: string;
+  /** Server-issued one-time acceptance URL (cloud tenants only). */
+  inviteUrl?: string;
+  /** True when backed by the server-side invite collection. */
+  cloud?: boolean;
 }
 
 export function validateTeamInviteEmail(email: string): {

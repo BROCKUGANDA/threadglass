@@ -68,11 +68,14 @@ import {
   testConnection,
 } from '../firebase/client';
 import {
+  acceptInviteToken,
   appendAuditAndEvidenceToCloud,
   bootstrapUserAndDefaultTenant,
   createCustomTenant,
+  createInviteInCloud,
   loadTenantCloudWorkspace,
   loadUserTenants,
+  revokeInviteInCloud,
   savePathSpecRuleToCloud,
   saveRemediationToCloud,
   saveSimulationToCloud,
@@ -84,6 +87,7 @@ const isCloudTenantId = (tenantId: string): boolean =>
   tenantId !== NORTHSTAR_WORKSPACE.id &&
   !tenantId.startsWith('local-') &&
   !tenantId.startsWith('wiz-');
+
 import { computeBlastRadius } from '../engine/graph';
 import {
   buildPathSpecYamlFromTemplate,
@@ -294,7 +298,7 @@ interface WorkspaceContextValue {
   stopGuidedTour: () => void;
   setGuidedTourStage: (stage: number) => void;
   teamInvites: TeamInviteRecord[];
-  inviteTeamMember: (email: string, role: TenantRole) => ActionResult;
+  inviteTeamMember: (email: string, role: TenantRole) => Promise<ActionResult>;
   toggleTeamInviteStatus: (inviteId: string) => void;
   removeTeamInvite: (inviteId: string) => void;
 
@@ -352,6 +356,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
   const initialParams =
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
   const initialInviteEmail = (initialParams?.get('invite') ?? '').trim().toLowerCase();
+  const initialInviteToken = (initialParams?.get('inviteToken') ?? '').trim();
   const initialUrlTenantSlug = (initialParams?.get('tenant') ?? '').trim().toLowerCase();
   const initialAutostart =
     initialParams?.get('autostart') === '1' || Boolean(initialInviteEmail);
@@ -505,6 +510,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     return [];
   });
 
+  const [pendingInviteToken, setPendingInviteToken] = useState<string>(initialInviteToken);
   const [guidedTourActive, setGuidedTourActive] = useState(false);
   const [guidedTourStage, setGuidedTourStageState] = useState(1);
 
@@ -817,6 +823,14 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     mitigatedEdgeIds,
     latestResults,
   };
+
+  const visibleTeamInvites = useMemo(
+    () =>
+      teamInvites.filter(
+        (invite) => !invite.tenantId || invite.tenantId === activeTenant.id,
+      ),
+    [teamInvites, activeTenant.id],
+  );
 
   const hydrateTenantFromCloud = useCallback(
     async (tenantId: string) => {
@@ -1166,6 +1180,44 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     ],
   );
 
+  useEffect(() => {
+    if (!user || !pendingInviteToken) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const result = await acceptInviteToken(pendingInviteToken);
+        if (cancelled) return;
+        const existing = await loadUserTenants(user.uid);
+        if (cancelled) return;
+        setTenants((prev) => mergeTenantLists(prev, existing.length ? existing : result.tenant ? [result.tenant] : []));
+        const targetId = result.tenantId;
+        if (targetId) {
+          setActiveTenantId(targetId);
+          applyTenantSlice(readSliceForTenant(targetId));
+        }
+        showToast('success', `Invitation accepted. Joined "${result.tenant?.name ?? targetId}" as ${result.role}.`);
+      } catch (err) {
+        if (!cancelled) {
+          showToast('error', friendlyErrorMessage(err, 'Invitation could not be accepted.'));
+        }
+      } finally {
+        if (!cancelled) {
+          setPendingInviteToken('');
+          try {
+            const url = new URL(window.location.href);
+            url.searchParams.delete('inviteToken');
+            window.history.replaceState({}, '', url.toString());
+          } catch {
+            // ignore history restrictions
+          }
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, pendingInviteToken, applyTenantSlice, readSliceForTenant, showToast]);
+
   const createOrganization = useCallback(
     async (name: string, plan: TenantWorkspace['plan']): Promise<ActionResult> => {
       const trimmed = name.trim();
@@ -1218,6 +1270,18 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       if (!hasPermission('manage_members')) {
         const msg = `Role "${activeOperator.role}" cannot change workspace settings. Requires Owner or CISO.`;
         showToast('error', msg);
+        return;
+      }
+      if (
+        updates.plan &&
+        updates.plan !== activeTenant.plan &&
+        user &&
+        isCloudTenantId(activeTenant.id)
+      ) {
+        showToast(
+          'error',
+          'Plan upgrades are provisioned by AI AZIMARA platform admins. Contact us to change this workspace tier.',
+        );
         return;
       }
       setTenants((prev) =>
@@ -2330,7 +2394,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
   );
 
   const inviteTeamMember = useCallback(
-    (email: string, role: TenantRole): ActionResult => {
+    async (email: string, role: TenantRole): Promise<ActionResult> => {
       if (!hasPermission('manage_members')) {
         const denied = `Role "${activeOperator.role}" cannot invite teammates. Requires Owner or CISO.`;
         showToast('error', denied);
@@ -2341,16 +2405,38 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         return { ok: false, message: validation.error || 'Invalid email address.' };
       }
       const cleanEmail = email.trim().toLowerCase();
-      if (teamInvites.some((i) => i.email === cleanEmail)) {
+      if (visibleTeamInvites.some((i) => i.email === cleanEmail)) {
         return { ok: false, message: `${cleanEmail} already has an active invite.` };
       }
-      const rec: TeamInviteRecord = {
-        id: `inv-${Date.now().toString(36)}`,
-        email: cleanEmail,
-        role,
-        invitedAt: new Date().toISOString(),
-        status: 'pending',
-      };
+      let rec: TeamInviteRecord;
+      if (user && isCloudTenantId(activeTenant.id)) {
+        try {
+          const cloudInvite = await createInviteInCloud(activeTenant.id, cleanEmail, role);
+          rec = {
+            id: cloudInvite.id,
+            email: cloudInvite.email,
+            role: cloudInvite.role,
+            invitedAt: cloudInvite.invitedAt,
+            status: 'pending',
+            tenantId: activeTenant.id,
+            inviteUrl: cloudInvite.inviteUrl,
+            cloud: true,
+          };
+        } catch (err) {
+          const msg = friendlyErrorMessage(err, 'Invitation could not be created.');
+          showToast('error', msg);
+          return { ok: false, message: msg };
+        }
+      } else {
+        rec = {
+          id: `inv-${Date.now().toString(36)}`,
+          email: cleanEmail,
+          role,
+          invitedAt: new Date().toISOString(),
+          status: 'pending',
+          tenantId: activeTenant.id,
+        };
+      }
       setTeamInvites((prev) => {
         const next = [rec, ...prev];
         try {
@@ -2364,12 +2450,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         'onboarding.teammate.invited',
         'user_invite',
         rec.id,
-        `Invited ${cleanEmail} with role ${role.toUpperCase()}.`,
+        `Invited ${cleanEmail} with role ${role.toUpperCase()}${rec.cloud ? ' (server invitation, email-bound)' : ''}.`,
       );
       showToast('success', `Invitation created for ${cleanEmail} (${role.toUpperCase()}).`);
       return { ok: true, message: 'Invitation created.' };
     },
-    [teamInvites, appendLocalAuditAndEvidence, showToast, hasPermission, activeOperator.role],
+    [visibleTeamInvites, appendLocalAuditAndEvidence, showToast, hasPermission, activeOperator.role, user, activeTenant.id],
   );
 
   const toggleTeamInviteStatus = useCallback(

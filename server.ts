@@ -7,10 +7,17 @@ import { createHash } from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { getFirestore } from 'firebase-admin/firestore';
+import { FieldValue, getFirestore, type Firestore } from 'firebase-admin/firestore';
+import type { RateLimitDecision } from './server/httpSecurity.ts';
+import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
+import {
+  DEFAULT_NEW_TENANT_PLAN,
+  getPlanEntitlements,
+  isTenantPlan,
+} from './src/engine/plans.ts';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
-import { emailNotifier } from './server/emailNotifier.ts';
+import { configureSharedEmailQueue, emailNotifier } from './server/emailNotifier.ts';
 import {
   buildSecurityHeaders,
   collectStartupWarnings,
@@ -32,6 +39,7 @@ import {
   parseAndValidatePathSpecYaml,
 } from './src/engine/pathspec.ts';
 import {
+  computeTamperEvidentHash,
   redactDeepStrings,
   redactSensitiveTokens,
   sanitizeUntrustedMetadata,
@@ -89,6 +97,69 @@ async function tenantMembershipStatus(
   }
 }
 
+let cachedAdminFirestore: Firestore | null | undefined;
+
+function getAdminFirestore() {
+  if (cachedAdminFirestore !== undefined) return cachedAdminFirestore;
+  if (!adminApp) {
+    cachedAdminFirestore = null;
+    return null;
+  }
+  // Firestore Admin needs credentials; without them google-auth throws an
+  // unhandled rejection. Skip client init in local/unconfigured environments.
+  const hasCredentials = Boolean(
+    process.env.GOOGLE_APPLICATION_CREDENTIALS ||
+      process.env.FIRESTORE_EMULATOR_HOST ||
+      process.env.FIREBASE_CONFIG ||
+      process.env.K_SERVICE ||
+      process.env.FUNCTION_TARGET ||
+      process.env.GOOGLE_CLOUD_PROJECT ||
+      process.env.GCLOUD_PROJECT,
+  );
+  if (!hasCredentials) {
+    console.warn(
+      '[tg-startup-warning] Firestore Admin credentials not detected; cloud workspace persistence, shared rate limits and the shared email queue are disabled in this process.',
+    );
+    cachedAdminFirestore = null;
+    return null;
+  }
+  try {
+    cachedAdminFirestore = firebaseConfig.firestoreDatabaseId
+      ? getFirestore(adminApp, firebaseConfig.firestoreDatabaseId)
+      : getFirestore(adminApp);
+  } catch {
+    cachedAdminFirestore = null;
+  }
+  return cachedAdminFirestore;
+}
+
+async function getTenantMembership(
+  uid: string,
+  tenantId: string,
+): Promise<{ role: string; status: string } | null> {
+  const db = getAdminFirestore();
+  if (!db) return null;
+  const snap = await db
+    .collection('tenants')
+    .doc(tenantId)
+    .collection('members')
+    .doc(uid)
+    .get();
+  if (!snap.exists) return null;
+  const data = snap.data();
+  return {
+    role: typeof data?.role === 'string' ? data.role : 'observer',
+    status: typeof data?.status === 'string' ? data.status : 'revoked',
+  };
+}
+
+async function getTenantRecord(tenantId: string): Promise<Record<string, unknown> | null> {
+  const db = getAdminFirestore();
+  if (!db) return null;
+  const snap = await db.collection('tenants').doc(tenantId).get();
+  return snap.exists ? (snap.data() as Record<string, unknown>) : null;
+}
+
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
@@ -101,25 +172,89 @@ function getGeminiClient(): GoogleGenAI | null {
 // Per-process sliding-window limits. Keys are scope-prefixed; authenticated
 // routes additionally key by Firebase uid to prevent cross-user DoS.
 const API_GENERAL_PER_MIN = parsePositiveIntEnv('API_RATE_LIMIT_PER_MIN', 240, { min: 1, max: 10_000 });
-const apiRateLimiter = new FixedWindowRateLimiter(API_GENERAL_PER_MIN, 60_000, 10_000);
-const pathspecRateLimiter = new FixedWindowRateLimiter(30, 60_000, 5_000);
-const importRateLimiter = new FixedWindowRateLimiter(20, 60_000, 5_000);
-const analystRateLimiter = new FixedWindowRateLimiter(25, 60_000, 5_000);
-const analystUserRateLimiter = new FixedWindowRateLimiter(40, 60_000, 5_000);
-const adminRateLimiter = new FixedWindowRateLimiter(120, 60_000, 2_000);
+const apiRateLimiter = createSharedRateLimiter('api', API_GENERAL_PER_MIN, 60_000, 10_000);
+const pathspecRateLimiter = createSharedRateLimiter('pathspec', 30, 60_000, 5_000);
+const importRateLimiter = createSharedRateLimiter('import', 20, 60_000, 5_000);
+const analystRateLimiter = createSharedRateLimiter('analyst', 25, 60_000, 5_000);
+const analystUserRateLimiter = createSharedRateLimiter('analyst-uid', 40, 60_000, 5_000);
+const adminRateLimiter = createSharedRateLimiter('admin', 120, 60_000, 2_000);
 const ANALYST_MAX_CONCURRENT_PER_TENANT = 2;
 const tenantActiveAnalyst = new Map<string, number>();
 const analystFingerprints = new Map<string, Set<string>>();
 const importFingerprints = new Map<string, Set<string>>();
 
-function enforceRateLimit(
+interface RateLimiterLike {
+  limit: number;
+  windowMs: number;
+  check(key: string, now?: number): Promise<RateLimitDecision> | RateLimitDecision;
+}
+
+
+/**
+ * Firestore-backed fixed-window limiter shared across instances when Admin
+ * Firestore is configured; falls back to the bounded in-memory limiter.
+ */
+function createSharedRateLimiter(
+  scope: string,
+  limit: number,
+  windowMs: number,
+  maxKeys = 5000,
+): RateLimiterLike {
+  const local = new FixedWindowRateLimiter(limit, windowMs, maxKeys);
+  return {
+    limit,
+    windowMs,
+    async check(key: string): Promise<RateLimitDecision> {
+      const db = getAdminFirestore();
+      if (!db) return local.check(key);
+      const now = Date.now();
+      const docId = `${scope}:${createHash('sha256').update(key).digest('hex').slice(0, 48)}`;
+      const ref = db.collection('rateLimits').doc(docId);
+      try {
+        return await db.runTransaction(async (tx) => {
+          const snap = await tx.get(ref);
+          const data = snap.exists ? snap.data() : undefined;
+          let count = typeof data?.count === 'number' ? data.count : 0;
+          let resetAt = typeof data?.resetAt === 'number' ? data.resetAt : 0;
+          if (!snap.exists || resetAt <= now) {
+            count = 0;
+            resetAt = now + windowMs;
+          }
+          if (count >= limit) {
+            return {
+              allowed: false,
+              limit,
+              remaining: 0,
+              retryAfterSeconds: Math.max(1, Math.ceil((resetAt - now) / 1000)),
+              resetAt,
+            };
+          }
+          count += 1;
+          tx.set(ref, { count, resetAt, scope, updatedAt: FieldValue.serverTimestamp() });
+          return {
+            allowed: true,
+            limit,
+            remaining: Math.max(0, limit - count),
+            retryAfterSeconds: 0,
+            resetAt,
+          };
+        });
+      } catch (err) {
+        console.warn('[tg-rate-limit-shared-fallback]', err instanceof Error ? err.message : String(err));
+        return local.check(key);
+      }
+    },
+  };
+}
+
+async function enforceRateLimit(
   res: Response,
-  limiter: FixedWindowRateLimiter,
+  limiter: RateLimiterLike,
   key: string,
   errorMessage: string,
-): boolean {
+): Promise<boolean> {
   const now = Date.now();
-  const decision = limiter.check(key, now);
+  const decision = await limiter.check(key, now);
   const headers = rateLimitHeaders(decision, now);
   for (const [name, value] of Object.entries(headers)) {
     if (value !== undefined) res.setHeader(name, value);
@@ -307,6 +442,67 @@ async function authGate(
     };
   }
   return null;
+}
+
+interface VerifiedCaller {
+  uid: string;
+  email: string;
+  platformAdmin: boolean;
+  privilege: PrivilegeLevel;
+}
+
+async function requireVerifiedCaller(
+  req: Request,
+  res: Response,
+): Promise<VerifiedCaller | null> {
+  const caller = await resolveCaller(req);
+  const headerMissing = !req.headers.authorization?.startsWith('Bearer ');
+  if (headerMissing) {
+    res.status(401).json({
+      error: 'Authentication required. Provide a valid Firebase ID token as a Bearer credential.',
+      code: 'auth_required',
+    });
+    return null;
+  }
+  if (caller.authUnavailable) {
+    res.status(503).json({
+      error: 'Authentication service is not configured on this server.',
+      code: 'auth_unavailable',
+      retryable: true,
+    });
+    return null;
+  }
+  if (!caller.authenticated || !caller.uid) {
+    res.status(401).json({ error: 'Authentication token rejected.', code: 'auth_invalid' });
+    return null;
+  }
+  if (!caller.emailVerified) {
+    res.status(403).json({
+      error: 'Verified email address is required for this operation.',
+      code: 'email_unverified',
+    });
+    return null;
+  }
+  return {
+    uid: caller.uid,
+    email: (caller.email ?? '').toLowerCase(),
+    platformAdmin: caller.platformAdmin || caller.privilege === 'admin',
+    privilege: caller.privilege ?? 'standard',
+  };
+}
+
+function tenantToApiRecord(tenantId: string, data: Record<string, unknown>) {
+  return {
+    id: tenantId,
+    name: typeof data.name === 'string' ? data.name : 'Workspace',
+    slug: typeof data.slug === 'string' ? data.slug : tenantId,
+    plan: isTenantPlan(data.plan) ? data.plan : DEFAULT_NEW_TENANT_PLAN,
+    isDemo: Boolean(data.isDemo),
+    retentionDays: typeof data.retentionDays === 'number' ? data.retentionDays : 365,
+    aiEnabled: data.aiEnabled !== false,
+    lastSyncAt: new Date().toISOString(),
+    snapshotId: 'snap-cloud',
+  };
 }
 
 type RouteHandler = (
@@ -539,7 +735,7 @@ async function startServer() {
 
   // API CSRF/origin guard + broad per-IP rate limit run BEFORE body parsing so
   // malformed or oversized JSON cannot bypass the guards through an error path.
-  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  app.use('/api', async (req: Request, res: Response, next: NextFunction) => {
     if (
       isStateChangingMethod(req.method) &&
       !isAllowedRequestOrigin(
@@ -554,12 +750,12 @@ async function startServer() {
       });
     }
     if (
-      !enforceRateLimit(
+      !(await enforceRateLimit(
         res,
         apiRateLimiter,
         `api:${req.ip || 'local'}`,
         'Too many API requests. Please slow down and retry shortly.',
-      )
+      ))
     ) {
       return;
     }
@@ -585,12 +781,12 @@ async function startServer() {
     '/api/v1/pathspec/evaluate',
     asyncHandler(async (req: Request, res: Response) => {
       if (
-        !enforceRateLimit(
+        !(await enforceRateLimit(
           res,
           pathspecRateLimiter,
           `pathspec:${req.ip || 'local'}`,
           'Rate limit exceeded for PathSpec evaluation. Please wait 60 seconds.',
-        )
+        ))
       ) {
         return;
       }
@@ -670,12 +866,12 @@ async function startServer() {
     '/api/v1/integrations/import',
     asyncHandler(async (req: Request, res: Response) => {
       if (
-        !enforceRateLimit(
+        !(await enforceRateLimit(
           res,
           importRateLimiter,
           `import:${req.ip || 'local'}`,
           'Rate limit exceeded for integration import. Please wait 60 seconds.',
-        )
+        ))
       ) {
         return;
       }
@@ -842,12 +1038,12 @@ async function startServer() {
     '/api/v1/ai/analyst',
     asyncHandler(async (req: Request, res: Response) => {
     if (
-      !enforceRateLimit(
+      !(await enforceRateLimit(
         res,
         analystRateLimiter,
         `analyst:${req.ip || 'local'}`,
         'Rate limit exceeded for AI Security Analyst. Please wait 60 seconds.',
-      )
+      ))
     ) {
       return;
     }
@@ -871,12 +1067,12 @@ async function startServer() {
     }
     if (caller.authenticated && caller.uid) {
       if (
-        !enforceRateLimit(
+        !(await enforceRateLimit(
           res,
           analystUserRateLimiter,
           `analyst-uid:${caller.uid}`,
           'Rate limit exceeded for AI Security Analyst on this account. Please wait 60 seconds.',
-        )
+        ))
       ) {
         return;
       }
@@ -920,6 +1116,22 @@ async function startServer() {
         return res.status(403).json({
           error: 'You are not an active member of the requested tenant workspace.',
           code: 'tenant_membership_required',
+        });
+      }
+    }
+    if (caller.authenticated && !isDemoTenant) {
+      const tenantRecord = await getTenantRecord(tenantId);
+      const entitlements = getPlanEntitlements(tenantRecord?.plan);
+      if (!entitlements.aiAnalyst) {
+        return res.status(403).json({
+          error: `AI Security Analyst is available on Professional and Enterprise plans. This workspace is on ${entitlements.label}.`,
+          code: 'plan_feature_unavailable',
+        });
+      }
+      if (tenantRecord?.aiEnabled === false) {
+        return res.status(403).json({
+          error: 'AI features are disabled for this workspace.',
+          code: 'tenant_ai_disabled',
         });
       }
     }
@@ -1416,20 +1628,451 @@ Analyst question: ${safeQuery}`;
 
   app.use(
     '/api/v1/admin',
-    (req: Request, res: Response, next: NextFunction) => {
+    async (req: Request, res: Response, next: NextFunction) => {
       if (
-        !enforceRateLimit(
+        !(await enforceRateLimit(
           res,
           adminRateLimiter,
           `admin:${req.ip || 'local'}`,
           'Rate limit exceeded for admin operations. Please wait 60 seconds.',
-        )
+        ))
       ) {
         return;
       }
       next();
     },
     adminRouter,
+  );
+
+  const TenantCreateSchema = z.object({
+    name: z.string().trim().min(2).max(120),
+    plan: z.enum(['foundation', 'professional', 'enterprise']).optional(),
+  });
+  const InviteCreateSchema = z.object({
+    email: z.string().trim().email().max(254),
+    role: z.enum(['ciso', 'analyst', 'engineer', 'integration_admin', 'auditor', 'observer', 'owner']),
+  });
+  const InviteAcceptSchema = z.object({
+    token: z.string().trim().min(16).max(128).regex(/^[a-f0-9]+$/),
+  });
+  const AuditAppendSchema = z.object({
+    tenantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+    action: z.string().min(2).max(120),
+    targetType: z.string().min(2).max(80),
+    targetId: z.string().min(1).max(128),
+    summary: z.string().min(4).max(1000),
+    category: z.enum(['observation', 'pathspec_run', 'simulation', 'remediation', 'report']).default('remediation'),
+  });
+  const PlanUpdateSchema = z.object({
+    plan: z.enum(['foundation', 'professional', 'enterprise']),
+  });
+  const tenantApiRateLimiter = createSharedRateLimiter('tenant-api', 120, 60_000, 2000);
+  const inviteApiRateLimiter = createSharedRateLimiter('invite-api', 30, 60_000, 2000);
+
+  app.get(
+    '/api/v1/me/tenants',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, tenantApiRateLimiter, `tenant:${req.ip || 'local'}`, 'Too many workspace requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const db = getAdminFirestore();
+      if (!db) {
+        return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable', retryable: true });
+      }
+      const membershipSnap = await db.collection('users').doc(caller.uid).collection('memberships').get();
+      const ids = membershipSnap.docs
+        .filter((d) => d.data()?.status !== 'revoked')
+        .map((d) => d.id);
+      const ownedSnap = await db.collection('tenants').where('ownerId', '==', caller.uid).limit(25).get();
+      for (const docSnap of ownedSnap.docs) {
+        if (!ids.includes(docSnap.id)) {
+          ids.push(docSnap.id);
+          await docSnap.ref.collection('members').doc(caller.uid).set(
+            {
+              uid: caller.uid,
+              tenantId: docSnap.id,
+              role: 'owner',
+              displayName: 'Workspace Owner',
+              status: 'active',
+              createdAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          );
+        }
+        await db.collection('users').doc(caller.uid).collection('memberships').doc(docSnap.id).set(
+          { tenantId: docSnap.id, role: 'owner', status: 'active', updatedAt: FieldValue.serverTimestamp() },
+          { merge: true },
+        );
+      }
+      const tenants = [];
+      for (const tenantId of ids.slice(0, 50)) {
+        const snap = await db.collection('tenants').doc(tenantId).get();
+        if (snap.exists) tenants.push(tenantToApiRecord(tenantId, snap.data() as Record<string, unknown>));
+      }
+      return res.json({ tenants });
+    }),
+  );
+
+  app.post(
+    '/api/v1/tenants',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, tenantApiRateLimiter, `tenant:${req.ip || 'local'}`, 'Too many workspace requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const parsed = TenantCreateSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid workspace request', details: parsed.error.issues });
+      }
+      const db = getAdminFirestore();
+      if (!db) {
+        return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable', retryable: true });
+      }
+      const plan = caller.platformAdmin && parsed.data.plan ? parsed.data.plan : DEFAULT_NEW_TENANT_PLAN;
+      const entitlements = getPlanEntitlements(plan);
+      const ownedSnap = await db.collection('tenants').where('ownerId', '==', caller.uid).limit(50).get();
+      if (ownedSnap.size >= entitlements.maxTenants) {
+        return res.status(403).json({
+          error: `Your plan (${entitlements.label}) allows ${entitlements.maxTenants} workspace(s). Contact AI AZIMARA to upgrade.`,
+          code: 'plan_limit_reached',
+        });
+      }
+      const rawSlug = parsed.data.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 28);
+      const slug = rawSlug.length >= 2 ? rawSlug : 'workspace';
+      const tenantId = `t-${slug}-${Date.now().toString(36)}`;
+      const batch = db.batch();
+      batch.set(db.collection('tenants').doc(tenantId), {
+        id: tenantId,
+        name: parsed.data.name,
+        slug,
+        ownerId: caller.uid,
+        plan,
+        isDemo: true,
+        retentionDays: 365,
+        aiEnabled: true,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      batch.set(db.collection('tenants').doc(tenantId).collection('members').doc(caller.uid), {
+        uid: caller.uid,
+        tenantId,
+        role: 'owner',
+        displayName: (caller.email || 'Workspace Owner').slice(0, 100),
+        status: 'active',
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      batch.set(db.collection('users').doc(caller.uid).collection('memberships').doc(tenantId), {
+        tenantId,
+        role: 'owner',
+        status: 'active',
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      batch.set(
+        db.collection('users').doc(caller.uid),
+        { uid: caller.uid, activeTenantId: tenantId, updatedAt: FieldValue.serverTimestamp() },
+        { merge: true },
+      );
+      await batch.commit();
+      return res.status(201).json({
+        tenant: tenantToApiRecord(tenantId, {
+          name: parsed.data.name,
+          slug,
+          plan,
+          isDemo: true,
+          retentionDays: 365,
+          aiEnabled: true,
+        }),
+      });
+    }),
+  );
+
+  app.post(
+    '/api/v1/tenants/:tenantId/plan',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, adminRateLimiter, `admin:${req.ip || 'local'}`, 'Too many admin requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      if (!caller.platformAdmin) {
+        return res.status(403).json({ error: 'Platform admin privilege is required to change a tenant plan.', code: 'insufficient_privilege' });
+      }
+      const parsed = PlanUpdateSchema.safeParse(req.body ?? {});
+      if (!parsed.success) return res.status(400).json({ error: 'Invalid plan update', details: parsed.error.issues });
+      const db = getAdminFirestore();
+      if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
+      const tenantId = req.params.tenantId;
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId)) return res.status(400).json({ error: 'Invalid tenant id' });
+      const ref = db.collection('tenants').doc(tenantId);
+      const snap = await ref.get();
+      if (!snap.exists) return res.status(404).json({ error: 'Tenant not found' });
+      await ref.update({ plan: parsed.data.plan, updatedAt: FieldValue.serverTimestamp() });
+      return res.json({ tenantId, plan: parsed.data.plan });
+    }),
+  );
+
+  app.post(
+    '/api/v1/tenants/:tenantId/invites',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, inviteApiRateLimiter, `invite:${req.ip || 'local'}`, 'Too many invite requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const parsed = InviteCreateSchema.safeParse(req.body ?? {});
+      if (!parsed.success) return res.status(400).json({ error: 'Invalid invite request', details: parsed.error.issues });
+      const db = getAdminFirestore();
+      if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
+      const tenantId = req.params.tenantId;
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId)) return res.status(400).json({ error: 'Invalid tenant id' });
+      const membership = await getTenantMembership(caller.uid, tenantId);
+      const privileged = caller.platformAdmin || (membership?.status === 'active' && ['owner', 'ciso'].includes(membership.role));
+      if (!privileged) return res.status(403).json({ error: 'Owner or CISO membership is required to invite teammates.', code: 'tenant_admin_required' });
+      if (parsed.data.role === 'owner' && !(caller.platformAdmin || membership?.role === 'owner')) {
+        return res.status(403).json({ error: 'Only an owner may invite a co-owner.', code: 'insufficient_privilege' });
+      }
+      const tenant = await getTenantRecord(tenantId);
+      if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
+      const entitlements = getPlanEntitlements(tenant.plan);
+      const [membersSnap, invitesSnap] = await Promise.all([
+        db.collection('tenants').doc(tenantId).collection('members').get(),
+        db.collection('invites').where('tenantId', '==', tenantId).where('status', '==', 'pending').get(),
+      ]);
+      if (membersSnap.size + invitesSnap.size >= entitlements.maxMembers) {
+        return res.status(403).json({
+          error: `Your plan (${entitlements.label}) allows ${entitlements.maxMembers} members/invites.`,
+          code: 'plan_limit_reached',
+        });
+      }
+      const token = randomBytes(32).toString('hex');
+      const tokenHash = createHash('sha256').update(token).digest('hex');
+      const expiresAtMs = Date.now() + 7 * 86400_000;
+      await db.collection('invites').doc(tokenHash).set({
+        id: tokenHash,
+        tenantId,
+        emailLower: parsed.data.email.toLowerCase(),
+        role: parsed.data.role,
+        status: 'pending',
+        tokenHash,
+        createdBy: caller.uid,
+        createdAtMs: Date.now(),
+        expiresAtMs,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+      const baseUrl = (process.env.APP_URL || 'https://threadglass.aiazimara.com').replace(/\/+$/, '');
+      return res.status(201).json({
+        invite: {
+          id: tokenHash,
+          email: parsed.data.email.toLowerCase(),
+          role: parsed.data.role,
+          status: 'pending',
+          invitedAt: new Date().toISOString(),
+          expiresAt: new Date(expiresAtMs).toISOString(),
+        },
+        token,
+        inviteUrl: `${baseUrl}/?inviteToken=${token}`,
+      });
+    }),
+  );
+
+  app.get(
+    '/api/v1/tenants/:tenantId/invites',
+    asyncHandler(async (req: Request, res: Response) => {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const db = getAdminFirestore();
+      if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
+      const tenantId = req.params.tenantId;
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId)) return res.status(400).json({ error: 'Invalid tenant id' });
+      const membership = await getTenantMembership(caller.uid, tenantId);
+      if (!caller.platformAdmin && !(membership?.status === 'active' && ['owner', 'ciso'].includes(membership.role))) {
+        return res.status(403).json({ error: 'Owner or CISO membership is required.', code: 'tenant_admin_required' });
+      }
+      const snap = await db.collection('invites').where('tenantId', '==', tenantId).get();
+      return res.json({
+        invites: snap.docs
+          .map((d) => d.data())
+          .filter((d) => d.status === 'pending')
+          .map((d) => ({
+            id: String(d.id),
+            email: String(d.emailLower),
+            role: String(d.role),
+            status: String(d.status),
+            invitedAt: new Date(Number(d.createdAtMs) || Date.now()).toISOString(),
+            expiresAt: new Date(Number(d.expiresAtMs) || Date.now()).toISOString(),
+          })),
+      });
+    }),
+  );
+
+  app.post(
+    '/api/v1/tenants/:tenantId/invites/:inviteId/revoke',
+    asyncHandler(async (req: Request, res: Response) => {
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const db = getAdminFirestore();
+      if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
+      const tenantId = req.params.tenantId;
+      const inviteId = req.params.inviteId;
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId) || !/^[a-f0-9]{32,128}$/.test(inviteId)) {
+        return res.status(400).json({ error: 'Invalid invite reference' });
+      }
+      const membership = await getTenantMembership(caller.uid, tenantId);
+      if (!caller.platformAdmin && !(membership?.status === 'active' && ['owner', 'ciso'].includes(membership.role))) {
+        return res.status(403).json({ error: 'Owner or CISO membership is required.', code: 'tenant_admin_required' });
+      }
+      const ref = db.collection('invites').doc(inviteId);
+      const snap = await ref.get();
+      if (!snap.exists || snap.data()?.tenantId !== tenantId) return res.status(404).json({ error: 'Invite not found' });
+      await ref.update({ status: 'revoked', revokedBy: caller.uid, revokedAtMs: Date.now() });
+      return res.json({ revoked: true });
+    }),
+  );
+
+  app.post(
+    '/api/v1/invites/accept',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, inviteApiRateLimiter, `invite:${req.ip || 'local'}`, 'Too many invite requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const parsed = InviteAcceptSchema.safeParse(req.body ?? {});
+      if (!parsed.success) return res.status(400).json({ error: 'Invalid invitation token' });
+      const db = getAdminFirestore();
+      if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
+      const tokenHash = createHash('sha256').update(parsed.data.token).digest('hex');
+      const inviteRef = db.collection('invites').doc(tokenHash);
+      const inviteSnap = await inviteRef.get();
+      if (!inviteSnap.exists) return res.status(404).json({ error: 'Invitation not found', code: 'invite_not_found' });
+      const invite = inviteSnap.data() as Record<string, unknown>;
+      if (invite.status !== 'pending') return res.status(409).json({ error: 'Invitation is no longer pending', code: 'invite_not_pending' });
+      if (Number(invite.expiresAtMs) <= Date.now()) return res.status(410).json({ error: 'Invitation has expired', code: 'invite_expired' });
+      const emailLower = String(invite.emailLower || '').toLowerCase();
+      if (!caller.email || emailLower !== caller.email) {
+        return res.status(403).json({ error: 'Invitation is bound to a different email address.', code: 'invite_email_mismatch' });
+      }
+      const tenantId = String(invite.tenantId || '');
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId)) return res.status(400).json({ error: 'Malformed invitation' });
+      const tenantRef = db.collection('tenants').doc(tenantId);
+      const tenantSnap = await tenantRef.get();
+      if (!tenantSnap.exists) return res.status(404).json({ error: 'Tenant not found' });
+      const role = String(invite.role || 'observer');
+      const displayName = (caller.email.split('@')[0] || 'Teammate').slice(0, 100);
+      await db.runTransaction(async (tx) => {
+        const freshInvite = await tx.get(inviteRef);
+        const fresh = freshInvite.data() as Record<string, unknown> | undefined;
+        if (!freshInvite.exists || fresh?.status !== 'pending') {
+          throw Object.assign(new Error('Invitation is no longer pending'), { status: 409 });
+        }
+        tx.set(tenantRef.collection('members').doc(caller.uid), {
+          uid: caller.uid,
+          tenantId,
+          role,
+          displayName,
+          status: 'active',
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        tx.set(db.collection('users').doc(caller.uid).collection('memberships').doc(tenantId), {
+          tenantId,
+          role,
+          status: 'active',
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        tx.update(inviteRef, {
+          status: 'accepted',
+          acceptedBy: caller.uid,
+          acceptedAtMs: Date.now(),
+        });
+      });
+      return res.json({ accepted: true, tenantId, role, tenant: tenantToApiRecord(tenantId, tenantSnap.data() as Record<string, unknown>) });
+    }),
+  );
+
+  app.post(
+    '/api/v1/audit/append',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, tenantApiRateLimiter, `tenant:${req.ip || 'local'}`, 'Too many audit requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const parsed = AuditAppendSchema.safeParse(req.body ?? {});
+      if (!parsed.success) return res.status(400).json({ error: 'Invalid audit record', details: parsed.error.issues });
+      const db = getAdminFirestore();
+      if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
+      const { tenantId, action, targetType, targetId, summary, category } = parsed.data;
+      const membership = await getTenantMembership(caller.uid, tenantId);
+      if (membership?.status !== 'active' && !caller.platformAdmin) {
+        return res.status(403).json({ error: 'Active tenant membership is required.', code: 'tenant_membership_required' });
+      }
+      const role = membership?.role ?? 'platform_admin';
+      const suffix = `${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
+      const logId = `log-${suffix}`;
+      const evId = `ev-${suffix}`;
+      const auditAction = `${role}:${action}`.slice(0, 120);
+      const tenantRef = db.collection('tenants').doc(tenantId);
+      const auditRef = tenantRef.collection('auditLogs').doc(logId);
+      const evidenceRef = tenantRef.collection('evidence').doc(evId);
+      const auditHeadRef = tenantRef.collection('chainHeads').doc('auditLogs');
+      const evidenceHeadRef = tenantRef.collection('chainHeads').doc('evidence');
+      const result = await db.runTransaction(async (tx) => {
+        const auditHead = await tx.get(auditHeadRef);
+        const evidenceHead = await tx.get(evidenceHeadRef);
+        const auditPrevHash =
+          auditHead.exists && typeof auditHead.data()?.hash === 'string'
+            ? String(auditHead.data()!.hash)
+            : 'GENESIS';
+        const evidencePrevHash =
+          evidenceHead.exists && typeof evidenceHead.data()?.hash === 'string'
+            ? String(evidenceHead.data()!.hash)
+            : 'GENESIS';
+        const auditHash = computeTamperEvidentHash(
+          `audit|${tenantId}|${caller.uid}|${auditAction}|${targetType}|${targetId}|${summary}`,
+          auditPrevHash,
+        );
+        const evidenceHash = computeTamperEvidentHash(
+          `evidence|${tenantId}|${caller.uid}|${targetType}|${targetId}|${summary}`,
+          evidencePrevHash,
+        );
+        tx.set(auditRef, {
+          id: logId,
+          tenantId,
+          actorUid: caller.uid,
+          action: auditAction,
+          targetType: targetType.slice(0, 80),
+          targetId: targetId.slice(0, 128),
+          hash: auditHash,
+          prevHash: auditPrevHash,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+        tx.set(auditHeadRef, {
+          id: 'auditLogs',
+          hash: auditHash,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        tx.set(evidenceRef, {
+          id: evId,
+          tenantId,
+          category,
+          sourceSystem: 'THREADGLASS Workspace',
+          summary: summary.slice(0, 1000),
+          confidence: 'simulated',
+          hash: evidenceHash,
+          prevHash: evidencePrevHash,
+          relatedEntityId: targetId.slice(0, 128),
+          createdBy: caller.uid,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+        tx.set(evidenceHeadRef, {
+          id: 'evidence',
+          hash: evidenceHash,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        return { auditHash, evidenceHash };
+      });
+      return res.status(201).json({ auditLogId: logId, evidenceId: evId, ...result });
+    }),
   );
 
   app.use('/api', (_req: Request, res: Response) => {

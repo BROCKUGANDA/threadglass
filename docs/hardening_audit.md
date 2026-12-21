@@ -140,3 +140,15 @@ After the initial hardening pass, the remaining audit backlog was addressed:
 - Invite links remain local-only (no server-side invitation acceptance/identity binding), and `teamInvites` is not yet tenant-scoped.
 - Rate limits, email queue and analyst dedupe maps are per-process; use a shared store for multi-instance deployments.
 - Client persona selection remains available in local demo workspaces; cloud writes are still constrained by Firestore rules and member-role checks.
+
+---
+
+## Fourth Pass — Commercialization Residuals Closed (2026-12-21)
+
+- **Plan entitlements:** added `src/engine/plans.ts` (Foundation / Professional / Enterprise limits). Cloud workspace creation and invites now go through server endpoints that assign Foundation by default and enforce `maxTenants`, `maxMembers`, and `aiAnalyst` entitlement; plan upgrades only via platform-admin `/api/v1/tenants/:tenantId/plan`; Firestore client tenant/member creates are denied; UI shows entitlements and disables plan self-upgrade.
+- **Server-mediated cloud lifecycle:** `/api/v1/me/tenants`, `POST /api/v1/tenants`, tenant invite create/list/revoke, `/api/v1/invites/accept` (verified email must match invite, single-use, 7-day expiry, transactional member + membership-index creation), and `/api/v1/tenants/:tenantId/plan`.
+- **Cloud chain linearisation:** `/api/v1/audit/append` performs the audit + evidence hash-chain append inside an Admin Firestore transaction against per-tenant `chainHeads/{auditLogs|evidence}` documents. Client direct writes to `auditLogs`, `evidence` and `chainHeads` are denied; original role is derived server-side from membership.
+- **Email-bound invites:** invite links carry a one-time raw token (`?inviteToken=…`); only the SHA-256 hash is stored. Acceptance creates the member + per-user membership index transactionally; client team invites are tenant-scoped and revoked server-side.
+- **Multi-instance rate limiting + email queue:** API limiters use Firestore transactions (`rateLimits`) with bounded in-memory fallback; the email notifier persists events to `emailEvents`, reserves the hourly Resend budget in `emailState/budget`, and shares pause state via `emailState/control` when Admin Firestore is configured.
+- **Firestore Emulator rule suite:** added `tests/firestore.rules.emu.mjs` (9 emulator-backed tests) and `npm run test:rules` / `npm run test:all`; rules deploy config targets the named database.
+- **Residuals intentionally remaining:** provider billing/checkout is still an external commercial process (plans are server-assigned entitlements, not payment collection); authenticated analyst per-tenant in-flight dedupe remains per-instance (rate limits are shared); legacy local device workspaces/personas remain demo-only and cannot write protected cloud collections directly.
