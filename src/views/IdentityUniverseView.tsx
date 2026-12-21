@@ -10,11 +10,14 @@ import {
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { calculateNodeRisk } from '../engine/risk';
+import { rowsToCsvWithBom } from '../engine/export';
 import { DetailDrawer, SeverityLabel } from '../components/ui';
 import { GraphNode } from '../engine/types';
 
 export const IdentityUniverseView: React.FC = () => {
-  const { nodes, edges, navigate, openAnalystWithPrompt } = useWorkspace();
+  const { nodes, edges, navigate, openAnalystWithPrompt, hasPermission } =
+    useWorkspace();
+  const canExport = hasPermission('export_reports');
 
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
@@ -63,21 +66,21 @@ export const IdentityUniverseView: React.FC = () => {
   }, [enriched, categoryFilter, hygieneFilter, search]);
 
   const exportCsv = () => {
-    const header = ['id', 'displayName', 'category', 'provider', 'owner', 'environment', 'state', 'privilegeLevel', 'riskScore'].join(',');
-    const rows = filtered.map(({ node, risk }) =>
-      [
+    const rows: Array<Array<unknown>> = [
+      ['id', 'displayName', 'category', 'provider', 'owner', 'environment', 'state', 'privilegeLevel', 'riskScore'],
+      ...filtered.map(({ node, risk }) => [
         node.id,
-        `"${node.displayName.replace(/"/g, '""')}"`,
+        node.displayName,
         node.category,
-        `"${node.provider}"`,
-        `"${node.owner ?? 'Unowned'}"`,
+        node.provider,
+        node.owner ?? 'Unowned',
         node.environment,
         node.accountState,
         node.privilegeLevel,
         risk.totalScore,
-      ].join(','),
-    );
-    const blob = new Blob([[header, ...rows].join('\n')], {
+      ]),
+    ];
+    const blob = new Blob([rowsToCsvWithBom(rows)], {
       type: 'text/csv;charset=utf-8;',
     });
     const url = URL.createObjectURL(blob);
@@ -178,7 +181,9 @@ export const IdentityUniverseView: React.FC = () => {
         <button
           type="button"
           onClick={exportCsv}
-          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] hover:border-[#86C7CF]"
+          disabled={!canExport}
+          title={!canExport ? 'Role lacks export permission' : 'Export identity universe CSV'}
+          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] hover:border-[#86C7CF] disabled:opacity-40"
         >
           <Download className="w-3.5 h-3.5 text-[#86C7CF]" />
           Export CSV
@@ -186,27 +191,55 @@ export const IdentityUniverseView: React.FC = () => {
       </div>
 
       {/* Table or Card Grid */}
-      {viewMode === 'table' ? (
+      {filtered.length === 0 ? (
+        <div className="rounded-xl border border-[#293638] bg-[#11191B] p-8 text-center space-y-2">
+          <div className="text-sm font-medium text-[#E9E7DF]">
+            No identities match the current filters
+          </div>
+          <p className="text-xs text-[#A3B1AC]">
+            Adjust the search, category, or hygiene filter to widen the results.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setSearch('');
+              setCategoryFilter('all');
+              setHygieneFilter('all');
+            }}
+            className="mt-2 px-3 py-1.5 rounded-md bg-[#E99A65] text-[#0B1012] text-xs font-semibold"
+          >
+            Clear Filters
+          </button>
+        </div>
+      ) : viewMode === 'table' ? (
         <div className="rounded-xl border border-[#293638] bg-[#11191B] overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="border-b border-[#293638] bg-[#0B1012] text-[#A3B1AC] font-mono uppercase text-[11px]">
                 <tr>
-                  <th className="py-3 px-4">Identity</th>
-                  <th className="py-3 px-4">Type</th>
-                  <th className="py-3 px-4">Provider</th>
-                  <th className="py-3 px-4">Owner</th>
-                  <th className="py-3 px-4">State</th>
-                  <th className="py-3 px-4">Edges</th>
-                  <th className="py-3 px-4">Risk</th>
+                  <th scope="col" className="py-3 px-4">Identity</th>
+                  <th scope="col" className="py-3 px-4">Type</th>
+                  <th scope="col" className="py-3 px-4">Provider</th>
+                  <th scope="col" className="py-3 px-4">Owner</th>
+                  <th scope="col" className="py-3 px-4">State</th>
+                  <th scope="col" className="py-3 px-4">Edges</th>
+                  <th scope="col" className="py-3 px-4">Risk</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#293638]/70">
                 {filtered.map(({ node, risk, degree }) => (
                   <tr
                     key={node.id}
+                    tabIndex={0}
+                    aria-label={`Inspect ${node.displayName}`}
                     onClick={() => setInspectedNode(node)}
-                    className="hover:bg-[#182326] cursor-pointer transition-colors"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setInspectedNode(node);
+                      }
+                    }}
+                    className="hover:bg-[#182326] focus:bg-[#182326] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#E99A65] cursor-pointer transition-colors"
                   >
                     <td className="py-3 px-4">
                       <div className="font-medium text-[#E9E7DF]">

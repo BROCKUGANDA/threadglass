@@ -163,7 +163,7 @@ export const AiAnalystPanel: React.FC = () => {
     if (draftBusy) return;
     setDraftBusy(true);
     try {
-      await createRemediationDraft({
+      const res = await createRemediationDraft({
         title: act.title,
         findingId: 'ai-analyst-recommendation',
         targetEdgeId: act.targetEdgeId,
@@ -171,7 +171,7 @@ export const AiAnalystPanel: React.FC = () => {
         proposedPermission: 'Restrict or revoke transitive edge',
         businessJustification: act.rationale,
       });
-      if (!analystOpenRef.current) return;
+      if (!res.ok || !analystOpenRef.current) return;
       setAnalystOpen(false);
       navigate('remediation');
     } finally {
@@ -183,8 +183,8 @@ export const AiAnalystPanel: React.FC = () => {
     if (ruleBusy) return;
     setRuleBusy(true);
     try {
-      await upsertPathSpecRule(yamlText);
-      if (!analystOpenRef.current) return;
+      const res = await upsertPathSpecRule(yamlText);
+      if (!res.ok || !analystOpenRef.current) return;
       setAnalystOpen(false);
       navigate('pathspec');
     } finally {
@@ -210,14 +210,15 @@ export const AiAnalystPanel: React.FC = () => {
               {activeTenant.name} · Read-Only Graph Tool Reasoning
             </h2>
           </div>
-          <button
-            type="button"
-            onClick={() => setAnalystOpen(false)}
-            aria-label="Close AI Security Analyst"
-            className="p-2 rounded-md border border-[#293638] text-[#A3B1AC] hover:text-[#E9E7DF]"
-          >
-            <X className="w-4 h-4" />
-          </button>
+              <button
+                type="button"
+                onClick={() => setAnalystOpen(false)}
+                disabled={draftBusy || ruleBusy}
+                aria-label="Close AI Security Analyst"
+                className="p-2 rounded-md border border-[#293638] text-[#A3B1AC] hover:text-[#E9E7DF] disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
@@ -274,7 +275,7 @@ export const AiAnalystPanel: React.FC = () => {
                 <button
                   key={p}
                   type="button"
-                  disabled={loading}
+                  disabled={loading || !activeTenant.aiEnabled}
                   onClick={() => {
                     setQueryInput(p);
                     submitQuery(p);

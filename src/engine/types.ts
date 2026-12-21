@@ -254,6 +254,7 @@ export interface EvidenceRecord {
   observedAt: string;
   normalizationVersion: string;
   hash: string;
+  chainPayload?: string;
   prevHash: string;
   redactionStatus: 'clean' | 'redacted';
   confidence: ConfidenceLevel;
@@ -272,6 +273,7 @@ export interface AuditEvent {
   targetId: string;
   timestamp: string;
   hash: string;
+  chainPayload?: string;
   prevHash: string;
   details: string;
 }

@@ -37,7 +37,9 @@ export const OnboardingHubView: React.FC = () => {
     removeTeamInvite,
     navigate,
     activeTenant,
+    hasPermission,
   } = useWorkspace();
+  const canInvite = hasPermission('manage_members');
 
   const [categoryFilter, setCategoryFilter] = useState<
     'All' | OnboardingChecklistStep['category']
@@ -384,11 +386,19 @@ export const OnboardingHubView: React.FC = () => {
                 </select>
                 <button
                   type="submit"
-                  className="px-3.5 py-2 rounded-md bg-[#22D3EE] text-[#061014] text-xs font-semibold hover:bg-[#67e8f9] whitespace-nowrap"
+                  disabled={!canInvite}
+                  title={!canInvite ? 'Requires Owner or CISO persona' : undefined}
+                  className="px-3.5 py-2 rounded-md bg-[#22D3EE] text-[#061014] text-xs font-semibold hover:bg-[#67e8f9] disabled:opacity-40 whitespace-nowrap"
                 >
                   Send Invite
                 </button>
               </div>
+              {!canInvite && (
+                <div className="text-[11px] text-[#E8BF73]">
+                  Inviting teammates requires the Owner or CISO persona. Switch persona in
+                  Administration or Remediation Studio.
+                </div>
+              )}
               {inviteError && (
                 <div className="text-[11px] text-[#FB7185]">{inviteError}</div>
               )}

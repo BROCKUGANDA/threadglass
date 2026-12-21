@@ -71,6 +71,7 @@ export const CounterfactualLabView: React.FC = () => {
     edges,
     mitigatedEdgeIds,
     toggleMitigatedEdge,
+    applyMitigationSet,
     resetMitigations,
     scenarios,
     saveScenario,
@@ -448,10 +449,12 @@ export const CounterfactualLabView: React.FC = () => {
                   key={sc.id}
                   type="button"
                   onClick={() => {
+                    setPlaying(false);
                     setCompromisedId(sc.compromisedId);
                     setScenarioType(sc.scenarioType);
                     setMaxHops(sc.maxHops);
                     setCurrentHop(sc.maxHops);
+                    applyMitigationSet(sc.mitigatedEdgeIds ?? []);
                   }}
                   className="w-full text-left rounded border border-[#293638] bg-[#0B1012] p-2 hover:border-[#86C7CF]/60 transition-colors"
                 >

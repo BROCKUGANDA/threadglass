@@ -291,7 +291,33 @@ export function validateTeamInviteEmail(email: string): {
   if (!trimmed) {
     return { valid: false, error: 'Enter a teammate email address.' };
   }
-  if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(trimmed)) {
+  if (trimmed.length > 254) {
+    return { valid: false, error: 'Email address exceeds 254 characters.' };
+  }
+  const atIndex = trimmed.indexOf('@');
+  if (atIndex <= 0 || atIndex !== trimmed.lastIndexOf('@')) {
+    return { valid: false, error: 'Provide a valid corporate email address.' };
+  }
+  const local = trimmed.slice(0, atIndex);
+  const domain = trimmed.slice(atIndex + 1);
+  const localValid =
+    local.length <= 64 &&
+    /^[a-z0-9!#$%&'*+/=?^_`{|}~.-]+$/.test(local) &&
+    !local.startsWith('.') &&
+    !local.endsWith('.') &&
+    !local.includes('..');
+  const labels = domain.split('.');
+  const domainValid =
+    domain.length <= 253 &&
+    labels.length >= 2 &&
+    labels.every(
+      (label) =>
+        label.length >= 1 &&
+        label.length <= 63 &&
+        /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label),
+    ) &&
+    /^[a-z]{2,63}$/.test(labels[labels.length - 1]);
+  if (!localValid || !domainValid) {
     return { valid: false, error: 'Provide a valid corporate email address.' };
   }
   return { valid: true, error: null };
@@ -383,13 +409,12 @@ export function buildOnboardingChecklist(params: {
       id: 'step-run-pathspec',
       order: 5,
       title: 'Execute PathSpec Invariant Suite',
-      description: 'Run deterministic reachability assertions and inspect PASS/FAIL evidence.',
+      description:
+        'Run the PathSpec suite beyond the seeded baseline so verified execution evidence accumulates.',
       category: 'Governance',
-      autoDetected: historyList.length > 5 || visitedList.includes('pathspec'),
+      autoDetected: historyList.length > 5,
       completed:
-        historyList.length > 5 ||
-        visitedList.includes('pathspec') ||
-        isManual('step-run-pathspec'),
+        historyList.length > 5 || isManual('step-run-pathspec'),
       targetPage: 'pathspec',
       ctaLabel: 'Run PathSpec',
     },
@@ -410,12 +435,11 @@ export function buildOnboardingChecklist(params: {
       title: 'Review or Simulate a Remediation Plan',
       description: 'Evaluate least-privilege permission diffs with Separation of Duties governance.',
       category: 'Governance',
-      autoDetected:
-        remediationList.some((r) => r.status === 'verified' || r.status === 'applied_sim') ||
-        visitedList.includes('remediation'),
+      autoDetected: remediationList.some(
+        (r) => r.status === 'verified' || r.status === 'applied_sim',
+      ),
       completed:
         remediationList.some((r) => r.status === 'verified' || r.status === 'applied_sim') ||
-        visitedList.includes('remediation') ||
         isManual('step-remediation-flow'),
       targetPage: 'remediation',
       ctaLabel: 'Open Studio',
@@ -435,7 +459,8 @@ export function buildOnboardingChecklist(params: {
       id: 'step-configure-alerts-snapshots',
       order: 9,
       title: 'Arm Automated Alert Rule or Capture Snapshot',
-      description: 'Configure continuous drift rules or capture a posture baseline snapshot.',
+      description:
+        'Create an additional alert rule beyond seeded defaults or capture a new posture snapshot.',
       category: 'Automation',
       autoDetected: alertRulesCount > 3 || snapshotsCount > 1,
       completed:
@@ -449,13 +474,12 @@ export function buildOnboardingChecklist(params: {
       id: 'step-team-or-report',
       order: 10,
       title: 'Invite Team Member or Export Executive Report',
-      description: 'Add a collaborator with RBAC roles or download a posture packet.',
+      description:
+        'Add a collaborator with RBAC roles, or export a posture packet from Reports and check this step off manually.',
       category: 'Automation',
-      autoDetected: teamInvitesCount > 0 || visitedList.includes('reports'),
+      autoDetected: teamInvitesCount > 0,
       completed:
-        teamInvitesCount > 0 ||
-        visitedList.includes('reports') ||
-        isManual('step-team-or-report'),
+        teamInvitesCount > 0 || isManual('step-team-or-report'),
       targetPage: 'reports',
       ctaLabel: 'Open Reports',
     },
@@ -474,7 +498,10 @@ export function computeOnboardingProgress(steps: OnboardingChecklistStep[]): {
   const completedCount = stepList.filter((s) => s.completed).length;
   const percentComplete =
     totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
-  const nextStep = stepList.find((s) => !s.completed) ?? null;
+  const orderedSteps = [...stepList].sort(
+    (a, b) => (Number(a?.order) || 0) - (Number(b?.order) || 0),
+  );
+  const nextStep = orderedSteps.find((s) => !s.completed) ?? null;
 
   let milestoneTier: 'Starter' | 'Calibrated' | 'Operator Ready' | 'Zero-Trust Certified' =
     'Starter';

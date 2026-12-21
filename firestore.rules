@@ -33,10 +33,8 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isVerified() && (
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-        request.auth.token.email == 'otemaach@gmail.com'
-      );
+      return isVerified() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid));
     }
 
     function isTenantMember(tenantId) {
@@ -227,7 +225,7 @@ service cloud.firestore {
 
     match /tenants/{tenantId} {
       allow get: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
-      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isTenantMember(tenantId) || isAdmin());
       allow create: if isValidId(tenantId) && isVerified() &&
         isValidTenant(incoming()) &&
         incoming().id == tenantId &&
@@ -240,6 +238,7 @@ service cloud.firestore {
         incoming().ownerId == existing().ownerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
+        (incoming().plan == existing().plan || isAdmin()) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'plan', 'retentionDays', 'aiEnabled', 'updatedAt']);
       allow delete: if false;
 
@@ -267,6 +266,11 @@ service cloud.firestore {
           incoming().tenantId == existing().tenantId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
+          (
+            isAdmin() ||
+            incoming().role == existing().role ||
+            (existing().role != 'owner' && incoming().role != 'owner' && isTenantAdmin(tenantId))
+          ) &&
           incoming().diff(existing()).affectedKeys().hasOnly(['role', 'displayName', 'status', 'updatedAt']);
         allow delete: if false;
       }
@@ -337,8 +341,19 @@ service cloud.firestore {
             (
               existing().status != 'verified' &&
               (
-                (incoming().status != 'approved' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'beforePathCount', 'afterPathCount', 'preservationPassed', 'updatedAt'])) ||
-                (isTenantAdmin(tenantId) && incoming().status == 'approved' && incoming().approvedBy == request.auth.uid && request.auth.uid != existing().proposedBy && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvedBy', 'updatedAt']))
+                (
+                  isTenantEditor(tenantId) &&
+                  existing().proposedBy == request.auth.uid &&
+                  incoming().status in ['proposed', 'simulated', 'in_review'] &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['status', 'beforePathCount', 'afterPathCount', 'preservationPassed', 'updatedAt'])
+                ) ||
+                (
+                  isTenantAdmin(tenantId) &&
+                  incoming().status == 'approved' &&
+                  incoming().approvedBy == request.auth.uid &&
+                  request.auth.uid != existing().proposedBy &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvedBy', 'updatedAt'])
+                )
               )
             )
           );

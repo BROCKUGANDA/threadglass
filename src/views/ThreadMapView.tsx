@@ -143,6 +143,7 @@ export const ThreadMapView: React.FC = () => {
     toggleMitigatedEdge,
     navigate,
     openAnalystWithPrompt,
+    createRemediationDraft,
   } = useWorkspace();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -380,13 +381,23 @@ export const ThreadMapView: React.FC = () => {
           >
             <option value="all">All Categories ({nodes.length})</option>
             <option value="human">Human Identities</option>
+            <option value="privileged">Privileged Users</option>
+            <option value="external">External Identities</option>
             <option value="ai_agent">AI Agents</option>
+            <option value="agent_sub">Sub-Agents</option>
             <option value="mcp_server">MCP Servers</option>
             <option value="service">Service Accounts</option>
+            <option value="workload">Workloads</option>
             <option value="oauth_app">OAuth Apps</option>
             <option value="api_token">API Tokens</option>
             <option value="database">Databases</option>
+            <option value="repository">Repositories</option>
             <option value="secret_vault">Secret Vaults</option>
+            <option value="cloud_storage">Cloud Storage</option>
+            <option value="analytics_mart">Analytics Marts</option>
+            <option value="admin_console">Admin Consoles</option>
+            <option value="saas_app">SaaS Apps</option>
+            <option value="api_gateway">API Gateways</option>
           </select>
 
           <select
@@ -402,9 +413,15 @@ export const ThreadMapView: React.FC = () => {
             <option value="CONNECTS_TO">CONNECTS_TO</option>
             <option value="ASSUMES_ROLE">ASSUMES_ROLE</option>
             <option value="DELEGATES_TO">DELEGATES_TO</option>
+            <option value="SPAWNED_BY">SPAWNED_BY</option>
+            <option value="TRUSTS">TRUSTS</option>
             <option value="READS">READS</option>
             <option value="WRITES">WRITES</option>
             <option value="ADMINISTERS">ADMINISTERS</option>
+            <option value="OWNS">OWNS</option>
+            <option value="AUTHENTICATES_TO">AUTHENTICATES_TO</option>
+            <option value="CAN_ACCESS">CAN_ACCESS</option>
+            <option value="CONTAINS">CONTAINS</option>
           </select>
 
           <button
@@ -599,11 +616,23 @@ export const ThreadMapView: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => navigate('remediation')}
-                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-md border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] hover:border-[#86C7CF]/60"
+                  onClick={() => {
+                    const edge = selectedEdge;
+                    void createRemediationDraft({
+                      title: `Mitigate ${edge.source} → ${edge.target} (${edge.type})`,
+                      findingId: `thread-map-${edge.id}`,
+                      targetEdgeId: edge.id,
+                      proposedAction: 'remove_edge',
+                      proposedPermission: edge.permissionScope,
+                      businessJustification: `Counterfactual mitigation drafted from Thread Map edge ${edge.id} (${edge.type}, ${edge.sourceSystem}).`,
+                    }).then((res) => {
+                      if (res.ok) navigate('remediation');
+                    });
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-md border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] hover:border-[#86C7CF]/70"
                 >
                   <Wrench className="w-3.5 h-3.5 text-[#86C7CF]" />
-                  Open in Remediation Studio
+                  Draft Remediation from Edge
                 </button>
               </div>
             </>

@@ -75,9 +75,20 @@ export function findBoundedPaths(
   options: TraversalOptions = {},
 ): { paths: AttackPath[]; truncated: boolean } {
   if (options == null) options = {};
-  const maxHops = Math.min(Math.max(options.maxHops ?? 8, 1), 12);
-  const maxPaths = Math.min(options.maxPaths ?? 25, 1000);
-  const maxVisitedSteps = Math.min(options.maxVisitedSteps ?? 4000, 50000);
+  const maxHops = Math.min(Math.max(Math.floor(Number(options.maxHops ?? 8)) || 8, 1), 12);
+  const requestedMaxPaths = Math.floor(Number(options.maxPaths ?? 25));
+  const maxPaths = Math.min(
+    Math.max(Number.isFinite(requestedMaxPaths) ? requestedMaxPaths : 25, 1),
+    1000,
+  );
+  const requestedMaxSteps = Math.floor(Number(options.maxVisitedSteps ?? 4000));
+  const maxVisitedSteps = Math.min(
+    Math.max(Number.isFinite(requestedMaxSteps) ? requestedMaxSteps : 4000, 1),
+    50000,
+  );
+  // Gather a wider candidate pool so truncation still returns the highest-risk
+  // paths rather than whichever paths DFS happened to find first.
+  const collectLimit = Math.min(1000, Math.max(maxPaths, maxPaths * 4));
   const environment = options.environment ?? 'all';
   const includeIndirect = options.includeIndirect ?? true;
 
@@ -103,7 +114,7 @@ export function findBoundedPaths(
   const onPath = new Set<string>([sourceId]);
 
   function dfs(nodeId: string, depth: number) {
-    if (results.length >= maxPaths || steps >= maxVisitedSteps) {
+    if (results.length >= collectLimit || steps >= maxVisitedSteps) {
       truncated = true;
       return;
     }
@@ -180,6 +191,10 @@ export function findBoundedPaths(
   dfs(sourceId, 0);
 
   results.sort((a, b) => b.risk.totalScore - a.risk.totalScore || a.hops - b.hops);
+  if (results.length > maxPaths) {
+    results.length = maxPaths;
+    truncated = true;
+  }
   return { paths: results, truncated };
 }
 
@@ -190,15 +205,16 @@ export function computeBlastRadius(
   options: TraversalOptions = {},
 ): BlastRadiusResult {
   if (options == null) options = {};
-  const maxHops = Math.min(Math.max(options.maxHops ?? 6, 1), 10);
+  const maxHops = Math.min(Math.max(Math.floor(Number(options.maxHops ?? 6)) || 6, 1), 10);
   const environment = options.environment ?? 'all';
+  const includeIndirect = options.includeIndirect ?? true;
   const nodeMap = new Map((nodes ?? []).map((n) => [n.id, n]));
   const effectiveEdges = applyCounterfactualOverlay(
     edges ?? [],
     options.mitigatedEdgeIds,
     options.injectedEdges,
   );
-  const adj = buildAdjacency(effectiveEdges, environment, true);
+  const adj = buildAdjacency(effectiveEdges, environment, includeIndirect);
 
   if (!nodeMap.has(startNodeId)) {
     return {
@@ -219,25 +235,26 @@ export function computeBlastRadius(
 
   while (queue.length > 0) {
     const current = queue.shift()!;
+    // Skip stale queue entries superseded by a shorter discovery path.
+    if (visitedDepth.get(current.id) !== current.hop) continue;
     if (current.hop >= maxHops) continue;
 
     const outgoing = adj.get(current.id) ?? [];
     for (const edge of outgoing) {
       if (!nodeMap.has(edge.target) || edge.target === current.id) continue;
       const nextHop = current.hop + 1;
-      const layer = hopMap.get(nextHop) ?? {
-        nodeIds: new Set<string>(),
-        edgeIds: new Set<string>(),
-      };
-      layer.edgeIds.add(edge.id);
-
       const prevDepth = visitedDepth.get(edge.target);
       if (prevDepth === undefined || nextHop < prevDepth) {
         visitedDepth.set(edge.target, nextHop);
+        const layer = hopMap.get(nextHop) ?? {
+          nodeIds: new Set<string>(),
+          edgeIds: new Set<string>(),
+        };
         layer.nodeIds.add(edge.target);
+        layer.edgeIds.add(edge.id);
+        hopMap.set(nextHop, layer);
         queue.push({ id: edge.target, hop: nextHop });
       }
-      hopMap.set(nextHop, layer);
     }
   }
 
@@ -271,7 +288,7 @@ export function computeBlastRadius(
         ...options,
         maxHops,
         maxPaths: 5,
-        includeIndirect: true,
+        includeIndirect,
         mitigatedEdgeIds: [],
         injectedEdges: [],
       },
@@ -299,6 +316,38 @@ export function computeBlastRadius(
     hopLayers,
     truncated,
   };
+}
+
+/**
+ * Chooses the safest single edge to break on a path: prefers intermediate
+ * delegation / role-assumption / connector bridges over the entry edge and
+ * the final write edge, and never recommends a legitimate required grant
+ * when alternatives exist.
+ */
+export function selectPreferredBreakEdge(
+  pathEdgeIds: string[],
+  edges: GraphEdge[],
+): string {
+  const edgeList = edges ?? [];
+  const orderedEdges = (pathEdgeIds ?? [])
+    .map((id) => edgeList.find((e) => e.id === id))
+    .filter((e): e is GraphEdge => Boolean(e));
+  if (orderedEdges.length === 0) return '';
+  const nonLegitimate = orderedEdges.filter((e) => !e.isLegitimateRequired);
+  const intermediate = nonLegitimate.filter((e) => {
+    const idx = orderedEdges.indexOf(e);
+    return idx > 0 && idx < orderedEdges.length - 1;
+  });
+  const bridgeTypes = new Set(['ASSUMES_ROLE', 'DELEGATES_TO', 'CONNECTS_TO', 'TRUSTS']);
+  const pool = intermediate.length > 0 ? intermediate : nonLegitimate;
+  const preferred = pool.find((e) => bridgeTypes.has(e.type));
+  const chosen =
+    preferred ??
+    intermediate[0] ??
+    nonLegitimate.find((e) => orderedEdges.indexOf(e) > 0) ??
+    nonLegitimate[0] ??
+    orderedEdges[orderedEdges.length - 1];
+  return chosen?.id ?? pathEdgeIds[pathEdgeIds.length - 1] ?? '';
 }
 
 export function detectCircularDelegations(
@@ -329,7 +378,8 @@ export function detectCircularDelegations(
     const walk = (curr: string, depth: number) => {
       if (depth > 5 || cycles.length >= 10) return;
       for (const edge of adj.get(curr) ?? []) {
-        if (!nodeMap.has(edge.target)) continue;
+        const targetNode = nodeMap.get(edge.target);
+        if (!targetNode || targetNode.kind !== 'identity') continue;
         if (edge.target === startNode.id) {
           const key = canonicalCycleKey(stack);
           if (!seenCycleKeys.has(key)) {

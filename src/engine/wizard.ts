@@ -85,12 +85,12 @@ export const STARTER_PATHSPEC_TEMPLATES: StarterTemplateSpec[] = [
 ];
 
 export function slugifyOrganization(name: string): string {
-  return name
+  return String(name ?? '')
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 40);
+    .slice(0, 40)
+    .replace(/^-+|-+$/g, '');
 }
 
 export function createInitialWizardState(
@@ -121,13 +121,14 @@ export function createInitialWizardState(
   };
 }
 
-const DOMAIN_REGEX = /^(?!-)[a-z0-9-]+(\.[a-z0-9-]+)+$/i;
-const SLUG_REGEX = /^[a-z0-9][a-z0-9-]{1,39}$/;
+const DOMAIN_REGEX =
+  /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+const SLUG_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
 
 export function validateStep1(state: WizardConfigState): StepValidationResult {
-  const name = state.organizationName.trim();
-  const slug = state.organizationSlug.trim();
-  const domain = state.primaryDomain.trim();
+  const name = String(state?.organizationName ?? '').trim();
+  const slug = String(state?.organizationSlug ?? '').trim();
+  const domain = String(state?.primaryDomain ?? '').trim();
 
   const orgNameValid = name.length >= 3 && name.length <= 64;
   const slugValid = SLUG_REGEX.test(slug);
@@ -184,9 +185,8 @@ export function validateStep2(
   state: WizardConfigState,
   connectors: IntegrationConnector[],
 ): StepValidationResult {
-  const selected = connectors.filter((c) =>
-    state.selectedConnectorIds.includes(c.id),
-  );
+  const selectedIds = state?.selectedConnectorIds ?? [];
+  const selected = (connectors ?? []).filter((c) => selectedIds.includes(c.id));
   const hasCoreDirectoryOrCloud = selected.some(
     (c) =>
       c.category === 'Identity Providers' || c.category === 'Cloud Platforms',
@@ -239,22 +239,24 @@ export function validateStep2(
 }
 
 export function validateStep3(state: WizardConfigState): StepValidationResult {
-  const hopsValid = state.maxHopDepth >= 2 && state.maxHopDepth <= 8;
-  const thresholdValid =
-    state.riskAlertThreshold >= 40 && state.riskAlertThreshold <= 95;
-  const retentionValid =
-    state.retentionDays >= 90 && state.retentionDays <= 730;
-  const templatesValid = state.starterRuleTemplateIds.length >= 1;
+  const maxHopDepth = Number(state?.maxHopDepth);
+  const riskAlertThreshold = Number(state?.riskAlertThreshold);
+  const retentionDays = Number(state?.retentionDays);
+  const templateIds = state?.starterRuleTemplateIds ?? [];
+  const hopsValid = maxHopDepth >= 2 && maxHopDepth <= 8;
+  const thresholdValid = riskAlertThreshold >= 40 && riskAlertThreshold <= 95;
+  const retentionValid = retentionDays >= 90 && retentionDays <= 730;
+  const templatesValid = templateIds.length >= 1;
 
   const fields: Record<string, FieldValidationResult> = {
     maxHopDepth: hopsValid
       ? {
           valid: true,
-          tone: state.maxHopDepth >= 7 ? 'warning' : 'ok',
+          tone: maxHopDepth >= 7 ? 'warning' : 'ok',
           message:
-            state.maxHopDepth >= 7
-              ? `${state.maxHopDepth}-hop deep scan enabled (higher compute latency).`
-              : `${state.maxHopDepth}-hop traversal balances depth and real-time latency.`,
+            maxHopDepth >= 7
+              ? `${maxHopDepth}-hop deep scan enabled (higher compute latency).`
+              : `${maxHopDepth}-hop traversal balances depth and real-time latency.`,
         }
       : {
           valid: false,
@@ -265,18 +267,29 @@ export function validateStep3(state: WizardConfigState): StepValidationResult {
       ? {
           valid: true,
           tone: 'ok',
-          message: `Findings scoring >= ${state.riskAlertThreshold}/100 trigger escalation.`,
+          message: `Findings scoring >= ${riskAlertThreshold}/100 trigger escalation.`,
         }
       : {
           valid: false,
           tone: 'error',
           message: 'Risk alert threshold must sit between 40 and 95.',
         },
+    retentionDays: retentionValid
+      ? {
+          valid: true,
+          tone: 'ok',
+          message: `${retentionDays}-day evidence retention window verified.`,
+        }
+      : {
+          valid: false,
+          tone: 'error',
+          message: 'Evidence retention must be between 90 and 730 days.',
+        },
     starterRules: templatesValid
       ? {
           valid: true,
           tone: 'ok',
-          message: `${state.starterRuleTemplateIds.length} PathSpec invariant(s) queued for activation.`,
+          message: `${templateIds.length} PathSpec invariant(s) queued for activation.`,
         }
       : {
           valid: false,
@@ -304,6 +317,20 @@ export function validateWizardStep(
   if (step === 1) return validateStep1(state);
   if (step === 2) return validateStep2(state, connectors);
   if (step === 3) return validateStep3(state);
+  if (step !== 4) {
+    return {
+      step,
+      valid: false,
+      summary: `Unknown wizard step "${String(step)}".`,
+      fields: {
+        step: {
+          valid: false,
+          tone: 'error',
+          message: 'Wizard step must be 1, 2, 3, or 4.',
+        },
+      },
+    };
+  }
 
   const s1 = validateStep1(state);
   const s2 = validateStep2(state, connectors);
@@ -336,15 +363,17 @@ export function computeWizardReadinessScore(
   connectors: IntegrationConnector[],
 ): number {
   let score = 0;
-  if (validateStep1(state).valid) score += 28;
+  if (validateStep1(state).valid) score += 30;
   if (validateStep2(state, connectors).valid) {
-    score += 24 + Math.min(12, state.selectedConnectorIds.length * 2);
+    const validSelectedCount = (connectors ?? []).filter((c) =>
+      (state?.selectedConnectorIds ?? []).includes(c.id),
+    ).length;
+    score += 26 + Math.min(10, validSelectedCount * 2);
   }
   if (validateStep3(state).valid) {
     score += 22;
-    if (state.enforceSeparationOfDuties) score += 6;
-    if (state.autoFlagUnownedAgents) score += 4;
-    if (state.aiEnabled) score += 4;
+    if (state?.enforceSeparationOfDuties) score += 6;
+    if (state?.autoFlagUnownedAgents) score += 6;
   }
   return Math.min(100, score);
 }
@@ -355,18 +384,23 @@ export function buildPathSpecYamlFromTemplate(
 ): string | null {
   const tpl = STARTER_PATHSPEC_TEMPLATES.find((t) => t.id === templateId);
   if (!tpl) return null;
+  const numericHops = Number(maxHopDepth);
+  const hops = Number.isFinite(numericHops)
+    ? Math.max(2, Math.min(8, Math.floor(numericHops)))
+    : 2;
+  const yamlString = (value: string): string => JSON.stringify(String(value ?? ''));
   return [
-    `id: ${tpl.ruleId}`,
-    `name: "${tpl.name}"`,
+    `id: ${JSON.stringify(tpl.ruleId)}`,
+    `name: ${yamlString(tpl.name)}`,
     `version: 1`,
-    `description: "${tpl.summary}"`,
+    `description: ${yamlString(tpl.summary)}`,
     `subject:`,
-    `  identity: ${tpl.subjectIdentity}`,
+    `  identity: ${yamlString(tpl.subjectIdentity)}`,
     `target:`,
-    `  resource: ${tpl.targetResource}`,
+    `  resource: ${yamlString(tpl.targetResource)}`,
     `condition:`,
     `  type: ${tpl.conditionType}`,
-    `  maximum_hops: ${Math.max(2, Math.min(8, maxHopDepth))}`,
+    `  maximum_hops: ${hops}`,
     `  environment: all`,
     `verification:`,
     `  require_evidence: true`,

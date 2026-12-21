@@ -10,10 +10,12 @@ import {
 import {
   getFirestore,
   doc,
+  getDoc,
   getDocFromServer,
   collection,
   query,
   where,
+  orderBy,
   limit,
   getDocs,
   setDoc,
@@ -56,14 +58,9 @@ export interface FirestoreErrorInfo {
   path: string | null;
   authInfo: {
     userId?: string | null;
-    email?: string | null;
     emailVerified?: boolean | null;
     isAnonymous?: boolean | null;
     tenantId?: string | null;
-    providerInfo?: Array<{
-      providerId?: string | null;
-      email?: string | null;
-    }>;
   };
 }
 
@@ -74,17 +71,12 @@ export function handleFirestoreError(
 ): never {
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
+    // Never log email addresses or provider payloads; only opaque identifiers.
     authInfo: {
       userId: auth?.currentUser?.uid,
-      email: auth?.currentUser?.email,
       emailVerified: auth?.currentUser?.emailVerified,
       isAnonymous: auth?.currentUser?.isAnonymous,
       tenantId: auth?.currentUser?.tenantId,
-      providerInfo:
-        auth?.currentUser?.providerData?.map((p) => ({
-          providerId: p.providerId,
-          email: p.email,
-        })) || [],
     },
     operationType,
     path,
@@ -99,15 +91,16 @@ export async function testConnection(): Promise<boolean> {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error) {
-    if (
-      error instanceof Error &&
-      error.message.includes('the client is offline')
-    ) {
-      console.error('Please check your Firebase configuration (client offline).');
+    const code = (error as { code?: string })?.code ?? '';
+    const message = error instanceof Error ? error.message : String(error);
+    // Permission denied proves the Firestore backend is reachable and enforcing rules.
+    if (code === 'permission-denied' || /permission[-_]denied/i.test(message)) {
+      return true;
+    }
+    if (/offline|unavailable|network|deadline|timeout|failed to get document/i.test(message)) {
       return false;
     }
-    // Permission denied on /test/connection confirms Firestore server is reachable
-    return true;
+    return false;
   }
 }
 
@@ -127,8 +120,10 @@ export {
   onAuthStateChanged,
   collection,
   doc,
+  getDoc,
   query,
   where,
+  orderBy,
   limit,
   getDocs,
   setDoc,

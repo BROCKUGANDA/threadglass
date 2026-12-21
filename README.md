@@ -10,29 +10,39 @@ THREADGLASS models transitive trust across human users, privileged roles, autono
 Instead of presenting isolated permission lists, THREADGLASS provides:
 
 1. **Thread Map**: Interactive 2D graph visualization (`@xyflow/react`) tracing direct and indirect trust edges, confidence levels (`confirmed`, `inferred`, `simulated`), expired active grants, and multi-hop reachability.
-2. **Counterfactual Exposure Lab**: Blast-radius simulation with hop-by-hop propagation playback and baseline-vs-mitigated comparison.
-3. **PathSpec Studio & CLI**: Executable YAML reachability invariants (`PASS`, `FAIL`, `INCONCLUSIVE`, `ERROR`) that treat missing source evidence as `INCONCLUSIVE` rather than silently passing.
-4. **Evidence-Grounded AI Security Analyst**: Gemini Interactions API (`ai.interactions.create`) reasoning backed by deterministic read-only graph tools, untrusted-metadata sanitization, and credential redaction.
+2. **Counterfactual Exposure Lab**: Blast-radius simulation with hop-by-hop propagation playback, saved scenarios (including their mitigations), and baseline-vs-mitigated comparison.
+3. **PathSpec Studio & CLI**: Executable YAML reachability invariants (`PASS`, `FAIL`, `INCONCLUSIVE`, `ERROR`) that treat missing source evidence as `INCONCLUSIVE` rather than silently passing. Includes a YAML editor and structured builder.
+4. **Evidence-Grounded AI Security Analyst**: Gemini Interactions API reasoning backed by deterministic read-only graph tools, untrusted-metadata sanitization, credential redaction, and permission-aware draft/rule actions.
 5. **Safe Simulation Remediation Studio**: 8-stage counterfactual mitigation workflow (`DISCOVER → ANALYZE → PROPOSE → SIMULATE → REVIEW → APPROVE → APPLY → VERIFY`) enforcing CISO/Owner separation of duties and legitimate-access preservation checks.
-6. **Evidence Vault, Integrations & Reports**: Hash-chained local tamper-evident audit records, JSON snapshot ingestion (`POST /api/v1/integrations/import`), and CSV/JSON/printable reports.
+6. **Composite Posture Score & Snapshot Trend**: A transparent 0–100 score across Exposure Control (40%), PathSpec Assurance (25%), Identity Hygiene (20%), and Telemetry Coverage (15%), with a snapshot-based trend line and one-click quick actions on the Command Overview.
+7. **Evidence Vault, Integrity Verification & Reports**: Canonical hash-chained local audit records with on-demand `prevHash → hash` verification (tamper detection across payload fields), exportable JSON/CSV/printable type-specific reports (with spreadsheet formula-injection guards), and JSON snapshot ingestion (`POST /api/v1/integrations/import`).
+8. **Local Persistence**: Workspace preferences, mitigations, watchlist, alert rules, snapshots, and the evidence/audit chains persist in `localStorage` with schema-validated, quota-safe reads and an Administration reset control.
 
 ## Architecture & Security Model
 
 - **Frontend**: React 19, Vite, Tailwind CSS v4, `@xyflow/react`, Three.js (`TopologyHero3D` landing showcase).
-- **Deterministic Engine (`src/engine/`)**: Bounded DFS/BFS traversal (`graph.ts`), transparent 8-factor risk scoring (`risk.ts`), safe YAML parsing via `js-yaml` `JSON_SCHEMA` + `zod` (`pathspec.ts`), sanitization/redaction/RBAC (`security.ts`).
-- **Backend (`server.ts`)**: Express + Vite middleware server exposing `/api/v1/health`, `/api/v1/pathspec/evaluate`, `/api/v1/integrations/import`, and `/api/v1/ai/analyst`.
-- **Persistence**: Firebase Authentication + Cloud Firestore with tenant-scoped security rules (`firestore.rules`).
+- **Deterministic Engine (`src/engine/`)**: Bounded DFS/BFS traversal (`graph.ts`), transparent 8-factor risk scoring (`risk.ts`), safe YAML parsing via `js-yaml` `JSON_SCHEMA` + `zod` (`pathspec.ts`), sanitization/redaction/RBAC (`security.ts`), chain verification (`integrity.ts`), posture scoring (`posture.ts`), persistence validation (`persistence.ts`), and formula-safe CSV export (`export.ts`).
+- **Backend (`server.ts`)**: Express + Vite middleware server exposing `/api/v1/health`, `/api/v1/pathspec/evaluate`, `/api/v1/integrations/import`, `/api/v1/ai/analyst`, and `/api/v1/admin/*`. Hardening includes security headers (CSP + HSTS in production), `Cache-Control: no-store` on API routes, same-origin enforcement for state-changing API calls, per-IP/per-UID fixed-window rate limits with `RateLimit-*`/`Retry-After` headers, generic client error messages with correlation IDs, startup configuration warnings, and graceful SIGTERM/SIGINT shutdown.
+- **Persistence**: Firebase Authentication + Cloud Firestore with tenant-scoped security rules (`firestore.rules`) — no hardcoded admin emails, owner-role escalation protection, immutable evidence/audit logs, and update-safe PathSpec rule saves.
 
 ## Local Development
 
 ```bash
 npm install
 npm run test
+npm run lint
 npx tsx src/cli/threadglass.ts test
 npm run dev
 ```
 
-Set `GEMINI_API_KEY` in environment secrets to enable live AI Security Analyst reasoning.
+Set `GEMINI_API_KEY` in environment secrets to enable live AI Security Analyst reasoning. See `.env.example` for optional Resend email notifications, `PORT`, `TRUST_PROXY`, and rate-limit configuration.
+
+Production build:
+
+```bash
+npm run build
+NODE_ENV=production npm start
+```
 
 ## CLI Usage
 
@@ -45,8 +55,14 @@ npx tsx src/cli/threadglass.ts diff --mitigate edge-flagship-3-bridge
 
 Exit codes: `0` (all pass), `1` (rule failure or inconclusive evidence), `2` (validation/runtime error).
 
+## Testing
+
+`npm test` runs the deterministic engine tests, server hardening helper tests, and Firestore rule assertions (`src/engine/*.test.ts`, `server/*.test.ts`, `firestore.rules.test.ts`).
+
 ## Scope & Honest Limitations
 
 - Preloaded `NORTHSTAR INDUSTRIES` workspace is a **synthetic demonstration dataset**.
 - Remediations execute against isolated counterfactual workspace snapshots; live production IAM directories are not mutated.
-- Local hash chains (`tg-*`) provide local tamper-evidence rather than third-party cryptographic attestation.
+- Local hash chains (`tg-*`, SHA-256 over canonical record payloads) provide collision-resistant local tamper-evidence rather than third-party cryptographic attestation. Webhook payloads use HMAC-SHA256 when a shared secret is provided.
+- Rate limiting is in-process and suits a single instance; use a shared store when horizontally scaling.
+- See `docs/hardening_audit.md` for the full audit summary, fixes, and residual items.

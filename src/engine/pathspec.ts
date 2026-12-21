@@ -8,7 +8,11 @@ import {
   PathSpecRule,
   RemediationActionType,
 } from './types';
-import { applyCounterfactualOverlay, findBoundedPaths } from './graph';
+import {
+  applyCounterfactualOverlay,
+  findBoundedPaths,
+  selectPreferredBreakEdge,
+} from './graph';
 
 let execSerial = 0;
 
@@ -54,6 +58,17 @@ export function parseAndValidatePathSpecYaml(yamlText: string): ParseValidationR
   }
   if (yamlText.length > 16000) {
     return { valid: false, errors: ['PathSpec YAML exceeds 16KB maximum policy size.'] };
+  }
+  // Reject YAML anchors/aliases/merge keys to prevent alias-expansion abuse
+  // and reference cycles inside policy documents.
+  if (
+    /^\s*<<\s*:/m.test(yamlText) ||
+    /(?:^|[\s:,\[{])[&*][A-Za-z0-9_-]+(?=\s|$|[,}\]])/m.test(yamlText)
+  ) {
+    return {
+      valid: false,
+      errors: ['YAML anchors, aliases, and merge keys are not allowed in PathSpec documents.'],
+    };
   }
   // Never evaluate arbitrary JS/YAML tags: strictly use JSON_SCHEMA
   let parsed: unknown;
@@ -143,6 +158,22 @@ export function evaluatePathSpecRule(
       durationMs: Math.max(2, Date.now() - started),
     };
   }
+  if (rule.enabled === false) {
+    return {
+      executionId,
+      ruleId: rule.id ?? 'unknown',
+      ruleName: rule.name ?? '',
+      version: rule.version ?? 0,
+      outcome: 'ERROR',
+      reason: 'Rule is disabled; enable it before evaluation.',
+      evaluatedAt: new Date().toISOString(),
+      pathsFound: [],
+      evidenceIds: [],
+      missingEvidenceEdgeIds: [],
+      candidateBreakEdgeIds: [],
+      durationMs: Math.max(2, Date.now() - started),
+    };
+  }
   const nodeList = nodes ?? [];
   const edgeList = edges ?? [];
   const nodeMap = new Map(nodeList.map((n) => [n.id, n]));
@@ -199,21 +230,72 @@ export function evaluatePathSpecRule(
 
   const evidenceIds = Array.from(new Set(paths.flatMap((p) => p.evidenceIds)));
 
-  // Minimal candidate breakpoints: prefer intermediate delegation/role edges over breaking direct user invoke
+  // Minimal candidate breakpoints: prefer intermediate delegation/role edges
+  // over breaking direct user invokes or the final write edge.
   const candidateCounts = new Map<string, number>();
   for (const path of paths) {
-    const breakableEdges = path.edgeIds.filter((eid) => {
-      const edge = effectiveEdges.find((e) => e.id === eid);
-      return edge && !edge.isLegitimateRequired;
-    });
-    const preferred = breakableEdges[0];
+    const preferred = selectPreferredBreakEdge(path.edgeIds, effectiveEdges);
     if (preferred) {
-      candidateCounts.set(preferred, (candidateCounts.get(preferred) ?? 0) + 1);
+      const edge = effectiveEdges.find((e) => e.id === preferred);
+      if (edge && !edge.isLegitimateRequired) {
+        candidateCounts.set(preferred, (candidateCounts.get(preferred) ?? 0) + 1);
+      }
     }
   }
   const candidateBreakEdgeIds = Array.from(candidateCounts.entries())
     .sort((a, b) => b[1] - a[1])
     .map(([eid]) => eid);
+
+  // Missing evidence on a relevant boundary OR intermediate edge within the
+  // rule's environment/hop envelope must never be reported as PASS/FAIL.
+  const missingSet = new Set(missingEvidenceEdgeIds);
+  const includeIndirect = rule.verification?.include_indirect_access ?? true;
+  const envEdges = effectiveEdges.filter(
+    (e) =>
+      (rule.condition.environment === 'all' || e.environment === rule.condition.environment) &&
+      (includeIndirect || e.isDirect),
+  );
+  const boundaryMissing = effectiveEdges.some(
+    (e) =>
+      missingSet.has(e.id) &&
+      (e.source === rule.subject.identity || e.target === rule.target.resource),
+  );
+  let intermediateMissing = false;
+  if (!boundaryMissing && missingSet.size > 0) {
+    const maxHops = Math.min(Math.max(rule.condition.maximum_hops || 1, 1), 12);
+    const forward = new Set<string>([rule.subject.identity]);
+    let frontier = [rule.subject.identity];
+    for (let depth = 0; depth < maxHops && frontier.length > 0; depth++) {
+      const next: string[] = [];
+      for (const nodeId of frontier) {
+        for (const e of envEdges) {
+          if (e.source === nodeId && !forward.has(e.target)) {
+            forward.add(e.target);
+            next.push(e.target);
+          }
+        }
+      }
+      frontier = next;
+    }
+    const backward = new Set<string>([rule.target.resource]);
+    frontier = [rule.target.resource];
+    for (let depth = 0; depth < maxHops && frontier.length > 0; depth++) {
+      const next: string[] = [];
+      for (const nodeId of frontier) {
+        for (const e of envEdges) {
+          if (e.target === nodeId && !backward.has(e.source)) {
+            backward.add(e.source);
+            next.push(e.source);
+          }
+        }
+      }
+      frontier = next;
+    }
+    intermediateMissing = envEdges.some(
+      (e) => missingSet.has(e.id) && forward.has(e.source) && backward.has(e.target),
+    );
+  }
+  const evidenceGap = boundaryMissing || intermediateMissing;
 
   let outcome: PathSpecOutcome;
   let reason: string;
@@ -222,14 +304,7 @@ export function evaluatePathSpecRule(
     if (paths.length > 0) {
       outcome = 'FAIL';
       reason = `Detected ${paths.length} prohibited access path(s) from ${subjectNode.displayName} to ${targetNode.displayName} within ${rule.condition.maximum_hops} hops (shortest: ${Math.min(...paths.map((p) => p.hops))} hops).`;
-    } else if (
-      (rule.verification?.require_evidence ?? true) &&
-      effectiveEdges.some(
-        (e) =>
-          (e.source === rule.subject.identity || e.target === rule.target.resource) &&
-          missingEvidenceEdgeIds.includes(e.id),
-      )
-    ) {
+    } else if ((rule.verification?.require_evidence ?? true) && evidenceGap) {
       outcome = 'INCONCLUSIVE';
       reason = `No path observed, but ${missingEvidenceEdgeIds.length} boundary edge(s) lack verified source evidence. Missing evidence cannot be reported as PASS.`;
     } else {
@@ -241,14 +316,7 @@ export function evaluatePathSpecRule(
     if (paths.length > 0) {
       outcome = 'PASS';
       reason = `Legitimate operational access preserved (${paths.length} valid path(s) verified).`;
-    } else if (
-      (rule.verification?.require_evidence ?? true) &&
-      effectiveEdges.some(
-        (e) =>
-          (e.source === rule.subject.identity || e.target === rule.target.resource) &&
-          missingEvidenceEdgeIds.includes(e.id),
-      )
-    ) {
+    } else if ((rule.verification?.require_evidence ?? true) && evidenceGap) {
       outcome = 'INCONCLUSIVE';
       reason = `Access appears broken, but ${missingEvidenceEdgeIds.length} boundary edge(s) lack verified source evidence. Missing evidence cannot be reported as FAIL.`;
     } else {
@@ -280,9 +348,16 @@ export interface RemediationVerificationResult {
     rule: PathSpecRule;
     result: PathSpecExecutionResult;
   }>;
+  preservationBaselineResults: Array<{
+    rule: PathSpecRule;
+    result: PathSpecExecutionResult;
+  }>;
+  baselinePreservationPassed: boolean;
+  preservationRegressions: string[];
   allPreserved: boolean;
   remediationVerified: boolean;
   appliedMitigatedEdgeIds: string[];
+  action: RemediationActionType;
 }
 
 export function simulateRemediationAndVerify(
@@ -291,32 +366,51 @@ export function simulateRemediationAndVerify(
   nodes: GraphNode[],
   edges: GraphEdge[],
   mitigatedEdgeIds: string[],
-  _action: RemediationActionType = 'remove_edge',
+  action: RemediationActionType = 'remove_edge',
 ): RemediationVerificationResult {
   const preservationList = preservationRules ?? [];
   const before = evaluatePathSpecRule(targetRule, nodes, edges);
+  // All four remediation actions are modeled as neutralizing the targeted
+  // edge in the counterfactual overlay (simulation only; no live mutation).
   const after = evaluatePathSpecRule(targetRule, nodes, edges, {
     mitigatedEdgeIds,
   });
 
+  const preservationBaselineResults = preservationList.map((pRule) => ({
+    rule: pRule,
+    result: evaluatePathSpecRule(pRule, nodes, edges),
+  }));
   const preservationResults = preservationList.map((pRule) => ({
     rule: pRule,
     result: evaluatePathSpecRule(pRule, nodes, edges, {
       mitigatedEdgeIds,
     }),
   }));
+  const preservationRegressions = preservationResults
+    .filter((r, idx) => {
+      const baseline = preservationBaselineResults[idx]?.result;
+      return baseline?.outcome === 'PASS' && r.result.outcome !== 'PASS';
+    })
+    .map((r) => r.rule.id);
 
+  const baselinePreservationPassed = preservationBaselineResults.every(
+    (r) => r.result.outcome === 'PASS',
+  );
   const allPreserved = preservationResults.every((r) => r.result.outcome === 'PASS');
   const remediationVerified =
-    after.outcome === 'PASS' && allPreserved;
+    after.outcome === 'PASS' && allPreserved && preservationRegressions.length === 0;
 
   return {
     before,
     after,
     preservationResults,
+    preservationBaselineResults,
+    baselinePreservationPassed,
+    preservationRegressions,
     allPreserved,
     remediationVerified,
     appliedMitigatedEdgeIds: mitigatedEdgeIds,
+    action,
   };
 }
 

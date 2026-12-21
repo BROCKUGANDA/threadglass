@@ -116,6 +116,8 @@ const WorkspaceShell: React.FC = () => {
     user,
     handleSignIn,
     setAnalystOpen,
+    analystPrompt,
+    openAnalystWithPrompt,
     nodes,
     rules,
     findings,
@@ -126,7 +128,12 @@ const WorkspaceShell: React.FC = () => {
     acknowledgeAlert,
     resolveAlert,
     workspaceThemeAccent,
+    setWorkspaceThemeAccent,
     workspaceDensity,
+    runAllPathSpecRules,
+    captureSnapshot,
+    resetMitigations,
+    startGuidedTour,
   } = useWorkspace();
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -138,6 +145,78 @@ const WorkspaceShell: React.FC = () => {
   const openAlerts = useMemo(
     () => alertNotifications.filter((a) => a.status === 'open'),
     [alertNotifications],
+  );
+
+  const quickActions = useMemo(
+    () => [
+      {
+        id: 'run-suite',
+        label: 'Run PathSpec Suite',
+        hint: 'Execute all invariants',
+        keywords: 'run pathspec suite test invariants',
+        run: () => runAllPathSpecRules(),
+      },
+      {
+        id: 'snapshot',
+        label: 'Capture Posture Snapshot',
+        hint: 'Append to evidence chain',
+        keywords: 'snapshot capture posture evidence',
+        run: () => captureSnapshot(`Quick Snapshot · ${findings.length} findings`),
+      },
+      {
+        id: 'reset-mitigations',
+        label: 'Reset Counterfactual Mitigations',
+        hint: 'Restore baseline graph',
+        keywords: 'reset mitigation counterfactual baseline',
+        run: () => resetMitigations(),
+      },
+      {
+        id: 'cycle-accent',
+        label: 'Cycle Workspace Accent Palette',
+        hint: 'Copper → Cyan → Emerald',
+        keywords: 'theme accent color palette appearance',
+        run: () =>
+          setWorkspaceThemeAccent(
+            workspaceThemeAccent === 'copper'
+              ? 'cyan'
+              : workspaceThemeAccent === 'cyan'
+                ? 'emerald'
+                : 'copper',
+          ),
+      },
+      {
+        id: 'tour',
+        label: 'Start Guided Tour',
+        hint: 'Seven-stage walkthrough',
+        keywords: 'tour onboarding guide walkthrough',
+        run: () => startGuidedTour(1),
+      },
+      {
+        id: 'analyst',
+        label: 'Ask AI Security Analyst',
+        hint: 'Open grounded analyst drawer',
+        keywords: 'ai analyst ask gemini assistant',
+        run: () => openAnalystWithPrompt(''),
+      },
+      {
+        id: 'reports',
+        label: 'Open Reports Studio',
+        hint: 'CSV, JSON & printable reports',
+        keywords: 'reports export print csv json',
+        run: () => navigate('reports'),
+      },
+    ],
+    [
+      runAllPathSpecRules,
+      captureSnapshot,
+      findings.length,
+      resetMitigations,
+      setWorkspaceThemeAccent,
+      workspaceThemeAccent,
+      startGuidedTour,
+      openAnalystWithPrompt,
+      navigate,
+    ],
   );
 
   useEffect(() => {
@@ -165,11 +244,12 @@ const WorkspaceShell: React.FC = () => {
         setMobileNavOpen(false);
         setAlertsDrawerOpen(false);
         setShortcutsOpen(false);
+        setAnalystOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [setAnalystOpen]);
 
   const cmdMatches = useMemo(() => {
     const q = cmdQuery.toLowerCase().trim();
@@ -205,14 +285,22 @@ const WorkspaceShell: React.FC = () => {
         h.name.toLowerCase().includes(q) ||
         h.description.toLowerCase().includes(q),
     ).slice(0, 3);
+    const matchedActions = quickActions.filter(
+      (a) =>
+        !q ||
+        a.label.toLowerCase().includes(q) ||
+        a.keywords.includes(q) ||
+        a.hint.toLowerCase().includes(q),
+    );
     return {
       matchedNodes,
       matchedRules,
       matchedFindings,
       matchedCapabilities,
       matchedHunts,
+      matchedActions,
     };
-  }, [cmdQuery, nodes, rules, findings]);
+  }, [cmdQuery, nodes, rules, findings, quickActions]);
 
   if (!enteredWorkspace) {
     return (
@@ -370,6 +458,20 @@ const WorkspaceShell: React.FC = () => {
                 </button>
               ))}
             </nav>
+            {!user && (
+              <div className="p-3 border-t border-[#293638]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileNavOpen(false);
+                    void handleSignIn();
+                  }}
+                  className="w-full px-3 py-2 rounded-md bg-[#E99A65] text-[#0B1012] text-xs font-semibold"
+                >
+                  Sign in with Google
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -428,6 +530,8 @@ const WorkspaceShell: React.FC = () => {
               type="button"
               onClick={() => setAlertsDrawerOpen((v) => !v)}
               aria-label="Open alert notifications"
+              aria-expanded={alertsDrawerOpen}
+              aria-haspopup="dialog"
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[#293638] bg-[#11191B] text-xs text-[#E9E7DF] hover:border-[#E8BF73] whitespace-nowrap"
             >
               <Bell className="w-3.5 h-3.5 text-[#E8BF73]" />
@@ -437,7 +541,7 @@ const WorkspaceShell: React.FC = () => {
             <button
               type="button"
               onClick={() => {
-                setAnalystOpen(true);
+                openAnalystWithPrompt(analystPrompt);
                 setAlertsDrawerOpen(false);
               }}
               className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap ${accentStyle.ctaBg}`}
@@ -450,7 +554,7 @@ const WorkspaceShell: React.FC = () => {
               <button
                 type="button"
                 onClick={handleSignIn}
-                className="hidden md:inline-flex px-3 py-1.5 rounded-md border border-[#293638] bg-[#11191B] text-xs text-[#E9E7DF] hover:border-[#86C7CF] whitespace-nowrap"
+                className="hidden sm:inline-flex px-3 py-1.5 rounded-md border border-[#293638] bg-[#11191B] text-xs text-[#E9E7DF] hover:border-[#86C7CF] whitespace-nowrap"
               >
                 Sign in
               </button>
@@ -541,7 +645,11 @@ const WorkspaceShell: React.FC = () => {
 
         {/* Toast Notification */}
         {toastMessage && (
-          <div className="mx-4 lg:mx-6 mt-4 rounded-lg border border-[#293638] bg-[#182326] px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
+          <div
+            role="status"
+            aria-live="polite"
+            className="mx-4 lg:mx-6 mt-4 rounded-lg border border-[#293638] bg-[#182326] px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
+          >
             <div className="flex items-center gap-2">
               {toastMessage.type === 'error' ? (
                 <AlertTriangle className="w-4 h-4 text-[#F07167] shrink-0" />
@@ -584,8 +692,12 @@ const WorkspaceShell: React.FC = () => {
           role="dialog"
           aria-modal="true"
           aria-label="Command palette"
+          onClick={() => setCmdOpen(false)}
         >
-          <div className="w-full max-w-xl rounded-xl border border-[#293638] bg-[#11191B] overflow-hidden">
+          <div
+            className="w-full max-w-xl rounded-xl border border-[#293638] bg-[#11191B] overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center gap-2.5 px-4 py-3 border-b border-[#293638]">
               <Search className="w-4 h-4 text-[#E99A65]" />
               <input
@@ -593,7 +705,7 @@ const WorkspaceShell: React.FC = () => {
                 autoFocus
                 value={cmdQuery}
                 onChange={(e) => setCmdQuery(e.target.value)}
-                placeholder="Jump to capability, identity, PathSpec rule, or threat hunt..."
+                placeholder="Jump to identity, finding, PathSpec rule, or run an action..."
                 className="flex-1 bg-transparent text-xs text-[#E9E7DF] focus:outline-none"
               />
               <button
@@ -605,6 +717,30 @@ const WorkspaceShell: React.FC = () => {
               </button>
             </div>
             <div className="max-h-96 overflow-y-auto p-3 space-y-3 text-xs">
+              {cmdMatches.matchedActions.length > 0 && (
+                <div>
+                  <div className="text-[10px] font-mono uppercase text-[#A3B1AC] mb-1">
+                    Quick Actions
+                  </div>
+                  {cmdMatches.matchedActions.map((action) => (
+                    <button
+                      key={action.id}
+                      type="button"
+                      onClick={() => {
+                        setCmdOpen(false);
+                        action.run();
+                      }}
+                      className="w-full text-left px-2.5 py-1.5 rounded hover:bg-[#182326] flex justify-between gap-2"
+                    >
+                      <span className="text-[#E9E7DF] truncate">{action.label}</span>
+                      <span className="font-mono text-[#BCE4D3] shrink-0">
+                        {action.hint}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
               <div>
                 <div className="text-[10px] font-mono uppercase text-[#A3B1AC] mb-1">
                   Capabilities & Platform Tools
@@ -664,6 +800,30 @@ const WorkspaceShell: React.FC = () => {
                   </button>
                 ))}
               </div>
+
+              {cmdMatches.matchedFindings.length > 0 && (
+                <div>
+                  <div className="text-[10px] font-mono uppercase text-[#A3B1AC] mb-1">
+                    Exposure Findings
+                  </div>
+                  {cmdMatches.matchedFindings.map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => {
+                        setCmdOpen(false);
+                        navigate('findings', { findingId: f.id });
+                      }}
+                      className="w-full text-left px-2.5 py-1.5 rounded hover:bg-[#182326] flex justify-between gap-2"
+                    >
+                      <span className="text-[#E9E7DF] truncate">{f.title}</span>
+                      <span className="font-mono text-[#F07167] shrink-0">
+                        {f.severity} · {f.risk.totalScore}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {cmdMatches.matchedHunts.length > 0 && (
                 <div>
@@ -727,7 +887,7 @@ const WorkspaceShell: React.FC = () => {
                 </kbd>
               </div>
               <div className="flex items-center justify-between py-1.5 border-b border-[#293638]/70">
-                <span className="text-[#A3B1AC]">Close Modals & Drawers</span>
+                <span className="text-[#A3B1AC]">Close Modals, Drawers & Analyst</span>
                 <kbd className="px-2 py-0.5 rounded bg-[#0B1012] border border-[#293638] font-mono text-[#E99A65]">
                   ESC
                 </kbd>

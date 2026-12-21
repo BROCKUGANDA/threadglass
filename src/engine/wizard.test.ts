@@ -57,6 +57,41 @@ test('validateWizardStep 3 validates hop bounds, threshold, and starter rules', 
   assert.equal(res.valid, false);
   assert.equal(res.fields.riskAlertThreshold.valid, false);
   assert.equal(res.fields.starterRules.valid, false);
+
+  const badRetention = { ...base, retentionDays: 30 };
+  const retRes = validateWizardStep(3, badRetention, SEED_INTEGRATIONS);
+  assert.equal(retRes.valid, false);
+  assert.equal(retRes.fields.retentionDays.valid, false);
+
+  const unknownStep = validateWizardStep(9, base, SEED_INTEGRATIONS);
+  assert.equal(unknownStep.valid, false);
+  assert.equal(unknownStep.step, 9);
+});
+
+test('wizard validation rejects malformed slugs/domains and trailing-hyphen slugs', () => {
+  assert.equal(slugifyOrganization('A'.repeat(39) + ' z'), slugifyOrganization('A'.repeat(39) + ' z').replace(/-+$/g, ''));
+  const base = createInitialWizardState(NORTHSTAR_WORKSPACE, SEED_INTEGRATIONS);
+  for (const badDomain of ['a.-b.com', 'a.b-.com', 'a@b.com', 'a.b..com', 'a.b.c']) {
+    assert.equal(
+      validateWizardStep(1, { ...base, primaryDomain: badDomain }, SEED_INTEGRATIONS).fields.primaryDomain.valid,
+      false,
+      `expected domain ${badDomain} to be rejected`,
+    );
+  }
+  assert.equal(
+    validateWizardStep(1, { ...base, organizationSlug: 'bad-' }, SEED_INTEGRATIONS).fields.organizationSlug.valid,
+    false,
+  );
+});
+
+test('buildPathSpecYamlFromTemplate clamps hop depth to integer bounds', () => {
+  const yamlNaN = buildPathSpecYamlFromTemplate('tpl-ai-prod-db', Number.NaN);
+  assert.ok(yamlNaN);
+  assert.equal(parseAndValidatePathSpecYaml(yamlNaN!).rule?.condition.maximum_hops, 2);
+  const yamlFloat = buildPathSpecYamlFromTemplate('tpl-ai-prod-db', 2.9);
+  assert.equal(parseAndValidatePathSpecYaml(yamlFloat!).rule?.condition.maximum_hops, 2);
+  const yamlHuge = buildPathSpecYamlFromTemplate('tpl-ai-prod-db', 99);
+  assert.equal(parseAndValidatePathSpecYaml(yamlHuge!).rule?.condition.maximum_hops, 8);
 });
 
 test('buildPathSpecYamlFromTemplate produces valid PathSpec YAML accepted by parser', () => {

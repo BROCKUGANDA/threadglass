@@ -106,7 +106,6 @@ export const Telemetry3DDashboardView: React.FC = () => {
     mitigatedEdgeIds,
     toggleMitigatedEdge,
     toggleConnectorSync,
-    resetMitigations,
     navigate,
     openAnalystWithPrompt,
   } = useWorkspace();
@@ -230,12 +229,32 @@ export const Telemetry3DDashboardView: React.FC = () => {
       ? series[hoveredSampleIdx]
       : latestSample;
 
-  const isSelectedBridgeMitigable =
-    selectedService &&
-    (selectedService.id === 'mcp-warehouse-bridge' ||
-      selectedService.id === 'prod-customer-ledger');
-
-  const isBridgeMitigated = mitigatedEdgeIds.includes('edge-flagship-3-bridge');
+  // Derive the mitigation target from whichever core service is selected, so
+  // imported/custom graphs and other core nodes remain controllable.
+  const selectedMitigableEdge = useMemo(() => {
+    if (!selectedService?.graphNodeId) return null;
+    const graphId = selectedService.graphNodeId;
+    const connected = edges.filter(
+      (e) => e.source === graphId || e.target === graphId,
+    );
+    const bridgeTypes = new Set([
+      'ASSUMES_ROLE',
+      'DELEGATES_TO',
+      'CONNECTS_TO',
+      'WRITES',
+      'ADMINISTERS',
+      'TRUSTS',
+    ]);
+    return (
+      connected.find((e) => !e.isLegitimateRequired && bridgeTypes.has(e.type)) ??
+      connected.find((e) => !e.isLegitimateRequired) ??
+      null
+    );
+  }, [selectedService, edges]);
+  const isSelectedBridgeMitigable = Boolean(selectedMitigableEdge);
+  const isBridgeMitigated = selectedMitigableEdge
+    ? mitigatedEdgeIds.includes(selectedMitigableEdge.id)
+    : false;
 
   return (
     <div className="space-y-6 min-w-0">
@@ -282,16 +301,13 @@ export const Telemetry3DDashboardView: React.FC = () => {
             )}
           </button>
 
-          {(injectedLatencyServiceIds.length > 0 || mitigatedEdgeIds.length > 0) && (
+          {injectedLatencyServiceIds.length > 0 && (
             <button
               type="button"
-              onClick={() => {
-                setInjectedLatencyServiceIds([]);
-                resetMitigations();
-              }}
+              onClick={() => setInjectedLatencyServiceIds([])}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#293638] bg-[#0B1012] text-xs text-[#A3B1AC] hover:text-[#E9E7DF] whitespace-nowrap"
             >
-              <RotateCcw className="w-3.5 h-3.5" /> Reset Faults
+              <RotateCcw className="w-3.5 h-3.5" /> Clear Fault Injection
             </button>
           )}
 
@@ -635,12 +651,11 @@ export const Telemetry3DDashboardView: React.FC = () => {
                       </button>
                     )}
 
-                  {isSelectedBridgeMitigable && (
+                  {isSelectedBridgeMitigable && selectedMitigableEdge && (
                     <button
                       type="button"
-                      onClick={() =>
-                        toggleMitigatedEdge('edge-flagship-3-bridge')
-                      }
+                      title={`Toggle simulated mitigation on ${selectedMitigableEdge.id}`}
+                      onClick={() => toggleMitigatedEdge(selectedMitigableEdge.id)}
                       className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
                         isBridgeMitigated
                           ? 'border border-[#34D399]/50 bg-[#34D399]/15 text-[#34D399]'
@@ -649,8 +664,8 @@ export const Telemetry3DDashboardView: React.FC = () => {
                     >
                       <Wrench className="w-3.5 h-3.5" />
                       {isBridgeMitigated
-                        ? 'Restore Bridge Link'
-                        : 'Simulate Break Bridge'}
+                        ? `Restore ${selectedMitigableEdge.id}`
+                        : `Simulate Cut ${selectedMitigableEdge.id}`}
                     </button>
                   )}
 

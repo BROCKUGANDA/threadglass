@@ -68,7 +68,9 @@ export const ConfigurationWizardView: React.FC = () => {
     navigate,
     appliedWizardConfig,
     showToast,
+    hasPermission,
   } = useWorkspace();
+  const canProvision = hasPermission('manage_integrations');
 
   const [config, setConfig] = useState<WizardConfigState>(() =>
     appliedWizardConfig
@@ -164,6 +166,9 @@ export const ConfigurationWizardView: React.FC = () => {
       const res = await applyWizardConfiguration(config);
       if (res.ok) {
         setProvisionComplete(true);
+        // Subsequent applies update the provisioned workspace instead of
+        // creating duplicate tenants.
+        setConfig((prev) => ({ ...prev, mode: 'update' }));
       } else {
         showToast('error', res.message || 'Workspace provisioning could not complete.');
       }
@@ -1018,24 +1023,32 @@ export const ConfigurationWizardView: React.FC = () => {
                   <ArrowRight className="w-3.5 h-3.5" />
                 </button>
               ) : (
-                <button
-                  type="button"
-                  onClick={handleProvision}
-                  disabled={!step4Validation.valid || provisioning}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#E99A65] text-[#0B1012] text-xs font-semibold hover:bg-[#e58a4d] disabled:opacity-40 transition-colors whitespace-nowrap"
-                >
-                  {!provisioning && <Rocket className="w-3.5 h-3.5" />}
-                  {provisioning ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      Provisioning Workspace…
-                    </>
-                  ) : provisionComplete ? (
-                    'Re-Apply Configuration'
-                  ) : (
-                    'Provision Workspace'
+                <div className="space-y-2">
+                  {!canProvision && (
+                    <div className="rounded-lg border border-[#FB7185]/50 bg-[#FB7185]/10 px-3 py-2 text-[11px] text-[#FB7185]">
+                      Provisioning requires the Integration Admin, CISO, or Owner persona. Switch the active operator in Administration or Remediation Studio to apply.
+                    </div>
                   )}
-                </button>
+                  <button
+                    type="button"
+                    onClick={handleProvision}
+                    disabled={!step4Validation.valid || provisioning || !canProvision}
+                    title={!canProvision ? 'Insufficient role permission' : undefined}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#E99A65] text-[#0B1012] text-xs font-semibold hover:bg-[#e58a4d] disabled:opacity-40 transition-colors whitespace-nowrap"
+                  >
+                    {!provisioning && <Rocket className="w-3.5 h-3.5" />}
+                    {provisioning ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Provisioning Workspace…
+                      </>
+                    ) : provisionComplete ? (
+                      'Re-Apply Configuration'
+                    ) : (
+                      'Provision Workspace'
+                    )}
+                  </button>
+                </div>
               )}
             </div>
           </div>

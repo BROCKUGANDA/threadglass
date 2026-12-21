@@ -39,6 +39,7 @@ import {
   ThreatHuntFilter,
 } from '../engine/capabilities';
 import { Severity } from '../engine/types';
+import { rowsToCsvWithBom } from '../engine/export';
 import { SeverityLabel } from '../components/ui';
 
 const TAB_ITEMS: Array<{
@@ -83,7 +84,9 @@ export const CapabilitiesSuiteView: React.FC = () => {
     deleteSnapshot,
     navigate,
     showToast,
+    hasPermission,
   } = useWorkspace();
+  const canExport = hasPermission('export_reports');
 
   // Tab 1 state: Directory & Hygiene Scanners
   const [capSearch, setCapSearch] = useState('');
@@ -128,6 +131,7 @@ export const CapabilitiesSuiteView: React.FC = () => {
   const [webhookUrl, setWebhookUrl] = useState(
     'https://hooks.slack.com/services/T04NORTH/B08GUARD/verify',
   );
+  const [webhookSecret, setWebhookSecret] = useState('replace-me-with-shared-secret');
   const [webhookEventType, setWebhookEventType] = useState(
     'posture.exposure.alert',
   );
@@ -252,20 +256,24 @@ export const CapabilitiesSuiteView: React.FC = () => {
   };
 
   const exportHuntCsv = () => {
-    const header = ['id', 'displayName', 'kind', 'category', 'environment', 'owner', 'riskScore', 'severity'].join(',');
-    const rows = huntMatches.map((m) =>
-      [
+    if (!canExport) {
+      showToast('error', 'Active role lacks report export permission.');
+      return;
+    }
+    const rows: Array<Array<unknown>> = [
+      ['id', 'displayName', 'kind', 'category', 'environment', 'owner', 'riskScore', 'severity'],
+      ...huntMatches.map((m) => [
         m.node.id,
-        `"${m.node.displayName.replace(/"/g, '""')}"`,
+        m.node.displayName,
         m.node.kind,
         m.node.category,
         m.node.environment,
-        `"${m.node.owner ?? 'Unowned'}"`,
+        m.node.owner ?? 'Unowned',
         m.riskScore,
         m.severity,
-      ].join(','),
-    );
-    const blob = new Blob([[header, ...rows].join('\n')], {
+      ]),
+    ];
+    const blob = new Blob([rowsToCsvWithBom(rows)], {
       type: 'text/csv;charset=utf-8;',
     });
     const url = URL.createObjectURL(blob);
@@ -277,6 +285,10 @@ export const CapabilitiesSuiteView: React.FC = () => {
   };
 
   const downloadComplianceBundle = () => {
+    if (!canExport) {
+      showToast('error', 'Active role lacks report export permission.');
+      return;
+    }
     const blob = new Blob([JSON.stringify(complianceAssessments, null, 2)], {
       type: 'application/json',
     });
@@ -289,6 +301,10 @@ export const CapabilitiesSuiteView: React.FC = () => {
   };
 
   const downloadPolicyFile = () => {
+    if (!canExport) {
+      showToast('error', 'Active role lacks report export permission.');
+      return;
+    }
     const blob = new Blob([policyArtifact.content], { type: 'text/plain;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -453,7 +469,31 @@ export const CapabilitiesSuiteView: React.FC = () => {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setActiveCapabilitiesTab('hunts')}
+                  onClick={() => {
+                    const nodeIdSet = new Set(nodes.map((n) => n.id));
+                    const matchingNodeIds = selectedScanner.affectedIds.filter((id) =>
+                      nodeIdSet.has(id),
+                    );
+                    setHuntFilter((prev) => ({
+                      ...prev,
+                      kind: 'all',
+                      category: 'all',
+                      environment: 'all',
+                      minRisk: 0,
+                      unownedOnly: false,
+                      staleOnly: false,
+                      searchText: '',
+                      nodeIds: matchingNodeIds,
+                    }));
+                    setActivePresetHuntId('');
+                    setActiveCapabilitiesTab('hunts');
+                    if (matchingNodeIds.length === 0) {
+                      showToast(
+                        'info',
+                        'Scanner references edge-only evidence; showing the full hunt graph.',
+                      );
+                    }
+                  }}
                   className="px-3.5 py-2 rounded-md bg-[#22D3EE] text-[#061014] font-semibold shrink-0 whitespace-nowrap"
                 >
                   Pivot to Threat Hunts
@@ -543,7 +583,7 @@ export const CapabilitiesSuiteView: React.FC = () => {
                     type="button"
                     onClick={() => {
                       setActivePresetHuntId(h.id);
-                      setHuntFilter(h.filter);
+                      setHuntFilter({ ...h.filter, nodeIds: undefined });
                       setSelectedHuntNodeIds([]);
                     }}
                     className={`text-left rounded-lg border p-3 transition-colors space-y-1 ${
@@ -571,14 +611,27 @@ export const CapabilitiesSuiteView: React.FC = () => {
                 Query Parameters &amp; Bulk Ownership Assignment ({huntMatches.length}{' '}
                 Matches)
               </div>
-              <button
-                type="button"
-                onClick={exportHuntCsv}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] hover:border-[#22D3EE] whitespace-nowrap"
-              >
-                <Download className="w-3.5 h-3.5 text-[#22D3EE]" />
-                Export Hunt CSV
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {huntFilter.nodeIds && huntFilter.nodeIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setHuntFilter((f) => ({ ...f, nodeIds: undefined }))
+                    }
+                    className="px-2.5 py-1.5 rounded-md border border-[#22D3EE]/50 bg-[#22D3EE]/10 text-[11px] font-mono text-[#22D3EE] hover:bg-[#22D3EE]/20 whitespace-nowrap"
+                  >
+                    Scanner pivot: {huntFilter.nodeIds.length} ID(s) · Clear
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={exportHuntCsv}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] hover:border-[#22D3EE] whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#22D3EE]" />
+                  Export Hunt CSV
+                </button>
+              </div>
             </div>
 
             <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
@@ -586,7 +639,11 @@ export const CapabilitiesSuiteView: React.FC = () => {
                 type="text"
                 value={huntFilter.searchText}
                 onChange={(e) =>
-                  setHuntFilter((f) => ({ ...f, searchText: e.target.value }))
+                  setHuntFilter((f) => ({
+                    ...f,
+                    searchText: e.target.value,
+                    nodeIds: undefined,
+                  }))
                 }
                 placeholder="Search ID, name, owner..."
                 aria-label="Threat hunt text query"
@@ -825,7 +882,9 @@ export const CapabilitiesSuiteView: React.FC = () => {
               <button
                 type="button"
                 onClick={downloadComplianceBundle}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#22D3EE] text-[#061014] text-xs font-semibold hover:bg-[#67e8f9] whitespace-nowrap"
+                disabled={!canExport}
+                title={!canExport ? 'Role lacks export permission' : undefined}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#22D3EE] text-[#061014] text-xs font-semibold hover:bg-[#67e8f9] disabled:opacity-40 whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" />
                 Export Compliance Bundle
@@ -904,7 +963,9 @@ export const CapabilitiesSuiteView: React.FC = () => {
               <button
                 type="button"
                 onClick={downloadPolicyFile}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#E99A65] text-[#0B1012] text-xs font-semibold hover:bg-[#e58a4d] whitespace-nowrap"
+                disabled={!canExport}
+                title={!canExport ? 'Role lacks export permission' : undefined}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#E99A65] text-[#0B1012] text-xs font-semibold hover:bg-[#e58a4d] disabled:opacity-40 whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" />
                 Download {policyArtifact.filename}
@@ -980,6 +1041,8 @@ export const CapabilitiesSuiteView: React.FC = () => {
                   <option value="critical_findings">Critical Findings Count</option>
                   <option value="failing_pathspecs">Failing PathSpec Invariants</option>
                   <option value="degraded_connectors">Degraded Connectors Count</option>
+                  <option value="expired_grants">Expired Active Grants</option>
+                  <option value="mean_risk_score">Mean Finding Risk Score</option>
                 </select>
                 <div className="flex gap-2">
                   <input
@@ -1189,6 +1252,15 @@ export const CapabilitiesSuiteView: React.FC = () => {
                   aria-label="SOAR webhook HTTPS URL"
                   className="w-full px-3 py-2 rounded-md border border-[#293638] bg-[#0B1012] text-[#E9E7DF] font-mono text-[11px]"
                 />
+                <input
+                  type="password"
+                  value={webhookSecret}
+                  onChange={(e) => setWebhookSecret(e.target.value)}
+                  aria-label="Webhook HMAC signing secret"
+                  placeholder="Webhook signing secret (HMAC-SHA256)"
+                  autoComplete="off"
+                  className="w-full px-3 py-2 rounded-md border border-[#293638] bg-[#0B1012] text-[#E9E7DF] font-mono text-[11px]"
+                />
                 <div className="flex gap-2">
                   <select
                     value={webhookEventType}
@@ -1212,6 +1284,7 @@ export const CapabilitiesSuiteView: React.FC = () => {
                           failingPathSpecs: rules.filter(
                             (r) => latestResults[r.id]?.outcome === 'FAIL',
                           ).length,
+                          secret: webhookSecret,
                         }),
                       )
                     }
@@ -1230,8 +1303,11 @@ export const CapabilitiesSuiteView: React.FC = () => {
                     }
                   >
                     {webhookTestOutput.validUrl
-                      ? 'HTTPS URL Verified · X-Threadglass-Signature:'
-                      : 'Provide an https:// endpoint URL'}
+                      ? 'HTTPS URL Verified · HMAC-SHA256 X-Threadglass-Signature:'
+                      : 'Provide a public https:// endpoint URL'}
+                  </div>
+                  <div className="text-[#A3B1AC]">
+                    Client-side simulator only — keep production signing secrets on the server.
                   </div>
                   <div className="text-[#22D3EE] break-all">
                     {webhookTestOutput.signatureHeader}
@@ -1382,11 +1458,31 @@ export const CapabilitiesSuiteView: React.FC = () => {
                   <div className="rounded-lg border border-[#293638] bg-[#0B1012] p-3.5 text-xs space-y-1.5">
                     <div className="font-semibold text-[#E9E7DF] inline-flex items-center gap-1.5">
                       <CheckCircle2 className="w-3.5 h-3.5 text-[#34D399]" />
-                      Resolved Findings ({snapshotDiff.resolvedFindingIds.length}) &amp; New Mitigations ({snapshotDiff.newlyAddedMitigations.length})
+                      Resolved ({snapshotDiff.resolvedFindingIds.length}) · New Findings ({snapshotDiff.newFindingIds.length}) · New Mitigations ({snapshotDiff.newlyAddedMitigations.length})
                     </div>
-                    <p className="font-mono text-[11px] text-[#A3B1AC]">
-                      {snapshotDiff.resolvedFindingIds.length > 0
-                        ? `Resolved: ${snapshotDiff.resolvedFindingIds.join(', ')}`
+                    <p className="font-mono text-[11px] text-[#A3B1AC] break-words">
+                      {snapshotDiff.resolvedFindingIds.length > 0 ||
+                      snapshotDiff.newFindingIds.length > 0 ||
+                      snapshotDiff.newlyAddedMitigations.length > 0
+                        ? [
+                            snapshotDiff.resolvedFindingIds.length > 0
+                              ? `Resolved: ${snapshotDiff.resolvedFindingIds.join(', ')}`
+                              : '',
+                            snapshotDiff.newFindingIds.length > 0
+                              ? `New: ${snapshotDiff.newFindingIds.join(', ')}`
+                              : '',
+                            snapshotDiff.newlyAddedMitigations.length > 0
+                              ? `Mitigations added: ${snapshotDiff.newlyAddedMitigations.join(', ')}`
+                              : '',
+                            snapshotDiff.newlyFailingRules.length > 0
+                              ? `Rules failing: ${snapshotDiff.newlyFailingRules.join(', ')}`
+                              : '',
+                            snapshotDiff.newlyPassingRules.length > 0
+                              ? `Rules passing: ${snapshotDiff.newlyPassingRules.join(', ')}`
+                              : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')
                         : 'Capture a baseline before running mitigations in Counterfactual Lab or 3D Telemetry Hub to compare reductions side-by-side.'}
                     </p>
                   </div>

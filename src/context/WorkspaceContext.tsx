@@ -46,6 +46,20 @@ import {
   computeTamperEvidentHash,
   WorkspacePermission,
 } from '../engine/security';
+import { auditChainPayload, evidenceChainPayload } from '../engine/integrity';
+import {
+  browserStorage,
+  DEFAULT_PREFERENCES,
+  PersistedTenantSlice,
+  readStoredJson,
+  STORAGE_KEYS,
+  tenantKey,
+  validatePreferences,
+  validateTenantSlice,
+  validateTenants,
+  writeStoredJson,
+  WorkspacePreferences,
+} from '../engine/persistence';
 import {
   auth,
   onAuthStateChanged,
@@ -57,6 +71,7 @@ import {
   appendAuditAndEvidenceToCloud,
   bootstrapUserAndDefaultTenant,
   createCustomTenant,
+  loadTenantCloudWorkspace,
   loadUserTenants,
   savePathSpecRuleToCloud,
   saveRemediationToCloud,
@@ -66,6 +81,7 @@ import {
 import { computeBlastRadius } from '../engine/graph';
 import {
   buildPathSpecYamlFromTemplate,
+  slugifyOrganization,
   validateWizardStep,
   WizardConfigState,
 } from '../engine/wizard';
@@ -235,6 +251,7 @@ interface WorkspaceContextValue {
 
   // Mutations
   toggleMitigatedEdge: (edgeId: string) => void;
+  applyMitigationSet: (edgeIds: string[]) => void;
   resetMitigations: () => void;
   runPathSpecRule: (ruleId: string, customMitigatedIds?: string[]) => PathSpecExecutionResult | null;
   runAllPathSpecRules: () => PathSpecExecutionResult[];
@@ -305,12 +322,86 @@ interface WorkspaceContextValue {
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 
+function mergeTenantLists(
+  primary: TenantWorkspace[],
+  incoming: TenantWorkspace[],
+): TenantWorkspace[] {
+  const seen = new Set(primary.map((t) => t.id));
+  const merged = [...primary];
+  for (const tenant of incoming ?? []) {
+    if (tenant && !seen.has(tenant.id)) {
+      seen.add(tenant.id);
+      merged.push(tenant);
+    }
+  }
+  if (!merged.some((t) => t.id === NORTHSTAR_WORKSPACE.id)) {
+    merged.unshift(NORTHSTAR_WORKSPACE);
+  }
+  return merged;
+}
+
 export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
+  const initialParams =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const initialInviteEmail = (initialParams?.get('invite') ?? '').trim().toLowerCase();
+  const initialUrlTenantSlug = (initialParams?.get('tenant') ?? '').trim().toLowerCase();
   const initialAutostart =
-    typeof window !== 'undefined' &&
-    new URLSearchParams(window.location.search).get('autostart') === '1';
+    initialParams?.get('autostart') === '1' || Boolean(initialInviteEmail);
+
+  const storage = useMemo(() => browserStorage(), []);
+  const initialPrefsRef = useRef<WorkspacePreferences | null>(null);
+  if (!initialPrefsRef.current) {
+    initialPrefsRef.current = readStoredJson(
+      storage,
+      STORAGE_KEYS.preferences,
+      validatePreferences,
+      DEFAULT_PREFERENCES,
+    );
+  }
+  const initialPrefs = initialPrefsRef.current;
+
+  const initialTenantsRef = useRef<TenantWorkspace[] | null>(null);
+  if (!initialTenantsRef.current) {
+    const storedTenants = readStoredJson(
+      storage,
+      STORAGE_KEYS.tenants,
+      validateTenants,
+      [],
+    );
+    const seen = new Set<string>([NORTHSTAR_WORKSPACE.id]);
+    const mergedTenants: TenantWorkspace[] = [NORTHSTAR_WORKSPACE];
+    for (const tenant of storedTenants) {
+      if (!seen.has(tenant.id)) {
+        seen.add(tenant.id);
+        mergedTenants.push(tenant);
+      }
+    }
+    initialTenantsRef.current = mergedTenants;
+  }
+  const initialTenants = initialTenantsRef.current;
+  const sharedInviteTenant = initialUrlTenantSlug
+    ? initialTenants.find((t) => t.slug.toLowerCase() === initialUrlTenantSlug)
+    : undefined;
+  const initialActiveTenantId =
+    sharedInviteTenant?.id ??
+    (initialPrefs.activeTenantId &&
+    initialTenants.some((t) => t.id === initialPrefs.activeTenantId)
+      ? initialPrefs.activeTenantId
+      : NORTHSTAR_WORKSPACE.id);
+
+  const initialSliceRef = useRef<PersistedTenantSlice | null>(null);
+  if (!initialSliceRef.current) {
+    const loadedSlice = readStoredJson<PersistedTenantSlice | null>(
+      storage,
+      tenantKey(STORAGE_KEYS.tenantSlice, initialActiveTenantId),
+      (value) => validateTenantSlice(value),
+      null,
+    );
+    initialSliceRef.current = loadedSlice ?? {};
+  }
+  const initialSlice = initialSliceRef.current;
 
   const [enteredWorkspace, setEnteredWorkspace] = useState<boolean>(initialAutostart);
   const [activePage, setActivePage] = useState<WorkspacePageId>('overview');
@@ -331,20 +422,32 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
   const [authLoading, setAuthLoading] = useState(true);
   const [firebaseReachable, setFirebaseReachable] = useState(false);
 
-  const [tenants, setTenants] = useState<TenantWorkspace[]>([NORTHSTAR_WORKSPACE]);
-  const [activeTenantId, setActiveTenantId] = useState<string>(NORTHSTAR_WORKSPACE.id);
-  const [activeOperatorId, setActiveOperatorId] = useState<string>(
-    OPERATOR_PERSONAS[0].id,
-  );
+  const [tenants, setTenants] = useState<TenantWorkspace[]>(initialTenants);
+  const [activeTenantId, setActiveTenantId] = useState<string>(initialActiveTenantId);
+  const [activeOperatorId, setActiveOperatorId] = useState<string>(() => {
+    const saved = initialPrefs.operatorId;
+    return saved && OPERATOR_PERSONAS.some((p) => p.id === saved)
+      ? saved
+      : OPERATOR_PERSONAS[0].id;
+  });
 
-  const [nodes, setNodes] = useState<GraphNode[]>(SEED_NODES);
-  const [edges, setEdges] = useState<GraphEdge[]>(SEED_EDGES);
-  const [mitigatedEdgeIds, setMitigatedEdgeIds] = useState<string[]>([]);
-  const [rules, setRules] = useState<PathSpecRule[]>(SEED_PATHSPEC_RULES);
-  const [scenarios, setScenarios] = useState<SimulationScenario[]>(SEED_SCENARIOS);
-  const [remediations, setRemediations] = useState<RemediationPlan[]>(SEED_REMEDIATIONS);
-  const [integrations, setIntegrations] =
-    useState<IntegrationConnector[]>(SEED_INTEGRATIONS);
+  const [nodes, setNodes] = useState<GraphNode[]>(() => initialSlice.nodes ?? SEED_NODES);
+  const [edges, setEdges] = useState<GraphEdge[]>(() => initialSlice.edges ?? SEED_EDGES);
+  const [mitigatedEdgeIds, setMitigatedEdgeIds] = useState<string[]>(
+    () => initialSlice.mitigatedEdgeIds ?? [],
+  );
+  const [rules, setRules] = useState<PathSpecRule[]>(
+    () => initialSlice.rules ?? SEED_PATHSPEC_RULES,
+  );
+  const [scenarios, setScenarios] = useState<SimulationScenario[]>(
+    () => initialSlice.scenarios ?? SEED_SCENARIOS,
+  );
+  const [remediations, setRemediations] = useState<RemediationPlan[]>(
+    () => initialSlice.remediations ?? SEED_REMEDIATIONS,
+  );
+  const [integrations, setIntegrations] = useState<IntegrationConnector[]>(
+    () => initialSlice.integrations ?? SEED_INTEGRATIONS,
+  );
   const [appliedWizardConfig, setAppliedWizardConfig] =
     useState<WizardConfigState | null>(null);
 
@@ -412,54 +515,147 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     return [];
   });
 
-  const [watchlistedNodeIds, setWatchlistedNodeIds] = useState<string[]>([
-    'nexus-reporting-agent',
-    'prod-customer-ledger',
-    'noah-former-sre',
-  ]);
+  const [watchlistedNodeIds, setWatchlistedNodeIds] = useState<string[]>(
+    () =>
+      initialSlice.watchlistedNodeIds ?? [
+        'nexus-reporting-agent',
+        'prod-customer-ledger',
+        'noah-former-sre',
+      ],
+  );
 
-  const [alertRules, setAlertRules] = useState<AlertRule[]>(DEFAULT_ALERT_RULES);
+  const [alertRules, setAlertRules] = useState<AlertRule[]>(
+    () => initialSlice.alertRules ?? DEFAULT_ALERT_RULES,
+  );
   const [alertStatusMap, setAlertStatusMap] = useState<
     Record<string, 'open' | 'acknowledged' | 'resolved'>
-  >({});
+  >(() => initialSlice.alertStatusMap ?? {});
 
-  const [snapshots, setSnapshots] = useState<WorkspaceSnapshotRecord[]>(() => [
-    captureWorkspaceSnapshot({
-      label: 'Initial Baseline Posture',
-      nodes: SEED_NODES,
-      edges: SEED_EDGES,
-      findings: deriveFindingsFromGraph(SEED_NODES, SEED_EDGES, []),
-      rules: SEED_PATHSPEC_RULES,
-      latestResults: SEED_PATHSPEC_RULES.reduce(
-        (acc, r) => {
-          acc[r.id] = evaluatePathSpecRule(r, SEED_NODES, SEED_EDGES);
-          return acc;
-        },
-        {} as Record<string, PathSpecExecutionResult>,
-      ),
-      integrations: SEED_INTEGRATIONS,
-      mitigatedEdgeIds: [],
-    }),
-  ]);
+  const [snapshots, setSnapshots] = useState<WorkspaceSnapshotRecord[]>(() => {
+    if (initialSlice.snapshots) return initialSlice.snapshots;
+    const baselineResults: Record<string, PathSpecExecutionResult> = {};
+    for (const r of rules) {
+      baselineResults[r.id] = evaluatePathSpecRule(r, nodes, edges, {
+        mitigatedEdgeIds,
+      });
+    }
+    return [
+      captureWorkspaceSnapshot({
+        label: 'Initial Baseline Posture',
+        nodes,
+        edges,
+        findings: deriveFindingsFromGraph(nodes, edges, mitigatedEdgeIds),
+        rules,
+        latestResults: baselineResults,
+        integrations,
+        mitigatedEdgeIds,
+      }),
+    ];
+  });
 
   const [workspaceThemeAccent, setWorkspaceThemeAccent] =
-    useState<WorkspaceThemeAccent>('copper');
+    useState<WorkspaceThemeAccent>(initialPrefs.themeAccent);
   const [workspaceDensity, setWorkspaceDensity] =
-    useState<WorkspaceDensity>('comfortable');
+    useState<WorkspaceDensity>(initialPrefs.density);
 
   const seedArtifacts = useMemo(() => buildSeedEvidenceAndAudit(), []);
-  const [evidence, setEvidence] = useState<EvidenceRecord[]>(seedArtifacts.evidence);
-  const [auditLogs, setAuditLogs] = useState<AuditEvent[]>(seedArtifacts.audit);
+  const [evidence, setEvidence] = useState<EvidenceRecord[]>(
+    () => initialSlice.evidence ?? seedArtifacts.evidence,
+  );
+  const [auditLogs, setAuditLogs] = useState<AuditEvent[]>(
+    () => initialSlice.auditLogs ?? seedArtifacts.audit,
+  );
+
+  // Shared device-level preferences and tenant registry.
+  useEffect(() => {
+    writeStoredJson(storage, STORAGE_KEYS.preferences, {
+      themeAccent: workspaceThemeAccent,
+      density: workspaceDensity,
+      operatorId: activeOperatorId,
+      activeTenantId,
+    } satisfies WorkspacePreferences);
+  }, [
+    storage,
+    workspaceThemeAccent,
+    workspaceDensity,
+    activeOperatorId,
+    activeTenantId,
+  ]);
+
+  useEffect(() => {
+    writeStoredJson(storage, STORAGE_KEYS.tenants, tenants);
+  }, [storage, tenants]);
+
+  // Each workspace keeps an isolated, validated persistence slice keyed by
+  // tenant id so switching organizations never leaks graph or audit state.
+  useEffect(() => {
+    const slice: PersistedTenantSlice = {
+      nodes,
+      edges,
+      rules,
+      scenarios,
+      remediations,
+      integrations,
+      mitigatedEdgeIds,
+      alertRules,
+      alertStatusMap,
+      watchlistedNodeIds,
+      snapshots: snapshots.slice(0, 100),
+      evidence: evidence.slice(0, 300),
+      auditLogs: auditLogs.slice(0, 300),
+    };
+    writeStoredJson(
+      storage,
+      tenantKey(STORAGE_KEYS.tenantSlice, activeTenantId),
+      slice,
+    );
+  }, [
+    storage,
+    activeTenantId,
+    nodes,
+    edges,
+    rules,
+    scenarios,
+    remediations,
+    integrations,
+    mitigatedEdgeIds,
+    alertRules,
+    alertStatusMap,
+    watchlistedNodeIds,
+    snapshots,
+    evidence,
+    auditLogs,
+  ]);
+
+  const initialInviteToastRef = useRef(false);
+  useEffect(() => {
+    if (initialInviteToastRef.current) return;
+    initialInviteToastRef.current = true;
+    if (!initialInviteEmail) return;
+    if (!validateTeamInviteEmail(initialInviteEmail).valid) {
+      showToast('error', 'The shared invitation link contains an invalid email address.');
+      return;
+    }
+    const targetName = sharedInviteTenant?.name ?? 'the shared workspace';
+    showToast(
+      'info',
+      `Invitation link for ${initialInviteEmail} opened ${targetName}. Sign in with that Google account to accept.`,
+    );
+    // Shared-link notice should fire once per mounted provider.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const initialExecutions = useMemo(() => {
     const map: Record<string, PathSpecExecutionResult> = {};
     const list: PathSpecExecutionResult[] = [];
-    for (const r of SEED_PATHSPEC_RULES) {
-      const res = evaluatePathSpecRule(r, SEED_NODES, SEED_EDGES);
+    for (const r of rules) {
+      const res = evaluatePathSpecRule(r, nodes, edges, { mitigatedEdgeIds });
       map[r.id] = res;
       list.push(res);
     }
     return { map, list };
+    // Initial evaluation only; live updates recalculate on every mutation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const [latestResults, setLatestResults] = useState<
@@ -500,8 +696,86 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     return () => clearTimeout(t);
   }, [toastMessage]);
 
+  const readSliceForTenant = useCallback(
+    (tenantId: string): PersistedTenantSlice | null =>
+      readStoredJson<PersistedTenantSlice | null>(
+        storage,
+        tenantKey(STORAGE_KEYS.tenantSlice, tenantId),
+        (value) => validateTenantSlice(value),
+        null,
+      ),
+    [storage],
+  );
+
+  const applyTenantSlice = useCallback((slice: PersistedTenantSlice | null) => {
+    const s = slice ?? {};
+    const nextNodes = s.nodes ?? SEED_NODES;
+    const nextEdges = s.edges ?? SEED_EDGES;
+    const nextRules = s.rules ?? SEED_PATHSPEC_RULES;
+    const nextScenarios = s.scenarios ?? SEED_SCENARIOS;
+    const nextRemediations = s.remediations ?? SEED_REMEDIATIONS;
+    const nextIntegrations = s.integrations ?? SEED_INTEGRATIONS;
+    const nextMitigated = s.mitigatedEdgeIds ?? [];
+    const nextAlertRules = s.alertRules ?? DEFAULT_ALERT_RULES;
+    const nextAlertStatuses = s.alertStatusMap ?? {};
+    const nextWatchlist = s.watchlistedNodeIds ?? [
+      'nexus-reporting-agent',
+      'prod-customer-ledger',
+      'noah-former-sre',
+    ];
+    const freshArtifacts = buildSeedEvidenceAndAudit();
+    const nextEvidence = s.evidence ?? freshArtifacts.evidence;
+    const nextAudit = s.auditLogs ?? freshArtifacts.audit;
+
+    const nextResults: Record<string, PathSpecExecutionResult> = {};
+    const nextHistory: PathSpecExecutionResult[] = [];
+    for (const r of nextRules) {
+      if (!r.enabled) continue;
+      const res = evaluatePathSpecRule(r, nextNodes, nextEdges, {
+        mitigatedEdgeIds: nextMitigated,
+      });
+      nextResults[r.id] = res;
+      nextHistory.push(res);
+    }
+    const nextSnapshots =
+      s.snapshots ??
+      [
+        captureWorkspaceSnapshot({
+          label: 'Initial Baseline Posture',
+          nodes: nextNodes,
+          edges: nextEdges,
+          findings: deriveFindingsFromGraph(nextNodes, nextEdges, nextMitigated),
+          rules: nextRules,
+          latestResults: nextResults,
+          integrations: nextIntegrations,
+          mitigatedEdgeIds: nextMitigated,
+        }),
+      ];
+
+    setNodes(nextNodes);
+    setEdges(nextEdges);
+    setRules(nextRules);
+    setScenarios(nextScenarios);
+    setRemediations(nextRemediations);
+    setIntegrations(nextIntegrations);
+    setMitigatedEdgeIds(nextMitigated);
+    setAlertRules(nextAlertRules);
+    setAlertStatusMap(nextAlertStatuses);
+    setWatchlistedNodeIds(nextWatchlist);
+    setEvidence(nextEvidence);
+    setAuditLogs(nextAudit);
+    setSnapshots(nextSnapshots);
+    setLatestResults(nextResults);
+    setExecutionHistory(nextHistory);
+    setAppliedWizardConfig(null);
+    setSelectedNodeId(null);
+    setSelectedFindingId(null);
+    setSelectedRuleId(nextRules[0]?.id ?? null);
+    setSelectedRemediationId(nextRemediations[0]?.id ?? null);
+  }, []);
+
   const activeTenant = useMemo(
-    () => tenants.find((t) => t.id === activeTenantId) ?? tenants[0],
+    () => tenants.find((t) => t.id === activeTenantId) ?? tenants[0] ?? NORTHSTAR_WORKSPACE,
     [tenants, activeTenantId],
   );
 
@@ -516,6 +790,85 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     () => deriveFindingsFromGraph(nodes, edges, mitigatedEdgeIds),
     [nodes, edges, mitigatedEdgeIds],
   );
+
+  const activeTenantIdRef = useRef(activeTenantId);
+  activeTenantIdRef.current = activeTenantId;
+  const liveStateRef = useRef({
+    nodes,
+    edges,
+    rules,
+    scenarios,
+    remediations,
+    mitigatedEdgeIds,
+    latestResults,
+  });
+  liveStateRef.current = {
+    nodes,
+    edges,
+    rules,
+    scenarios,
+    remediations,
+    mitigatedEdgeIds,
+    latestResults,
+  };
+
+  const hydrateTenantFromCloud = useCallback(
+    async (tenantId: string) => {
+      if (
+        !user ||
+        tenantId === NORTHSTAR_WORKSPACE.id ||
+        tenantId.startsWith('local-') ||
+        tenantId.startsWith('wiz-')
+      ) {
+        return;
+      }
+      try {
+        const cloud = await loadTenantCloudWorkspace(tenantId);
+        if (activeTenantIdRef.current !== tenantId) return;
+        const live = liveStateRef.current;
+        const existingRuleIds = new Set(live.rules.map((r) => r.id));
+        const newRules = cloud.rules.filter((r) => !existingRuleIds.has(r.id));
+        const existingSimIds = new Set(live.scenarios.map((s) => s.id));
+        const newSims = cloud.simulations.filter((s) => !existingSimIds.has(s.id));
+        const existingRemIds = new Set(live.remediations.map((r) => r.id));
+        const newRems = cloud.remediations.filter((r) => !existingRemIds.has(r.id));
+        if (newRules.length === 0 && newSims.length === 0 && newRems.length === 0) {
+          return;
+        }
+        if (newRules.length > 0) {
+          const nextLatest = { ...live.latestResults };
+          const newRuns: PathSpecExecutionResult[] = [];
+          for (const rule of newRules) {
+            if (!rule.enabled) continue;
+            const res = evaluatePathSpecRule(rule, live.nodes, live.edges, {
+              mitigatedEdgeIds: live.mitigatedEdgeIds,
+            });
+            nextLatest[rule.id] = res;
+            newRuns.push(res);
+          }
+          setRules([...live.rules, ...newRules]);
+          setLatestResults(nextLatest);
+          if (newRuns.length > 0) {
+            setExecutionHistory((prev) => [...newRuns, ...prev].slice(0, 60));
+          }
+        }
+        if (newSims.length > 0) setScenarios((prev) => [...prev, ...newSims]);
+        if (newRems.length > 0) setRemediations((prev) => [...prev, ...newRems]);
+        showToast(
+          'info',
+          `Hydrated ${newRules.length} rule(s), ${newSims.length} scenario(s), ${newRems.length} remediation record(s) from Firestore.`,
+        );
+      } catch (err) {
+        console.warn('Cloud workspace hydration skipped:', err);
+      }
+    },
+    [user, showToast],
+  );
+
+  useEffect(() => {
+    if (!user) return;
+    void hydrateTenantFromCloud(activeTenantId);
+  }, [user, activeTenantId, hydrateTenantFromCloud]);
 
   // Firebase Auth + Cloud boot check
   useEffect(() => {
@@ -534,7 +887,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
           const existing = await loadUserTenants(fbUser.uid);
           if (!mountedRef.current) return;
           if (existing.length > 0) {
-            setTenants([NORTHSTAR_WORKSPACE, ...existing]);
+            // Preserve locally created workspaces instead of replacing them.
+            setTenants((prev) => mergeTenantLists(prev, existing));
           } else {
             const provisioned = await bootstrapUserAndDefaultTenant(
               fbUser,
@@ -542,7 +896,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
             );
             if (!mountedRef.current) return;
             if (provisioned) {
-              setTenants([NORTHSTAR_WORKSPACE, provisioned]);
+              setTenants((prev) => mergeTenantLists(prev, [provisioned]));
             }
           }
         } catch (err) {
@@ -562,35 +916,36 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       category: EvidenceRecord['category'] = 'remediation',
     ) => {
       const now = new Date().toISOString();
+      const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
       setAuditLogs((prev) => {
         const lastHash = prev[0]?.hash ?? 'GENESIS';
-        const nextHash = computeTamperEvidentHash(
-          `${action}|${targetId}|${now}`,
-          lastHash,
-        );
-        const event: AuditEvent = {
-          id: `audit-${Date.now().toString(36)}`,
+        const baseAudit = {
+          id: `audit-${suffix}`,
           actor: activeOperator.name,
           role: activeOperator.role,
           action,
           targetType,
           targetId,
           timestamp: now,
-          hash: nextHash,
-          prevHash: lastHash,
           details,
         };
-        return [event, ...prev];
+        const chainPayload = auditChainPayload(
+          baseAudit as unknown as Record<string, unknown>,
+        );
+        const nextHash = computeTamperEvidentHash(chainPayload, lastHash);
+        const event: AuditEvent = {
+          ...baseAudit,
+          hash: nextHash,
+          prevHash: lastHash,
+          chainPayload,
+        };
+        return [event, ...prev].slice(0, 300);
       });
 
       setEvidence((prev) => {
         const lastHash = prev[0]?.hash ?? 'GENESIS';
-        const nextHash = computeTamperEvidentHash(
-          `${category}|${targetId}|${now}`,
-          lastHash,
-        );
-        const rec: EvidenceRecord = {
-          id: `ev-${Date.now().toString(36)}`,
+        const baseEvidence = {
+          id: `ev-${suffix}`,
           category,
           sourceSystem: 'THREADGLASS Engine',
           sourceObjectId: targetId,
@@ -598,14 +953,22 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
           collectedAt: now,
           observedAt: now,
           normalizationVersion: 'norm.v2.4',
-          hash: nextHash,
-          prevHash: lastHash,
-          redactionStatus: 'clean',
-          confidence: 'simulated',
+          redactionStatus: 'clean' as const,
+          confidence: 'simulated' as const,
           summary: details,
           relatedEntityId: targetId,
         };
-        return [rec, ...prev];
+        const chainPayload = evidenceChainPayload(
+          baseEvidence as unknown as Record<string, unknown>,
+        );
+        const nextHash = computeTamperEvidentHash(chainPayload, lastHash);
+        const rec: EvidenceRecord = {
+          ...baseEvidence,
+          hash: nextHash,
+          prevHash: lastHash,
+          chainPayload,
+        };
+        return [rec, ...prev].slice(0, 300);
       });
 
       if (user && activeTenant.id !== NORTHSTAR_WORKSPACE.id) {
@@ -706,20 +1069,69 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       await signOutUser();
       setTenants([NORTHSTAR_WORKSPACE]);
       setActiveTenantId(NORTHSTAR_WORKSPACE.id);
+      applyTenantSlice(readSliceForTenant(NORTHSTAR_WORKSPACE.id));
       showToast('info', 'Signed out. Active view uses NORTHSTAR synthetic demo.');
     } catch (err) {
       showToast('error', friendlyErrorMessage(err, 'Sign-out could not complete.'));
     } finally {
       signOutBusyRef.current = false;
     }
-  }, [showToast]);
+  }, [showToast, applyTenantSlice, readSliceForTenant]);
 
   const switchTenant = useCallback(
     (tenantId: string) => {
+      if (tenantId === activeTenantId) return;
+      if (!tenants.some((t) => t.id === tenantId)) {
+        showToast('error', 'That workspace is not available in this session.');
+        return;
+      }
+      // Persist the outgoing tenant synchronously before swapping state so a
+      // rapid switch never loses the latest in-memory slice.
+      writeStoredJson(
+        storage,
+        tenantKey(STORAGE_KEYS.tenantSlice, activeTenantId),
+        {
+          nodes,
+          edges,
+          rules,
+          scenarios,
+          remediations,
+          integrations,
+          mitigatedEdgeIds,
+          alertRules,
+          alertStatusMap,
+          watchlistedNodeIds,
+          snapshots: snapshots.slice(0, 100),
+          evidence: evidence.slice(0, 300),
+          auditLogs: auditLogs.slice(0, 300),
+        } satisfies PersistedTenantSlice,
+      );
+      const target = tenants.find((t) => t.id === tenantId);
       setActiveTenantId(tenantId);
-      showToast('info', `Switched active workspace context.`);
+      applyTenantSlice(readSliceForTenant(tenantId));
+      showToast('info', `Switched to workspace "${target?.name ?? tenantId}".`);
     },
-    [showToast],
+    [
+      activeTenantId,
+      tenants,
+      storage,
+      nodes,
+      edges,
+      rules,
+      scenarios,
+      remediations,
+      integrations,
+      mitigatedEdgeIds,
+      alertRules,
+      alertStatusMap,
+      watchlistedNodeIds,
+      snapshots,
+      evidence,
+      auditLogs,
+      applyTenantSlice,
+      readSliceForTenant,
+      showToast,
+    ],
   );
 
   const createOrganization = useCallback(
@@ -732,7 +1144,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         const localTenant: TenantWorkspace = {
           id: `local-${Date.now().toString(36)}`,
           name: trimmed,
-          slug: trimmed.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+          slug: slugifyOrganization(trimmed) || `workspace-${Date.now().toString(36)}`,
           plan,
           isDemo: true,
           retentionDays: 365,
@@ -740,8 +1152,9 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
           lastSyncAt: new Date().toISOString(),
           snapshotId: `snap-${Date.now().toString(36)}`,
         };
-        setTenants((prev) => [...prev, localTenant]);
+        setTenants((prev) => mergeTenantLists(prev, [localTenant]));
         setActiveTenantId(localTenant.id);
+        applyTenantSlice(null);
         showToast('info', `Created local workspace "${trimmed}" (sign in to sync to Firestore).`);
         return { ok: true, message: 'Created local workspace.' };
       }
@@ -750,8 +1163,9 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         if (!created) {
           return { ok: false, message: 'Firestore client unavailable.' };
         }
-        setTenants((prev) => [...prev, created]);
+        setTenants((prev) => mergeTenantLists(prev, [created]));
         setActiveTenantId(created.id);
+        applyTenantSlice(null);
         showToast('success', `Provisioned Firestore workspace "${trimmed}".`);
         return { ok: true, message: 'Workspace provisioned in Firestore.' };
       } catch (err) {
@@ -760,7 +1174,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         return { ok: false, message: msg };
       }
     },
-    [user, showToast],
+    [user, showToast, applyTenantSlice],
   );
 
   const updateTenantSettings = useCallback(
@@ -769,6 +1183,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         Pick<TenantWorkspace, 'name' | 'plan' | 'retentionDays' | 'aiEnabled'>
       >,
     ) => {
+      if (!hasPermission('manage_members')) {
+        const msg = `Role "${activeOperator.role}" cannot change workspace settings. Requires Owner or CISO.`;
+        showToast('error', msg);
+        return;
+      }
       setTenants((prev) =>
         prev.map((t) => (t.id === activeTenant.id ? { ...t, ...updates } : t)),
       );
@@ -795,7 +1214,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       );
       showToast('success', 'Workspace settings saved.');
     },
-    [activeTenant.id, user, appendLocalAuditAndEvidence, showToast],
+    [activeTenant.id, user, appendLocalAuditAndEvidence, showToast, hasPermission, activeOperator.role],
   );
 
   const reEvaluateAllWithMitigations = useCallback(
@@ -819,25 +1238,93 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const toggleMitigatedEdge = useCallback(
     (edgeId: string) => {
+      if (!hasPermission('run_simulation')) {
+        showToast(
+          'error',
+          `Role "${activeOperator.role}" cannot toggle counterfactual mitigations. Switch to Analyst, Engineer, CISO, or Owner.`,
+        );
+        return;
+      }
       const next = mitigatedEdgeIds.includes(edgeId)
         ? mitigatedEdgeIds.filter((id) => id !== edgeId)
         : [...mitigatedEdgeIds, edgeId];
       setMitigatedEdgeIds(next);
       reEvaluateAllWithMitigations(rules, next);
     },
-    [mitigatedEdgeIds, rules, reEvaluateAllWithMitigations],
+    [
+      mitigatedEdgeIds,
+      rules,
+      reEvaluateAllWithMitigations,
+      hasPermission,
+      activeOperator.role,
+      showToast,
+    ],
+  );
+
+  const applyMitigationSet = useCallback(
+    (edgeIds: string[]) => {
+      if (!hasPermission('run_simulation')) {
+        showToast(
+          'error',
+          `Role "${activeOperator.role}" cannot apply counterfactual mitigation sets.`,
+        );
+        return;
+      }
+      const validIds = new Set(edges.map((e) => e.id));
+      const next = Array.from(
+        new Set((edgeIds ?? []).filter((id) => validIds.has(id))),
+      );
+      setMitigatedEdgeIds(next);
+      reEvaluateAllWithMitigations(rules, next);
+      showToast(
+        'info',
+        `Restored ${next.length} counterfactual mitigation(s) from saved scenario.`,
+      );
+    },
+    [
+      edges,
+      rules,
+      reEvaluateAllWithMitigations,
+      hasPermission,
+      activeOperator.role,
+      showToast,
+    ],
   );
 
   const resetMitigations = useCallback(() => {
+    if (!hasPermission('run_simulation')) {
+      showToast(
+        'error',
+        `Role "${activeOperator.role}" cannot reset counterfactual mitigations.`,
+      );
+      return;
+    }
     setMitigatedEdgeIds([]);
     reEvaluateAllWithMitigations(rules, []);
     showToast('info', 'Reset counterfactual mitigations to baseline graph.');
-  }, [rules, reEvaluateAllWithMitigations, showToast]);
+  }, [
+    rules,
+    reEvaluateAllWithMitigations,
+    hasPermission,
+    activeOperator.role,
+    showToast,
+  ]);
 
   const runPathSpecRule = useCallback(
     (ruleId: string, customMitigatedIds?: string[]) => {
+      if (!hasPermission('run_simulation')) {
+        showToast(
+          'error',
+          `Role "${activeOperator.role}" cannot execute PathSpec evaluations.`,
+        );
+        return null;
+      }
       const rule = rules.find((r) => r.id === ruleId);
       if (!rule) return null;
+      if (!rule.enabled) {
+        showToast('info', `Rule "${rule.name}" is disabled; enable it before evaluation.`);
+        return null;
+      }
       const res = evaluatePathSpecRule(rule, nodes, edges, {
         mitigatedEdgeIds: customMitigatedIds ?? mitigatedEdgeIds,
       });
@@ -852,10 +1339,26 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       );
       return res;
     },
-    [rules, nodes, edges, mitigatedEdgeIds, appendLocalAuditAndEvidence],
+    [
+      rules,
+      nodes,
+      edges,
+      mitigatedEdgeIds,
+      appendLocalAuditAndEvidence,
+      hasPermission,
+      activeOperator.role,
+      showToast,
+    ],
   );
 
   const runAllPathSpecRules = useCallback(() => {
+    if (!hasPermission('run_simulation')) {
+      showToast(
+        'error',
+        `Role "${activeOperator.role}" cannot execute the PathSpec suite.`,
+      );
+      return [];
+    }
     const results = reEvaluateAllWithMitigations(rules, mitigatedEdgeIds);
     appendLocalAuditAndEvidence(
       'pathspec.suite.executed',
@@ -876,6 +1379,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     appendLocalAuditAndEvidence,
     activeTenant.id,
     showToast,
+    hasPermission,
+    activeOperator.role,
   ]);
 
   const upsertPathSpecRule = useCallback(
@@ -954,6 +1459,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     async (
       input: Omit<SimulationScenario, 'id' | 'createdAt'>,
     ): Promise<SimulationScenario> => {
+      if (!hasPermission('run_simulation')) {
+        const msg = `Role "${activeOperator.role}" cannot save counterfactual scenarios.`;
+        showToast('error', msg);
+        throw new Error(msg);
+      }
       const created: SimulationScenario = {
         ...input,
         id: `sim-${Date.now().toString(36)}`,
@@ -996,7 +1506,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       showToast('success', `Saved simulation "${created.name}".`);
       return created;
     },
-    [nodes, edges, user, activeTenant.id, appendLocalAuditAndEvidence, showToast],
+    [nodes, edges, user, activeTenant.id, appendLocalAuditAndEvidence, showToast, hasPermission, activeOperator.role],
   );
 
   const createRemediationDraft = useCallback(
@@ -1080,12 +1590,22 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const simulateRemediation = useCallback(
     async (remId: string): Promise<ActionResult> => {
+      if (!hasPermission('run_simulation')) {
+        const msg = `Role "${activeOperator.role}" cannot run remediation simulations.`;
+        showToast('error', msg);
+        return { ok: false, message: msg };
+      }
       const rem = remediations.find((r) => r.id === remId);
       if (!rem) return { ok: false, message: 'Remediation plan not found.' };
 
       const targetRule =
         rules.find((r) => r.id === rem.ruleId) ??
-        rules.find((r) => r.condition.type === 'unreachable')!;
+        rules.find((r) => r.condition.type === 'unreachable');
+      if (!targetRule) {
+        const msg = 'No unreachable target invariant is available for simulation.';
+        showToast('error', msg);
+        return { ok: false, message: msg };
+      }
       const preservationRules = rules.filter(
         (r) => r.condition.type === 'reachable',
       );
@@ -1141,6 +1661,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       edges,
       appendLocalAuditAndEvidence,
       showToast,
+      hasPermission,
+      activeOperator.role,
     ],
   );
 
@@ -1182,6 +1704,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const applyRemediationSim = useCallback(
     async (remId: string): Promise<ActionResult> => {
+      if (!hasPermission('run_simulation')) {
+        const msg = `Role "${activeOperator.role}" cannot apply simulated remediations.`;
+        showToast('error', msg);
+        return { ok: false, message: msg };
+      }
       const rem = remediations.find((r) => r.id === remId);
       if (!rem) return { ok: false, message: 'Remediation plan not found.' };
       if (rem.status !== 'approved' && rem.status !== 'applied_sim') {
@@ -1196,7 +1723,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       setMitigatedEdgeIds(nextMitigated);
       const runResults = reEvaluateAllWithMitigations(rules, nextMitigated);
 
-      const targetRuleId = rem.ruleId ?? 'deny-reporting-agent-prod-ledger';
+      const targetRule =
+        rules.find((r) => r.id === rem.ruleId) ??
+        rules.find((r) => r.condition.type === 'unreachable');
+      const targetRuleId =
+        targetRule?.id ?? 'deny-reporting-agent-prod-ledger';
       const targetAfter = runResults.find((r) => r.ruleId === targetRuleId);
       const preservationPassed = runResults
         .filter((r) =>
@@ -1205,7 +1736,9 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         .every((r) => r.outcome === 'PASS');
 
       const verified =
-        (!targetAfter || targetAfter.outcome === 'PASS') && preservationPassed;
+        Boolean(targetAfter) &&
+        targetAfter?.outcome === 'PASS' &&
+        preservationPassed;
 
       setRemediations((prev) =>
         prev.map((r) =>
@@ -1237,11 +1770,18 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       rules,
       appendLocalAuditAndEvidence,
       showToast,
+      hasPermission,
+      activeOperator.role,
     ],
   );
 
   const rollbackRemediation = useCallback(
     async (remId: string): Promise<ActionResult> => {
+      if (!hasPermission('run_simulation')) {
+        const msg = `Role "${activeOperator.role}" cannot roll back simulated remediations.`;
+        showToast('error', msg);
+        return { ok: false, message: msg };
+      }
       const rem = remediations.find((r) => r.id === remId);
       if (!rem) return { ok: false, message: 'Remediation plan not found.' };
       const nextMitigated = mitigatedEdgeIds.filter(
@@ -1272,6 +1812,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       rules,
       appendLocalAuditAndEvidence,
       showToast,
+      hasPermission,
+      activeOperator.role,
     ],
   );
 
@@ -1309,20 +1851,36 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
           showToast('error', errMsg);
           return { ok: false, message: errMsg };
         }
-        setNodes((prev) => {
-          const existingIds = new Set(prev.map((n) => n.id));
-          const additions = (data.nodes as GraphNode[]).filter(
-            (n) => !existingIds.has(n.id),
-          );
-          return [...prev, ...additions];
-        });
-        setEdges((prev) => {
-          const existingIds = new Set(prev.map((e) => e.id));
-          const additions = (data.edges as GraphEdge[]).filter(
-            (e) => !existingIds.has(e.id),
-          );
-          return [...prev, ...additions];
-        });
+        const existingNodeIds = new Set(nodes.map((n) => n.id));
+        const existingEdgeIds = new Set(edges.map((e) => e.id));
+        const nextNodes = [
+          ...nodes,
+          ...(data.nodes as GraphNode[]).filter((n) => !existingNodeIds.has(n.id)),
+        ];
+        const nextEdges = [
+          ...edges,
+          ...(data.edges as GraphEdge[]).filter((e) => !existingEdgeIds.has(e.id)),
+        ];
+        setNodes(nextNodes);
+        setEdges(nextEdges);
+
+        // Immediately re-evaluate enabled PathSpec invariants against the
+        // projected graph so imported exposure is never invisible to assurance.
+        const newRuns: PathSpecExecutionResult[] = [];
+        const nextLatest: Record<string, PathSpecExecutionResult> = {};
+        for (const rule of rules) {
+          if (!rule.enabled) continue;
+          const result = evaluatePathSpecRule(rule, nextNodes, nextEdges, {
+            mitigatedEdgeIds,
+          });
+          nextLatest[rule.id] = result;
+          newRuns.push(result);
+        }
+        if (newRuns.length > 0) {
+          setLatestResults((prev) => ({ ...prev, ...nextLatest }));
+          setExecutionHistory((prev) => [...newRuns, ...prev].slice(0, 60));
+        }
+
         appendLocalAuditAndEvidence(
           'integration.json_imported',
           'integration',
@@ -1344,7 +1902,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         return { ok: false, message: msg };
       }
     },
-    [hasPermission, activeOperator.role, user, appendLocalAuditAndEvidence, showToast],
+    [hasPermission, activeOperator.role, user, nodes, edges, rules, mitigatedEdgeIds, appendLocalAuditAndEvidence, showToast],
   );
 
   const toggleConnectorSync = useCallback(
@@ -1385,11 +1943,17 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const applyWizardConfiguration = useCallback(
     async (config: WizardConfigState): Promise<ActionResult> => {
+      if (!hasPermission('manage_integrations')) {
+        const denied = `Role "${activeOperator.role}" cannot provision workspace configuration. Requires Integration Admin, CISO, or Owner persona.`;
+        showToast('error', denied);
+        return { ok: false, message: denied };
+      }
       const s4 = validateWizardStep(4, config, integrations);
       if (!s4.valid) {
         return { ok: false, message: s4.summary };
       }
 
+      let createdNewTenant = false;
       if (config.mode === 'create') {
         if (user) {
           let created: TenantWorkspace | null = null;
@@ -1404,19 +1968,24 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
             showToast('error', msg);
             return { ok: false, message: msg };
           }
-          if (created) {
-            setTenants((prev) => [...prev, created]);
-            setActiveTenantId(created.id);
-            try {
-              await updateTenantSettingsInCloud(created.id, {
-                retentionDays: config.retentionDays,
-                aiEnabled: config.aiEnabled,
-              });
-            } catch (err) {
-              const msg = friendlyErrorMessage(err, 'Workspace settings could not be saved to the cloud.');
-              showToast('error', msg);
-              return { ok: false, message: msg };
-            }
+          if (!created) {
+            const msg = 'Cloud workspace provisioning returned no tenant record.';
+            showToast('error', msg);
+            return { ok: false, message: msg };
+          }
+          setTenants((prev) => mergeTenantLists(prev, [created]));
+          setActiveTenantId(created.id);
+          applyTenantSlice(null);
+          createdNewTenant = true;
+          try {
+            await updateTenantSettingsInCloud(created.id, {
+              retentionDays: config.retentionDays,
+              aiEnabled: config.aiEnabled,
+            });
+          } catch (err) {
+            const msg = friendlyErrorMessage(err, 'Workspace settings could not be saved to the cloud.');
+            showToast('error', msg);
+            return { ok: false, message: msg };
           }
         } else {
           const localTenant: TenantWorkspace = {
@@ -1430,8 +1999,10 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
             lastSyncAt: new Date().toISOString(),
             snapshotId: `snap-${Date.now().toString(36)}`,
           };
-          setTenants((prev) => [...prev, localTenant]);
+          setTenants((prev) => mergeTenantLists(prev, [localTenant]));
           setActiveTenantId(localTenant.id);
+          applyTenantSlice(null);
+          createdNewTenant = true;
         }
       } else {
         setTenants((prev) =>
@@ -1465,6 +2036,53 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         }
       }
 
+      // Baseline data for materialization: a freshly created tenant starts
+      // from the canonical synthetic baseline, while update mode edits the
+      // currently active tenant slice.
+      const workingNodes = createdNewTenant
+        ? SEED_NODES.map((n) =>
+            config.autoFlagUnownedAgents &&
+            !n.owner &&
+            (n.category === 'ai_agent' ||
+              n.category === 'agent_sub' ||
+              n.category === 'mcp_server')
+              ? {
+                  ...n,
+                  riskIndicators: Array.from(
+                    new Set([
+                      ...n.riskIndicators,
+                      'Unowned AI/MCP identity auto-flagged by setup wizard',
+                    ]),
+                  ),
+                }
+              : n,
+          )
+        : config.autoFlagUnownedAgents
+          ? nodes.map((n) =>
+              !n.owner &&
+              (n.category === 'ai_agent' ||
+                n.category === 'agent_sub' ||
+                n.category === 'mcp_server')
+                ? {
+                    ...n,
+                    riskIndicators: Array.from(
+                      new Set([
+                        ...n.riskIndicators,
+                        'Unowned AI/MCP identity auto-flagged by setup wizard',
+                      ]),
+                    ),
+                  }
+                : n,
+            )
+          : nodes;
+      const workingEdges = createdNewTenant ? SEED_EDGES : edges;
+      const workingMitigated = createdNewTenant ? [] : mitigatedEdgeIds;
+      if (!createdNewTenant) {
+        setNodes(workingNodes);
+      } else {
+        setNodes(workingNodes);
+      }
+
       // Sync selected connectors
       const nowIso = new Date().toISOString();
       setIntegrations((prev) =>
@@ -1482,10 +2100,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       );
 
       // Materialize starter PathSpec invariants
-      const nextRules = [...rules];
-      const nextLatest = { ...latestResults };
-      const generatedRuns: PathSpecExecutionResult[] = [];
-
+      const nextRules = [...(createdNewTenant ? SEED_PATHSPEC_RULES : rules)];
       for (const tplId of config.starterRuleTemplateIds) {
         const yamlText = buildPathSpecYamlFromTemplate(tplId, config.maxHopDepth);
         if (!yamlText) continue;
@@ -1497,25 +2112,50 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         } else {
           nextRules.unshift(parsed.rule);
         }
-        const evalRes = evaluatePathSpecRule(parsed.rule, nodes, edges, {
-          mitigatedEdgeIds,
-        });
-        nextLatest[parsed.rule.id] = evalRes;
-        generatedRuns.push(evalRes);
       }
-
       setRules(nextRules);
-      setLatestResults(nextLatest);
-      if (generatedRuns.length > 0) {
-        setExecutionHistory((prev) => [...generatedRuns, ...prev].slice(0, 60));
-      }
-      setAppliedWizardConfig(config);
 
+      // Recompute deterministic results over the post-provisioning rules so
+      // the workspace never shows stale outcomes from another tenant.
+      const nextLatest: Record<string, PathSpecExecutionResult> = {};
+      const runs: PathSpecExecutionResult[] = [];
+      for (const r of nextRules) {
+        if (!r.enabled) continue;
+        const res = evaluatePathSpecRule(r, workingNodes, workingEdges, {
+          mitigatedEdgeIds: workingMitigated,
+        });
+        nextLatest[r.id] = res;
+        runs.push(res);
+      }
+      setLatestResults(nextLatest);
+      setExecutionHistory((prev) => [...runs, ...prev].slice(0, 60));
+
+      // Apply the wizard risk threshold as a generated alert rule.
+      if (Number.isFinite(config.riskAlertThreshold)) {
+        const threshold = Math.min(100, Math.max(1, Math.round(config.riskAlertThreshold)));
+        setAlertRules((prev) => {
+          const existing = prev.find((r) => r.id === 'alrt-wizard-risk-threshold');
+          const rule: AlertRule = {
+            id: 'alrt-wizard-risk-threshold',
+            name: 'Setup Wizard Mean Risk Threshold',
+            metric: 'mean_risk_score',
+            threshold,
+            severity: 'high',
+            channel: 'webhook',
+            enabled: true,
+          };
+          return existing
+            ? prev.map((r) => (r.id === rule.id ? { ...r, threshold } : r))
+            : [rule, ...prev];
+        });
+      }
+
+      setAppliedWizardConfig(config);
       appendLocalAuditAndEvidence(
         'workspace.wizard.provisioned',
         'tenant',
         config.organizationSlug,
-        `Provisioned "${config.organizationName.trim()}" (${config.region}, ${config.selectedConnectorIds.length} connectors, ${config.maxHopDepth}-hop PathSpec guard, ${config.starterRuleTemplateIds.length} starter rules).`,
+        `Provisioned "${config.organizationName.trim()}" (${config.region}, ${config.selectedConnectorIds.length} connectors, ${config.maxHopDepth}-hop PathSpec guard, ${config.starterRuleTemplateIds.length} starter rules, ${config.syncCadence} cadence, ${config.scopeMode}, SoD=${config.enforceSeparationOfDuties}, riskThreshold=${config.riskAlertThreshold}, autoFlagUnowned=${config.autoFlagUnownedAgents}).`,
       );
       showToast(
         'success',
@@ -1528,12 +2168,14 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       user,
       activeTenant.id,
       rules,
-      latestResults,
       nodes,
       edges,
       mitigatedEdgeIds,
       appendLocalAuditAndEvidence,
       showToast,
+      hasPermission,
+      activeOperator.role,
+      applyTenantSlice,
     ],
   );
 
@@ -1601,6 +2243,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const inviteTeamMember = useCallback(
     (email: string, role: TenantRole): ActionResult => {
+      if (!hasPermission('manage_members')) {
+        const denied = `Role "${activeOperator.role}" cannot invite teammates. Requires Owner or CISO.`;
+        showToast('error', denied);
+        return { ok: false, message: denied };
+      }
       const validation = validateTeamInviteEmail(email);
       if (!validation.valid) {
         return { ok: false, message: validation.error || 'Invalid email address.' };
@@ -1634,11 +2281,16 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       showToast('success', `Invitation created for ${cleanEmail} (${role.toUpperCase()}).`);
       return { ok: true, message: 'Invitation created.' };
     },
-    [teamInvites, appendLocalAuditAndEvidence, showToast],
+    [teamInvites, appendLocalAuditAndEvidence, showToast, hasPermission, activeOperator.role],
   );
 
-  const toggleTeamInviteStatus = useCallback((inviteId: string) => {
-    setTeamInvites((prev) => {
+  const toggleTeamInviteStatus = useCallback(
+    (inviteId: string) => {
+      if (!hasPermission('manage_members')) {
+        showToast('error', `Role "${activeOperator.role}" cannot change invitations.`);
+        return;
+      }
+      setTeamInvites((prev) => {
       const next: TeamInviteRecord[] = prev.map((inv) =>
         inv.id === inviteId
           ? { ...inv, status: inv.status === 'pending' ? 'accepted' : 'pending' }
@@ -1649,21 +2301,30 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       } catch {
         // ignore
       }
-      return next;
-    });
-  }, []);
+        return next;
+      });
+    },
+    [hasPermission, activeOperator.role, showToast],
+  );
 
-  const removeTeamInvite = useCallback((inviteId: string) => {
-    setTeamInvites((prev) => {
+  const removeTeamInvite = useCallback(
+    (inviteId: string) => {
+      if (!hasPermission('manage_members')) {
+        showToast('error', `Role "${activeOperator.role}" cannot remove invitations.`);
+        return;
+      }
+      setTeamInvites((prev) => {
       const next = prev.filter((inv) => inv.id !== inviteId);
       try {
         localStorage.setItem('threadglass_team_invites', JSON.stringify(next));
       } catch {
         // ignore
       }
-      return next;
-    });
-  }, []);
+        return next;
+      });
+    },
+    [hasPermission, activeOperator.role, showToast],
+  );
 
   const toggleWatchlistNode = useCallback(
     (nodeId: string) => {
@@ -1682,6 +2343,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const assignNodeOwner = useCallback(
     (nodeIds: string[], ownerName: string): ActionResult => {
+      if (!hasPermission('propose_remediation')) {
+        const denied = `Role "${activeOperator.role}" cannot assign identity ownership.`;
+        showToast('error', denied);
+        return { ok: false, message: denied };
+      }
       const cleanOwner = ownerName.trim();
       if (cleanOwner.length < 2) {
         return { ok: false, message: 'Owner name must be at least 2 characters.' };
@@ -1705,7 +2371,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       );
       return { ok: true, message: 'Ownership updated.' };
     },
-    [appendLocalAuditAndEvidence, showToast],
+    [appendLocalAuditAndEvidence, showToast, hasPermission, activeOperator.role],
   );
 
   const alertNotifications = useMemo(() => {
@@ -1731,6 +2397,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       severity: AlertRule['severity'];
       channel: AlertRule['channel'];
     }): ActionResult => {
+      if (!hasPermission('propose_remediation')) {
+        return {
+          ok: false,
+          message: `Role "${activeOperator.role}" cannot create alert rules.`,
+        };
+      }
       const cleanName = params.name.trim();
       if (cleanName.length < 3) {
         return { ok: false, message: 'Alert rule name must be at least 3 characters.' };
@@ -1754,29 +2426,61 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       showToast('success', `Alert rule "${cleanName}" activated.`);
       return { ok: true, message: 'Alert rule created.' };
     },
-    [appendLocalAuditAndEvidence, showToast],
+    [appendLocalAuditAndEvidence, showToast, hasPermission, activeOperator.role],
   );
 
-  const toggleAlertRule = useCallback((ruleId: string) => {
-    setAlertRules((prev) =>
-      prev.map((r) => (r.id === ruleId ? { ...r, enabled: !r.enabled } : r)),
-    );
-  }, []);
+  const toggleAlertRule = useCallback(
+    (ruleId: string) => {
+      if (!hasPermission('propose_remediation')) {
+        showToast('error', `Role "${activeOperator.role}" cannot toggle alert rules.`);
+        return;
+      }
+      setAlertRules((prev) =>
+        prev.map((r) => (r.id === ruleId ? { ...r, enabled: !r.enabled } : r)),
+      );
+    },
+    [hasPermission, activeOperator.role, showToast],
+  );
 
-  const deleteAlertRule = useCallback((ruleId: string) => {
-    setAlertRules((prev) => prev.filter((r) => r.id !== ruleId));
-  }, []);
+  const deleteAlertRule = useCallback(
+    (ruleId: string) => {
+      if (!hasPermission('propose_remediation')) {
+        showToast('error', `Role "${activeOperator.role}" cannot delete alert rules.`);
+        return;
+      }
+      setAlertRules((prev) => prev.filter((r) => r.id !== ruleId));
+    },
+    [hasPermission, activeOperator.role, showToast],
+  );
 
-  const acknowledgeAlert = useCallback((alertId: string) => {
-    setAlertStatusMap((prev) => ({ ...prev, [alertId]: 'acknowledged' }));
-  }, []);
+  const acknowledgeAlert = useCallback(
+    (alertId: string) => {
+      if (!hasPermission('run_simulation')) {
+        showToast('error', `Role "${activeOperator.role}" cannot acknowledge alerts.`);
+        return;
+      }
+      setAlertStatusMap((prev) => ({ ...prev, [alertId]: 'acknowledged' }));
+    },
+    [hasPermission, activeOperator.role, showToast],
+  );
 
-  const resolveAlert = useCallback((alertId: string) => {
-    setAlertStatusMap((prev) => ({ ...prev, [alertId]: 'resolved' }));
-  }, []);
+  const resolveAlert = useCallback(
+    (alertId: string) => {
+      if (!hasPermission('run_simulation')) {
+        showToast('error', `Role "${activeOperator.role}" cannot resolve alerts.`);
+        return;
+      }
+      setAlertStatusMap((prev) => ({ ...prev, [alertId]: 'resolved' }));
+    },
+    [hasPermission, activeOperator.role, showToast],
+  );
 
   const captureSnapshot = useCallback(
     (label: string) => {
+      if (!hasPermission('run_simulation')) {
+        showToast('error', `Role "${activeOperator.role}" cannot capture posture snapshots.`);
+        return;
+      }
       const snap = captureWorkspaceSnapshot({
         label,
         nodes,
@@ -1807,12 +2511,21 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       mitigatedEdgeIds,
       appendLocalAuditAndEvidence,
       showToast,
+      hasPermission,
+      activeOperator.role,
     ],
   );
 
-  const deleteSnapshot = useCallback((snapshotId: string) => {
-    setSnapshots((prev) => prev.filter((s) => s.id !== snapshotId));
-  }, []);
+  const deleteSnapshot = useCallback(
+    (snapshotId: string) => {
+      if (!hasPermission('run_simulation')) {
+        showToast('error', `Role "${activeOperator.role}" cannot delete snapshots.`);
+        return;
+      }
+      setSnapshots((prev) => prev.filter((s) => s.id !== snapshotId));
+    },
+    [hasPermission, activeOperator.role, showToast],
+  );
 
   const onboardingChecklist = useMemo(
     () =>
@@ -1896,6 +2609,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     dismissToast,
     showToast,
     toggleMitigatedEdge,
+    applyMitigationSet,
     resetMitigations,
     runPathSpecRule,
     runAllPathSpecRules,

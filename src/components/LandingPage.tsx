@@ -1,19 +1,30 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  Box,
   CheckCircle2,
+  Compass,
   FileCode2,
   GitBranch,
+  Layers,
   Lock,
   Network,
   Play,
   ShieldCheck,
+  Sliders,
   Sparkles,
   XCircle,
 } from 'lucide-react';
 import { ThreadglassLogo } from './ThreadglassLogo';
 import { TopologyHero3D } from './TopologyHero3D';
 import { useWorkspace } from '../context/WorkspaceContext';
+import {
+  SEED_EDGES,
+  SEED_INTEGRATIONS,
+  SEED_NODES,
+  SEED_PATHSPEC_RULES,
+} from '../engine/seed';
+import { evaluatePathSpecRule } from '../engine/pathspec';
 
 export const LandingPage: React.FC = () => {
   const { enterWorkspace, handleSignIn, user } = useWorkspace();
@@ -26,6 +37,31 @@ export const LandingPage: React.FC = () => {
     },
     [],
   );
+
+  // Evaluate the live deterministic PathSpec engine instead of displaying
+  // hardcoded demo verdicts on the landing showcase.
+  const proof = useMemo(() => {
+    const targetRule =
+      SEED_PATHSPEC_RULES.find((r) => r.id === 'deny-reporting-agent-prod-ledger') ??
+      SEED_PATHSPEC_RULES[0];
+    const preservationRule =
+      SEED_PATHSPEC_RULES.find((r) => r.id === 'allow-reporting-agent-staging-mart') ??
+      SEED_PATHSPEC_RULES.find((r) => r.condition.type === 'reachable');
+    const mitigatedEdgeIds = proofMitigated ? ['edge-flagship-3-bridge'] : [];
+    const targetResult = evaluatePathSpecRule(targetRule, SEED_NODES, SEED_EDGES, {
+      mitigatedEdgeIds,
+    });
+    const preservationResult = preservationRule
+      ? evaluatePathSpecRule(preservationRule, SEED_NODES, SEED_EDGES, {
+          mitigatedEdgeIds,
+        })
+      : null;
+    const shortestHops =
+      targetResult.pathsFound.length > 0
+        ? Math.min(...targetResult.pathsFound.map((p) => p.hops))
+        : 0;
+    return { targetResult, preservationResult, shortestHops };
+  }, [proofMitigated]);
 
   const handleSignInClick = async (): Promise<void> => {
     if (signingIn) return;
@@ -67,7 +103,7 @@ export const LandingPage: React.FC = () => {
                 type="button"
                 onClick={handleSignInClick}
                 disabled={signingIn}
-                className="hidden sm:inline-flex px-3.5 py-2 rounded-md border border-[#293638] text-xs font-medium text-[#E9E7DF] hover:border-[#86C7CF]/60 hover:bg-[#11191B] disabled:opacity-40 transition-colors whitespace-nowrap"
+                className="inline-flex px-3 py-2 rounded-md border border-[#293638] text-xs font-medium text-[#E9E7DF] hover:border-[#86C7CF]/60 hover:bg-[#11191B] disabled:opacity-40 transition-colors whitespace-nowrap"
               >
                 Sign in
               </button>
@@ -125,7 +161,9 @@ export const LandingPage: React.FC = () => {
               <p className="text-xs text-[#A3B1AC] pt-2 border-t border-[#293638]">
                 Interactive preview preloaded with{' '}
                 <span className="font-mono text-[#E9E7DF]">NORTHSTAR INDUSTRIES</span> synthetic
-                demonstration data · 48 graph nodes · 62 typed permissions edges · 5 PathSpec invariants.
+                demonstration data · {SEED_NODES.length} graph nodes · {SEED_EDGES.length} typed
+                permission edges · {SEED_PATHSPEC_RULES.length} PathSpec invariants ·{' '}
+                {SEED_INTEGRATIONS.length} connectors.
               </p>
             </div>
 
@@ -231,7 +269,7 @@ verification:
                       <span className="text-xs font-mono text-[#A3B1AC]">
                         Invariant 1 · Production Ledger Isolation
                       </span>
-                      {proofMitigated ? (
+                      {proof.targetResult.outcome === 'PASS' ? (
                         <span className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-[#BCE4D3]">
                           <CheckCircle2 className="w-4 h-4" />
                           PASS
@@ -239,18 +277,16 @@ verification:
                       ) : (
                         <span className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-[#F07167]">
                           <XCircle className="w-4 h-4" />
-                          FAIL (3 hops)
+                          {proof.targetResult.outcome} ({proof.shortestHops} hops)
                         </span>
                       )}
                     </div>
                     <p className="text-xs text-[#A3B1AC] leading-relaxed">
-                      {proofMitigated
-                        ? '0 reachable paths found from nexus-reporting-agent to prod-customer-ledger after removing edge-flagship-3-bridge.'
-                        : 'Transitive path detected via MCP Warehouse Bridge assuming expired credential svc-etl-legacy-sync.'}
+                      {proof.targetResult.reason}
                     </p>
                   </div>
 
-                  <div className="rounded border border-[#293638] bg-[#0B1012] p-3 flex items-center justify-between">
+                  <div className="rounded border border-[#293638] bg-[#0B1012] p-3 flex items-center justify-between gap-3">
                     <div>
                       <div className="text-xs font-mono text-[#E9E7DF]">
                         Preservation Check · Staging Analytics Mart
@@ -259,10 +295,17 @@ verification:
                         nexus-reporting-agent → bi-read-replica-proxy → staging-analytics-mart
                       </div>
                     </div>
-                    <span className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-[#BCE4D3]">
-                      <CheckCircle2 className="w-4 h-4" />
-                      PASS
-                    </span>
+                    {proof.preservationResult?.outcome === 'PASS' ? (
+                      <span className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-[#BCE4D3]">
+                        <CheckCircle2 className="w-4 h-4" />
+                        PASS
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-[#E8BF73]">
+                        <XCircle className="w-4 h-4" />
+                        {proof.preservationResult?.outcome ?? 'INCONCLUSIVE'}
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -316,8 +359,32 @@ verification:
               {
                 Icon: Lock,
                 title: 'Tamper-Evident Evidence Vault',
-                desc: 'Hash-chained audit trail and exportable JSON/CSV/printable reports linking every graph edge and PathSpec verdict back to source snapshots.',
+                desc: 'Hash-chained audit trail with on-demand integrity verification and exportable JSON/CSV/printable reports linking every edge and verdict to source snapshots.',
                 page: 'evidence' as const,
+              },
+              {
+                Icon: Box,
+                title: '3D Telemetry Hub',
+                desc: 'Spatial service topology with live simulated latency, throughput, and fault-injection controls tied to your real mitigation state.',
+                page: 'telemetry-3d' as const,
+              },
+              {
+                Icon: Sliders,
+                title: 'Guided Setup Wizard',
+                desc: 'Provision a workspace, choose connectors, tune hop bounds, and materialize starter PathSpec invariants in a five-step flow.',
+                page: 'config-wizard' as const,
+              },
+              {
+                Icon: Layers,
+                title: 'Capabilities Suite',
+                desc: 'Hygiene scanner, threat-hunt library, compliance mappings, policy artifacts, alert rules, webhooks, and posture snapshots in one console.',
+                page: 'capabilities' as const,
+              },
+              {
+                Icon: Compass,
+                title: 'Onboarding Hub & Tour',
+                desc: 'Role-based checklists, a seven-stage guided product tour, invited-teammate tracking, and starter playbooks that get a new operator productive fast.',
+                page: 'onboarding' as const,
               },
             ].map((cap) => (
               <button

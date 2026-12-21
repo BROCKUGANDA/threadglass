@@ -15,6 +15,7 @@ import {
   WorkspaceThemeAccent,
   useWorkspace,
 } from '../context/WorkspaceContext';
+import { browserStorage, resetPersistedWorkspace } from '../engine/persistence';
 import { TenantWorkspace } from '../engine/types';
 
 export const AdministrationView: React.FC = () => {
@@ -36,7 +37,22 @@ export const AdministrationView: React.FC = () => {
     workspaceDensity,
     setWorkspaceDensity,
     showToast,
+    hasPermission,
   } = useWorkspace();
+  const canManageSettings = hasPermission('manage_members');
+
+  const handleResetLocalState = () => {
+    if (
+      !window.confirm(
+        'Reset all locally persisted THREADGLASS workspace state on this device (theme, mitigations, alerts, snapshots, evidence chain)? Cloud workspaces are not deleted.',
+      )
+    ) {
+      return;
+    }
+    resetPersistedWorkspace(browserStorage());
+    showToast('info', 'Local workspace state cleared. Reloading...');
+    window.location.reload();
+  };
 
   const [newOrgName, setNewOrgName] = useState('');
   const [newOrgPlan, setNewOrgPlan] =
@@ -257,6 +273,12 @@ export const AdministrationView: React.FC = () => {
           <Shield className="w-4 h-4 text-[#BCE4D3]" />
           Governance, AI Analyst & Retention Controls
         </div>
+        {!canManageSettings && (
+          <div className="rounded-lg border border-[#E8BF73]/50 bg-[#0B1012] px-3 py-2 text-[11px] text-[#E8BF73]">
+            Active role "{activeOperator.role}" is read-only for workspace settings. Switch to an
+            Owner or CISO persona to change governance controls.
+          </div>
+        )}
 
         <div className="grid md:grid-cols-3 gap-4 text-xs">
           <div className="rounded-lg border border-[#293638] bg-[#0B1012] p-4 flex items-center justify-between gap-3">
@@ -271,7 +293,8 @@ export const AdministrationView: React.FC = () => {
             </div>
             <button
               type="button"
-              disabled={settingsBusy}
+              disabled={settingsBusy || !canManageSettings}
+              title={!canManageSettings ? 'Requires Owner or CISO role' : undefined}
               onClick={() => handleToggleSetting({ aiEnabled: !activeTenant.aiEnabled })}
               className={`px-3 py-1.5 rounded font-mono text-[11px] font-semibold ${
                 activeTenant.aiEnabled
@@ -289,7 +312,8 @@ export const AdministrationView: React.FC = () => {
             </div>
             <select
               value={activeTenant.retentionDays}
-              disabled={settingsBusy}
+              disabled={settingsBusy || !canManageSettings}
+              title={!canManageSettings ? 'Requires Owner or CISO role' : undefined}
               onChange={(e) =>
                 handleToggleSetting({ retentionDays: Number(e.target.value) })
               }
@@ -317,9 +341,14 @@ export const AdministrationView: React.FC = () => {
 
       {/* Workspace Theme Accent & Layout Density Preferences */}
       <div className="rounded-xl border border-[#293638] bg-[#11191B] p-5 space-y-4">
-        <div className="inline-flex items-center gap-2 text-sm font-display font-semibold text-[#E9E7DF]">
-          <Palette className="w-4 h-4 text-[#86C7CF]" />
-          Operator Workspace Accent & Density
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex items-center gap-2 text-sm font-display font-semibold text-[#E9E7DF]">
+            <Palette className="w-4 h-4 text-[#86C7CF]" />
+            Operator Workspace Accent & Density
+          </div>
+          <span className="text-[11px] font-mono text-[#A3B1AC]">
+            Auto-saved to this device
+          </span>
         </div>
 
         <div className="grid md:grid-cols-2 gap-4 text-xs">
@@ -378,6 +407,25 @@ export const AdministrationView: React.FC = () => {
               ))}
             </div>
           </div>
+        </div>
+
+        <div className="rounded-lg border border-[#F07167]/40 bg-[#0B1012] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+          <div>
+            <div className="font-medium text-[#E9E7DF]">
+              Reset Local Workspace Data
+            </div>
+            <div className="text-[11px] text-[#A3B1AC] mt-0.5">
+              Clears locally persisted theme, mitigations, alert rules, snapshots, and the
+              evidence chain on this browser. Cloud workspaces are not deleted.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleResetLocalState}
+            className="px-3.5 py-2 rounded-md border border-[#F07167]/60 text-[#F07167] hover:bg-[#F07167] hover:text-[#0B1012] transition-colors whitespace-nowrap shrink-0 font-medium"
+          >
+            Reset Local State
+          </button>
         </div>
       </div>
     </div>

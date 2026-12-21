@@ -10,6 +10,7 @@ import {
   TenantWorkspace,
 } from './types';
 import { computeTamperEvidentHash } from './security';
+import { auditChainPayload, evidenceChainPayload } from './integrity';
 
 export const NORTHSTAR_WORKSPACE: TenantWorkspace = {
   id: 'northstar-demo',
@@ -612,13 +613,18 @@ export function buildSeedEvidenceAndAudit(): {
   evidence: EvidenceRecord[];
   audit: AuditEvent[];
 } {
-  const ev1Hash = computeTamperEvidentHash('ev-001|aws-iam|edge-flagship-3-bridge', 'GENESIS');
-  const ev2Hash = computeTamperEvidentHash('ev-002|aws-iam|edge-flagship-4-ledger', ev1Hash);
-  const ev3Hash = computeTamperEvidentHash('ev-003|pathspec|deny-reporting-agent-prod-ledger', ev2Hash);
-  const ev4Hash = computeTamperEvidentHash('ev-004|github|edge-contractor-3-pat', ev3Hash);
-  const ev5Hash = computeTamperEvidentHash('ev-005|snowflake|edge-legit-2', ev4Hash);
+  type RawEvidence = Omit<EvidenceRecord, 'hash' | 'prevHash' | 'chainPayload'>;
+  type RawAudit = Omit<AuditEvent, 'hash' | 'prevHash' | 'chainPayload'>;
 
-  const evidence: EvidenceRecord[] = [
+  // Canonical payload: any change to record metadata (summary, actor,
+  // timestamp, scope, etc.) changes the recomputed digest during
+  // verifyEvidenceChain / verifyAuditChain.
+  const evidencePayload = (r: RawEvidence): string =>
+    evidenceChainPayload(r as unknown as Record<string, unknown>);
+  const auditPayload = (r: RawAudit): string =>
+    auditChainPayload(r as unknown as Record<string, unknown>);
+
+  const rawEvidence: RawEvidence[] = [
     {
       id: 'ev-001',
       category: 'observation',
@@ -628,8 +634,6 @@ export function buildSeedEvidenceAndAudit(): {
       collectedAt: '2026-12-19T09:41:00Z',
       observedAt: '2026-12-19T09:40:12Z',
       normalizationVersion: 'norm.v2.4',
-      hash: ev1Hash,
-      prevHash: 'GENESIS',
       redactionStatus: 'clean',
       confidence: 'confirmed',
       summary: 'Trust policy on svc-etl-legacy-sync permits sts:AssumeRole from MCP Warehouse Bridge workload principal.',
@@ -645,8 +649,6 @@ export function buildSeedEvidenceAndAudit(): {
       collectedAt: '2026-12-19T09:41:00Z',
       observedAt: '2026-12-18T02:10:00Z',
       normalizationVersion: 'norm.v2.4',
-      hash: ev2Hash,
-      prevHash: ev1Hash,
       redactionStatus: 'redacted',
       confidence: 'confirmed',
       summary: 'Expired credential (rotation deadline 2026-05-01) attached to unowned svc-etl-legacy-sync still holds rds:ReadWrite(*) on prod-customer-ledger.',
@@ -662,8 +664,6 @@ export function buildSeedEvidenceAndAudit(): {
       collectedAt: '2026-12-19T09:42:00Z',
       observedAt: '2026-12-19T09:42:00Z',
       normalizationVersion: 'pathspec.v1',
-      hash: ev3Hash,
-      prevHash: ev2Hash,
       redactionStatus: 'clean',
       confidence: 'confirmed',
       summary: 'Baseline PathSpec run FAILED: Nexus Reporting Agent reaches Production Customer Records in 3 hops via MCP Warehouse Bridge.',
@@ -680,8 +680,6 @@ export function buildSeedEvidenceAndAudit(): {
       collectedAt: '2026-12-19T09:40:00Z',
       observedAt: '2026-12-19T09:38:00Z',
       normalizationVersion: 'norm.v2.4',
-      hash: ev4Hash,
-      prevHash: ev3Hash,
       redactionStatus: 'redacted',
       confidence: 'confirmed',
       summary: 'Unowned classic PAT with admin:org_hook reachable from unapproved MCP Repo Indexer.',
@@ -697,8 +695,6 @@ export function buildSeedEvidenceAndAudit(): {
       collectedAt: '2026-12-19T09:37:00Z',
       observedAt: '2026-12-19T09:36:14Z',
       normalizationVersion: 'norm.v2.4',
-      hash: ev5Hash,
-      prevHash: ev4Hash,
       redactionStatus: 'clean',
       confidence: 'confirmed',
       summary: 'Legitimate reporting query grant: BI Read-Replica Proxy holds SELECT-only privileges on Staging Analytics Mart.',
@@ -706,11 +702,7 @@ export function buildSeedEvidenceAndAudit(): {
     },
   ];
 
-  const a1 = computeTamperEvidentHash('audit-1|snapshot.projected', 'GENESIS');
-  const a2 = computeTamperEvidentHash('audit-2|pathspec.executed', a1);
-  const a3 = computeTamperEvidentHash('audit-3|remediation.proposed', a2);
-
-  const audit: AuditEvent[] = [
+  const rawAudit: RawAudit[] = [
     {
       id: 'audit-001',
       actor: 'System Ingestion Pipeline',
@@ -719,8 +711,6 @@ export function buildSeedEvidenceAndAudit(): {
       targetType: 'graph_snapshot',
       targetId: NORTHSTAR_WORKSPACE.snapshotId,
       timestamp: '2026-12-19T09:42:00Z',
-      hash: a1,
-      prevHash: 'GENESIS',
       details: 'Normalized 48 nodes and 62 typed edges from 7 healthy + 1 degraded connectors (synthetic demonstration dataset).',
     },
     {
@@ -731,8 +721,6 @@ export function buildSeedEvidenceAndAudit(): {
       targetType: 'pathspec_rule',
       targetId: 'deny-reporting-agent-prod-ledger',
       timestamp: '2026-12-19T09:42:10Z',
-      hash: a2,
-      prevHash: a1,
       details: 'Executed 5 PathSpec invariants: 2 PASS, 3 FAIL (critical indirect exposure detected).',
     },
     {
@@ -743,11 +731,39 @@ export function buildSeedEvidenceAndAudit(): {
       targetType: 'remediation_plan',
       targetId: 'rem-break-mcp-etl-bridge',
       timestamp: '2026-12-19T09:10:00Z',
-      hash: a3,
-      prevHash: a2,
       details: 'Proposed revoking sts:AssumeRole on MCP Warehouse Bridge -> svc-etl-legacy-sync (awaiting CISO/Owner approval).',
     },
   ];
 
-  return { evidence, audit };
+  // Build oldest -> newest so each record commits to the previous digest.
+  let prevEvidenceHash = 'GENESIS';
+  const evidence: EvidenceRecord[] = rawEvidence.map((raw) => {
+    const chainPayload = evidencePayload(raw);
+    const hash = computeTamperEvidentHash(chainPayload, prevEvidenceHash);
+    const record: EvidenceRecord = {
+      ...raw,
+      hash,
+      prevHash: prevEvidenceHash,
+      chainPayload,
+    };
+    prevEvidenceHash = hash;
+    return record;
+  });
+
+  let prevAuditHash = 'GENESIS';
+  const audit: AuditEvent[] = rawAudit.map((raw) => {
+    const chainPayload = auditPayload(raw);
+    const hash = computeTamperEvidentHash(chainPayload, prevAuditHash);
+    const record: AuditEvent = {
+      ...raw,
+      hash,
+      prevHash: prevAuditHash,
+      chainPayload,
+    };
+    prevAuditHash = hash;
+    return record;
+  });
+
+  // Canonical workspace storage order is newest-first (index 0 = chain head).
+  return { evidence: evidence.reverse(), audit: audit.reverse() };
 }

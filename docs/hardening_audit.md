@@ -1,0 +1,104 @@
+# THREADGLASS Fullstack Hardening, Audit & Polish Report
+
+Date: 2026-12-21
+
+## Scope
+
+Audited the full stack: deterministic graph/risk/PathSpec engine and tests, React workspace context and all primary views/components, Express API and email notifier, Firebase client sync helpers, Firestore security rules, build/test tooling, and environment documentation.
+
+## Priority Findings Fixed
+
+### Correctness & Data Integrity
+
+| Finding | Fix |
+| --- | --- |
+| Evidence/audit hash chains broke on append: seed chains were oldest-first while new records were prepended linking to index 0, and hashes did not cover record content. | Canonical newest-first chain order; hashes now cover canonical record payloads; append uses the current head hash and canonical payload; `verifyEvidenceChain` / `verifyAuditChain` recompute both payload and digest. |
+| Evidence freshness was computed but omitted from the 8-factor path risk score. | All 8 factors now participate in normalized weights; inferred/unevidenced paths score lower. |
+| Finding recommendations picked the final ledger edge (`edge-flagship-4-ledger`) instead of the intermediate bridge. | `selectRecommendedBreakEdge` prefers intermediate delegation/assume-role/connect edges; flagship finding now recommends `edge-flagship-3-bridge`. |
+| Importing JSON snapshots did not re-evaluate PathSpec invariants against the projected graph. | Import now re-runs enabled PathSpec invariants immediately and appends execution history. |
+| `simulateRemediation` could crash with a non-null assertion when no unreachable rule exists; apply verification treated a missing target rule as verified. | Explicit guard and strict target-rule verification. |
+| Saved counterfactual scenarios restored identity/type/hops but dropped their mitigation set. | Added `applyMitigationSet`; saved scenario restore now applies its `mitigatedEdgeIds` atomically. |
+| `savePathSpecRuleToCloud` always used `setDoc` with a new `createdAt`, violating Firestore update rules on the second save. | Update path uses `updateDoc` preserving immutable `createdAt`/`createdBy`. |
+| PathSpec builder/YAML mode drifted: "New Rule" and YAML edits did not sync the structured builder, and key fields were hidden. | Builder syncs from parsed YAML when switched; New Rule populates builder state; environment, severity, evidence, indirect-access, and enabled fields exposed. |
+| AI Analyst and remediation draft flows navigated/closed even when the action failed (RBAC/cloud error). | Dialogs now check `ActionResult.ok` before closing or navigating. |
+
+### Security Hardening
+
+**Backend (`server.ts`, `server/httpSecurity.ts`, `server/emailNotifier.ts`)**
+
+- Added baseline security headers: `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, `X-DNS-Prefetch-Control`, `X-Permitted-Cross-Domain-Policies`; production adds HSTS and a strict CSP compatible with Google Fonts/Firebase Auth.
+- `app.disable('x-powered-by')`, `Cache-Control: no-store` + `Pragma: no-cache` on API responses.
+- Same-origin guard blocks cross-site browser state-changing requests to `/api` (`403 origin_not_allowed`), allowing same-host and `APP_URL`.
+- Replaced ad-hoc limiter with bounded `FixedWindowRateLimiter` instances, `RateLimit-Limit/Remaining/Reset` and `Retry-After` headers, broad API limit, route limits, and per-UID analyst limit.
+- Optional `TRUST_PROXY=1` support for proxy deployments; startup warnings for missing config.
+- AI analyst upstream error text is logged server-side only; client gets a generic message + correlation ID.
+- Health endpoint reports version, environment, uptime, and dependency checks.
+- Error boundary moved last so it also catches Vite/static errors; production refuses to start without `dist/index.html`.
+- Graceful SIGTERM/SIGINT shutdown closes HTTP server and stops the email notifier timer.
+- Email notifier: HTML-escapes interpolated event fields, prevents concurrent flush re-entrancy, and counts failed attempts against the hourly send budget.
+
+**Engine & Client**
+
+- Sanitizer strips zero-width/bidi obfuscation, more injection directives, and never exceeds its cap; redaction adds JWTs, PEM keys, Slack tokens, `sk-proj-`, GitHub tokens, Basic auth, and generic password/token assignments without stateful regex leaks.
+- `canPerformAction` uses own-property lookup (blocks `constructor`/`__proto__` role bypass); approvals reject blank identities and whitespace-variant self-approval.
+- Webhook endpoint validation rejects HTTP, credentials in URL, localhost/private IPv4/IPv6, non-default ports, and single-label hosts.
+- CSV exports guard against spreadsheet formula injection (`= + - @`, tab/CR) and properly escape quotes/newlines; applied to Identity Universe, Evidence Vault, and Reports.
+- Firestore rules: removed hardcoded personal admin email; blocked tenant plan self-upgrade and non-admin promotion to `owner`; client error diagnostics no longer log emails/provider payloads; `testConnection` no longer reports reachable on arbitrary errors.
+- LocalStorage reads validate shape and fall back safely; writes tolerate quota/security errors.
+
+### UX Polish & New Features
+
+- **Composite Posture Score** with transparent factor breakdown and A–F grade shown in Command Overview and Reports.
+- **Posture snapshot sparkline** and **Operations Quick Actions** (Run PathSpec Suite, Capture Snapshot, Build Report, Reset Mitigations).
+- **Chain integrity verification banner** in Evidence Vault with per-record failure codes, head hashes, CSV export, and richer JSON export.
+- **Type-specific Reports**: executive posture summary, identity exposure, agent/MCP, attack paths, PathSpec, remediation, and audit — each with tailored CSV, JSON (including posture), light preview, and print layout that hides app chrome.
+- **Real Landing Page proof**: live deterministic PathSpec evaluation replaces hardcoded PASS/FAIL text; counts derive from actual seed data; added cards for 3D Telemetry Hub, Setup Wizard, Capabilities Suite, and Onboarding Hub.
+- **Command Palette** now renders matching findings and runnable quick actions; backdrop click closes; Escape also closes drawers/analyst.
+- **Accessibility**: keyboard-accessible Identity Universe table rows, filter-empty states with clear actions, drawer/modal Escape + backdrop close, toast `role=status`, alert button `aria-expanded`, labeled search inputs, mobile sign-in entry points.
+- **Local persistence** for preferences (theme/density/operator), mitigations, watchlist, alert rules/statuses, snapshots, evidence and audit chains, plus Administration "Reset Local Workspace" control.
+- **RBAC enforcement** added for counterfactual mitigation toggles/resets and PathSpec execution (blocked for observer/auditor roles with clear toast).
+
+### Tooling & Docs
+
+- Renamed package to `threadglass` v1.0.0, added Node >= 20 engine constraint, moved `tsx` to runtime dependencies, updated `test` to run engine + server + Firestore rule tests.
+- `.env.example` documents `PORT`, `NODE_ENV`, `TRUST_PROXY`, and `API_RATE_LIMIT_PER_MIN`.
+- Added 28 new tests covering integrity verification/tampering, CSV injection, posture, persistence validation, risk weighting, breakpoint selection, sanitizer/redaction, RBAC, webhook URL safety, HTTP security headers, origin guard, rate limiter, startup warnings, and Firestore rule invariants.
+
+## Verification
+
+- `npm run lint` (TypeScript) passes.
+- `npm test` — 65 tests passing.
+- `npm run build` succeeds.
+- Production server smoke test: health endpoint 200 with `no-store`, `nosniff`, CSP/HSTS; PathSpec evaluation 200; cross-origin POST blocked 403; unknown API route 404 JSON; SPA + hashed JS asset served with empty `X-Powered-By`.
+
+## Full Audit Backlog Completion (Second Pass)
+
+After the initial hardening pass, the remaining audit backlog was addressed:
+
+- **Cryptography**: replaced 64-bit FNV chain digests with synchronous dependency-free SHA-256 (`src/engine/crypto.ts`, verified against Node `crypto` vectors); webhook payloads now use real HMAC-SHA256 with replay-tolerance verification (`verifySignedWebhookPayload`).
+- **Per-tenant isolation**: each workspace now has a validated, per-tenant persistence slice (`threadglass_tenant_slice_v2::<tenantId>`), tenant list and active tenant are persisted, `switchTenant` swaps isolated graph/rules/evidence/audit state instead of reusing global state, cloud sign-in merges local workspaces instead of dropping them, and shared invite links open the referenced tenant.
+- **Cloud hydration**: signed-in users hydrate previously saved PathSpec rules, simulations, and remediation records from Firestore (previously write-only) on tenant switch/sign-in; cloud audit/evidence chains fetch the latest chain head instead of restarting at GENESIS.
+- **RBAC**: added permission gates and UI disabled states for workspace settings, team invites, ownership assignment, alert rules/ack/resolve, snapshots, remediation simulation/approval/apply/rollback, scenario saving, wizard provisioning, and report/evidence/CSV exports.
+- **Engine completeness**: all 8 risk factors now apply consistently to node and path scoring; findings cover all identity categories and direct critical access; graph traversal collects a wider candidate pool before truncating, honors `includeIndirect` in blast radius, keeps hop layers consistent, ignores cycles through resources, and PathSpec rejects YAML anchors/aliases, errors disabled rules, detects intermediate evidence gaps, and records preservation baseline/regressions.
+- **Capability and telemetry fixes**: compliance controls use real PathSpec rule IDs and fix zero-connector/ISO A.5.15 logic; policy artifacts are sanitized against injection/traversal; threat hunts no longer mutate filters, support scanner pivots and AI-surface categories; snapshots exclude resolved findings and diff new findings/rules; telemetry topology derives core links from real graph edges, gives faults precedence over isolation, handles nullish inputs, and only isolates nodes when all connected edges are mitigated.
+- **Server hardening**: token revocation checks (`verifyIdToken(token, true)`), verified-email requirement, production anonymous-demo opt-in switch, tenant membership verification for private AI Analyst tenants, 512KB JSON cap, request/headers timeouts, dynamic Vite import (Vite moved to devDependencies), and PathSpec diff baseline summaries.
+- **Firestore rules**: owner-role/plan escalation protections, proposer-scoped remediation transitions, member list visibility, no hardcoded personal admin email; added `firebase.json` with emulator config. Client rule mismatches and PII logging fixed.
+- **CLI/product polish**: working `--file`, `--mitigate`, `--tenant`, `--strict`, `report`, `diff` flags in `src/cli/threadglass.ts`; webhook secret input in Capabilities Suite; Thread Map and PathSpec breakpoint buttons create remediation drafts directly; wizard re-apply no longer duplicates tenants; telemetry reset only clears injected faults and derives mitigation targets per selected core node; Evidence Vault verifies retention-trimmed chains safely.
+
+### Verification (second pass)
+
+- `npm run lint` passes
+- `npm test` — 83 tests passing
+- `npm run build` succeeds
+- Production server smoke test (health, headers, origin guard, rate-limit headers, auth enforcement, SPA) and Playwright UI walkthrough (Overview, Reports, Evidence Vault, persistence across reload) with zero console errors.
+
+## Residual Risks / Follow-ups
+
+- Rate limiting and the email queue are in-process; use Redis/PubSub or Firestore-backed queues for multi-instance deployments.
+- Local hash chains are SHA-256 but unkeyed per-device tamper-evidence; a server-backed deployment should anchor chain heads in a write-only store or use server-side HMAC with KMS secrets.
+- Webhook HMAC in the browser simulator is client-side; production webhook signing and delivery must move server-side with secrets in a managed vault.
+- Firestore rules are verified by static assertions in `npm test`; run the Firebase Emulator with `@firebase/rules-unit-testing` in CI before production deploys (emulator config is in `firebase.json`).
+- Shared invite links open the referenced tenant and show an invitation notice; full invitation acceptance/identity binding requires a server-side invite collection and email verification flow.
+- Cloud evidence/audit hydration is intentionally not merged into the local device chain (separate chain heads); export/audit of cloud records should be served by a trusted server endpoint.
+- Telemetry 3D/connectors remain a synthetic demonstration dataset; connect real IAM/cloud providers via the server import adapter for production data.
+

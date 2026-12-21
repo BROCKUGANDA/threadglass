@@ -81,6 +81,17 @@
     background: #ffffff !important;
     color: #111827 !important;
   }
+  aside,
+  header,
+  .tg-no-print {
+    display: none !important;
+  }
+  main {
+    padding: 0 !important;
+  }
+  .tg-cartographic-grid {
+    background-image: none !important;
+  }
 }
 
 /* Glassmorphism surfaces & futuristic neon accents (non-WebGL panels) */

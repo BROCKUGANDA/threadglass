@@ -6,7 +6,42 @@ import {
   RiskFactorBreakdown,
   Severity,
 } from './types';
-import { detectCircularDelegations, findBoundedPaths } from './graph';
+import {
+  detectCircularDelegations,
+  findBoundedPaths,
+  selectPreferredBreakEdge,
+} from './graph';
+
+const RISK_WEIGHTS = {
+  privilegeSeverity: 0.209,
+  resourceSensitivity: 0.228,
+  hopScore: 0.133,
+  identityTrustLevel: 0.114,
+  exposureConditions: 0.114,
+  evidenceFreshness: 0.05,
+  ownershipQuality: 0.076,
+  controlStrength: 0.076,
+} as const;
+
+function weightedRiskScore(factors: Omit<RiskFactorBreakdown, 'totalScore' | 'severity' | 'explanations'>): number {
+  const weighted =
+    factors.privilegeSeverity * RISK_WEIGHTS.privilegeSeverity +
+    factors.resourceSensitivity * RISK_WEIGHTS.resourceSensitivity +
+    factors.hopScore * RISK_WEIGHTS.hopScore +
+    factors.identityTrustLevel * RISK_WEIGHTS.identityTrustLevel +
+    Math.min(100, factors.exposureConditions) * RISK_WEIGHTS.exposureConditions +
+    factors.evidenceFreshness * RISK_WEIGHTS.evidenceFreshness +
+    factors.ownershipQuality * RISK_WEIGHTS.ownershipQuality +
+    factors.controlStrength * RISK_WEIGHTS.controlStrength;
+  return Math.round(Math.min(100, Math.max(5, weighted)));
+}
+
+const SENSITIVITY_SCORES: Record<string, number> = {
+  critical: 98,
+  high: 78,
+  moderate: 48,
+  internal: 22,
+};
 
 export function scoreToSeverity(score: number): Severity {
   if (score >= 82) return 'critical';
@@ -36,13 +71,8 @@ export function calculatePathRisk(
   }
 
   // 2. Resource sensitivity (0-100)
-  const sensMap: Record<string, number> = {
-    critical: 98,
-    high: 78,
-    moderate: 48,
-    internal: 22,
-  };
-  const resourceSensitivity = sensMap[target?.sensitivity ?? 'moderate'] ?? 50;
+  const resourceSensitivity =
+    SENSITIVITY_SCORES[target?.sensitivity ?? 'moderate'] ?? 50;
   if (target?.sensitivity === 'critical') {
     explanations.push(`Target resource "${target.displayName}" is classified as critical sensitivity.`);
   }
@@ -88,16 +118,19 @@ export function calculatePathRisk(
     explanations.push('Wildcard or broad permission scope detected on delegated edge.');
   }
 
-  const weighted =
-    privilegeSeverity * 0.22 +
-    resourceSensitivity * 0.24 +
-    hopScore * 0.14 +
-    identityTrustLevel * 0.12 +
-    Math.min(100, exposureConditions) * 0.12 +
-    ownershipQuality * 0.08 +
-    controlStrength * 0.08;
-
-  const totalScore = Math.round(Math.min(100, Math.max(5, weighted)));
+  // All 8 factors participate in the weighted score via shared weights.
+  // Evidence freshness (reliability of source observations) lowers the score
+  // of inferred or unevidenced links instead of being display-only.
+  const totalScore = weightedRiskScore({
+    privilegeSeverity,
+    resourceSensitivity,
+    hopScore,
+    identityTrustLevel,
+    exposureConditions: Math.min(100, exposureConditions),
+    evidenceFreshness,
+    ownershipQuality,
+    controlStrength,
+  });
   const severity = scoreToSeverity(totalScore);
 
   return {
@@ -136,12 +169,54 @@ export function calculateNodeRisk(
   }
   const connected = (edges ?? []).filter((e) => e.source === node.id || e.target === node.id);
   const privilegeSeverity =
-    node.privilegeLevel === 'admin' ? 92 : node.privilegeLevel === 'elevated' ? 74 : 42;
+    node.privilegeLevel === 'admin'
+      ? 92
+      : node.privilegeLevel === 'elevated'
+        ? 74
+        : node.privilegeLevel === 'read_only'
+          ? 25
+          : 42;
   const resourceSensitivity =
-    node.sensitivity === 'critical' ? 96 : node.sensitivity === 'high' ? 76 : 40;
+    node.kind === 'resource'
+      ? SENSITIVITY_SCORES[node.sensitivity ?? 'internal'] ?? 40
+      : node.category === 'privileged'
+        ? 62
+        : 40;
   const ownershipQuality = node.kind === 'identity' && !node.owner ? 88 : 25;
-  const staleRisk = node.accountState === 'stale' || node.accountState === 'orphaned' ? 85 : 30;
+  const isStale = node.accountState === 'stale' || node.accountState === 'orphaned';
+  const staleRisk = isStale ? 85 : 30;
   const hasExpired = connected.some((e) => e.isExpired);
+  const AI_SURFACE = new Set(['ai_agent', 'agent_sub', 'mcp_server']);
+  const identityTrustLevel =
+    node.category === 'external'
+      ? 90
+      : AI_SURFACE.has(node.category)
+        ? 80
+        : node.category === 'privileged'
+          ? 72
+          : ['api_token', 'oauth_app', 'service', 'workload'].includes(node.category)
+            ? 68
+            : 50;
+  const exposureConditions = hasExpired ? 95 : isStale ? 75 : 30;
+  const allConfirmed =
+    connected.length > 0 &&
+    connected.every((e) => e.confidence === 'confirmed' && Boolean(e.evidenceId));
+  const evidenceFreshness = connected.length === 0 ? 70 : allConfirmed ? 90 : 60;
+  const hasWildcard = connected.some((e) => (e.permissionScope ?? '').includes('*'));
+  const hasBroadWrite = connected.some(
+    (e) =>
+      e.type === 'ADMINISTERS' ||
+      e.type === 'WRITES' ||
+      e.type === 'ASSUMES_ROLE' ||
+      e.type === 'DELEGATES_TO',
+  );
+  const controlStrength = hasWildcard
+    ? 90
+    : hasBroadWrite
+      ? 70
+      : connected.some((e) => e.type === 'READS' || e.type === 'CONNECTS_TO')
+        ? 50
+        : 40;
 
   const explanations: string[] = [];
   if (node.kind === 'identity' && !node.owner) {
@@ -150,8 +225,14 @@ export function calculateNodeRisk(
   if (node.accountState === 'stale') {
     explanations.push('No observed authentication activity within 90-day hygiene window.');
   }
+  if (node.accountState === 'orphaned') {
+    explanations.push('Orphaned identity no longer tied to an active owner or HR record.');
+  }
   if (hasExpired) {
     explanations.push('Connected to an expired credential or OAuth grant still active.');
+  }
+  if (hasWildcard) {
+    explanations.push('Connected to a wildcard-scoped permission grant.');
   }
   if (node.riskIndicators.length > 0) {
     explanations.push(...node.riskIndicators);
@@ -160,25 +241,26 @@ export function calculateNodeRisk(
     explanations.push('Standard baseline posture derived from observed permissions.');
   }
 
-  const totalScore = Math.round(
-    Math.min(
-      100,
-      privilegeSeverity * 0.35 +
-        resourceSensitivity * 0.25 +
-        ownershipQuality * 0.2 +
-        staleRisk * 0.2,
-    ),
-  );
+  const totalScore = weightedRiskScore({
+    privilegeSeverity,
+    resourceSensitivity,
+    hopScore: 100,
+    identityTrustLevel,
+    exposureConditions,
+    evidenceFreshness,
+    ownershipQuality,
+    controlStrength,
+  });
 
   return {
     privilegeSeverity,
     resourceSensitivity,
     hopScore: 100,
-    identityTrustLevel: node.category === 'ai_agent' ? 78 : 50,
-    exposureConditions: hasExpired ? 90 : 35,
-    evidenceFreshness: 90,
+    identityTrustLevel,
+    exposureConditions,
+    evidenceFreshness,
     ownershipQuality,
-    controlStrength: 55,
+    controlStrength,
     totalScore,
     severity: scoreToSeverity(totalScore),
     explanations,
@@ -198,11 +280,20 @@ export function deriveFindingsFromGraph(
   const criticalResources = nodeList.filter(
     (n) => n.kind === 'resource' && (n.sensitivity === 'critical' || n.sensitivity === 'high'),
   );
-  const entryIdentities = nodeList.filter(
-    (n) =>
-      n.kind === 'identity' &&
-      (n.category === 'ai_agent' || n.category === 'external' || n.category === 'human'),
-  );
+  // Every identity category can be an initial compromise entry point; include
+  // service accounts, workloads, tokens, OAuth apps, and MCP servers instead
+  // of only humans/external/ai_agent.
+  const entryIdentities = nodeList.filter((n) => n.kind === 'identity');
+  const AI_SURFACE = new Set(['ai_agent', 'agent_sub', 'mcp_server']);
+  const NON_HUMAN_SURFACE = new Set([
+    'ai_agent',
+    'agent_sub',
+    'mcp_server',
+    'service',
+    'workload',
+    'oauth_app',
+    'api_token',
+  ]);
 
   // 1. Flagship and general indirect paths to critical resources
   for (const identity of entryIdentities) {
@@ -211,27 +302,32 @@ export function deriveFindingsFromGraph(
         maxHops: 6,
         maxPaths: 3,
       });
-      const indirectPaths = paths.filter((p) => p.hops >= 2);
-      if (indirectPaths.length > 0) {
-        const primary = indirectPaths[0];
+      const matchingPaths = paths.filter((p) => p.hops >= 1);
+      if (matchingPaths.length > 0) {
+        const primary = matchingPaths[0];
         if (primary.risk.totalScore < 60) continue;
 
-        const isAgentChain = identity.category === 'ai_agent';
+        const isAgentChain = AI_SURFACE.has(identity.category);
+        const isNonHuman = NON_HUMAN_SURFACE.has(identity.category);
         const hasExpired = primary.hasExpiredEdge;
-        // Prefer breaking the non-direct privilege bridge edge (usually edge index 1 or 2)
-        const breakEdgeId =
-          primary.edgeIds.length >= 3
-            ? primary.edgeIds[2]
-            : primary.edgeIds[primary.edgeIds.length - 1];
+        // Prefer breaking the intermediate transitive bridge (role assumption,
+        // delegation, or connector) over the final write edge or legitimate
+        // operational grants.
+        const breakEdgeId = selectPreferredBreakEdge(primary.edgeIds, edgeList);
 
         findings.push({
           id: `finding-${identity.id}-to-${resource.id}`,
-          title: isAgentChain
-            ? `Indirect AI Agent Delegation Reaches ${resource.displayName}`
-            : `Indirect Multi-Hop Access from ${identity.displayName} to ${resource.displayName}`,
+          title:
+            primary.hops < 2
+              ? `Direct Critical Access from ${identity.displayName} to ${resource.displayName}`
+              : isAgentChain
+                ? `Indirect AI Agent Delegation Reaches ${resource.displayName}`
+                : isNonHuman
+                  ? `Indirect Non-Human Delegation from ${identity.displayName} Reaches ${resource.displayName}`
+                  : `Indirect Multi-Hop Access from ${identity.displayName} to ${resource.displayName}`,
           category: hasExpired
             ? 'expired_active_grant'
-            : isAgentChain
+            : isNonHuman
               ? 'excessive_agent_delegation'
               : identity.category === 'external'
                 ? 'external_trust'
@@ -242,7 +338,7 @@ export function deriveFindingsFromGraph(
             nodeList.some((n) => n.id === id && n.kind === 'identity'),
           ),
           targetResourceId: resource.id,
-          paths: indirectPaths,
+          paths: matchingPaths,
           owner: identity.owner ?? 'Unassigned (SecOps Triage)',
           status: 'open',
           verificationStatus: 'failing_invariant',
@@ -254,35 +350,38 @@ export function deriveFindingsFromGraph(
     }
   }
 
-  // 2. Circular delegation detection
+  // 2. Circular delegation detection (report up to 5 distinct loops)
   const cycles = detectCircularDelegations(nodeList, activeEdges);
-  if (cycles.length > 0) {
-    const cycle = cycles[0];
+  cycles.slice(0, 5).forEach((cycle, cycleIndex) => {
     const firstNode = nodeList.find((n) => n.id === cycle[0]);
-    const cycleEdge = activeEdges.find(
-      (e) => e.source === cycle[cycle.length - 2] && e.target === cycle[0],
-    );
+    const cycleNodes = cycle
+      .map((id) => nodeList.find((n) => n.id === id))
+      .filter((n): n is GraphNode => Boolean(n));
+    const cycleEdges: GraphEdge[] = [];
+    for (let i = 0; i < cycle.length - 1; i++) {
+      const edge = activeEdges.find(
+        (e) => e.source === cycle[i] && e.target === cycle[i + 1],
+      );
+      if (edge) cycleEdges.push(edge);
+    }
+    const baseRisk = calculatePathRisk(cycleNodes, cycleEdges);
+    const cycleRisk = {
+      ...baseRisk,
+      explanations: [
+        `Mutual delegation cycle: ${cycle.join(' -> ')}.`,
+        'Circular trust makes privilege revocation non-deterministic without graph cycle breaking.',
+        ...baseRisk.explanations,
+      ],
+    };
     findings.push({
-      id: `finding-circular-${cycle[0]}`,
+      id:
+        cycleIndex === 0
+          ? `finding-circular-${cycle[0]}`
+          : `finding-circular-${cycle[0]}-${cycleIndex}`,
       title: `Circular Role Delegation Loop Detected (${cycle.length - 1} Identities)`,
       category: 'circular_delegation',
-      severity: 'high',
-      risk: {
-        privilegeSeverity: 75,
-        resourceSensitivity: 70,
-        hopScore: 80,
-        identityTrustLevel: 72,
-        exposureConditions: 85,
-        evidenceFreshness: 88,
-        ownershipQuality: firstNode?.owner ? 40 : 85,
-        controlStrength: 75,
-        totalScore: 74,
-        severity: 'high',
-        explanations: [
-          `Mutual delegation cycle: ${cycle.join(' -> ')}.`,
-          'Circular trust makes privilege revocation non-deterministic without graph cycle breaking.',
-        ],
-      },
+      severity: cycleRisk.severity,
+      risk: cycleRisk,
       impactedIdentityIds: cycle.slice(0, -1),
       targetResourceId: cycle[0],
       paths: [],
@@ -290,10 +389,15 @@ export function deriveFindingsFromGraph(
       status: 'open',
       verificationStatus: 'unverified',
       recommendedAction: 'Break redundant back-edge delegation in role assumption graph.',
-      recommendedEdgeId: cycleEdge?.id ?? '',
-      evidenceIds: cycleEdge?.evidenceId ? [cycleEdge.evidenceId] : [],
+      recommendedEdgeId: selectPreferredBreakEdge(
+        cycleEdges.map((e) => e.id),
+        activeEdges,
+      ),
+      evidenceIds: cycleEdges
+        .map((e) => e.evidenceId)
+        .filter((id): id is string => Boolean(id)),
     });
-  }
+  });
 
   // Deduplicate and sort highest risk first
   const unique = new Map<string, ExposureFinding>();

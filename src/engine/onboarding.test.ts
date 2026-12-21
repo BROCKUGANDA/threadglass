@@ -20,6 +20,44 @@ test('validateTeamInviteEmail validates corporate emails strictly', () => {
   assert.equal(validateTeamInviteEmail('').valid, false);
   assert.equal(validateTeamInviteEmail('not-an-email').valid, false);
   assert.equal(validateTeamInviteEmail('alex.rivera@northstar.io').valid, true);
+  assert.equal(validateTeamInviteEmail('a@b..com').valid, false);
+  assert.equal(validateTeamInviteEmail('a@-b.com').valid, false);
+  assert.equal(validateTeamInviteEmail('a@b-.com').valid, false);
+  assert.equal(validateTeamInviteEmail('.a@b.com').valid, false);
+  assert.equal(validateTeamInviteEmail('a..b@c.com').valid, false);
+  assert.equal(validateTeamInviteEmail('a@b.c').valid, false);
+  assert.equal(validateTeamInviteEmail(`${'a'.repeat(65)}@b.com`).valid, false);
+  assert.equal(validateTeamInviteEmail('a@b.com').valid, true);
+});
+
+test('computeOnboardingProgress nextStep honors explicit step order', () => {
+  const steps = [
+    { ...buildOnboardingChecklist({
+      appliedWizardConfig: null,
+      visitedPages: [],
+      integrations: SEED_INTEGRATIONS,
+      mitigatedEdgeIds: [],
+      executionHistory: [],
+      remediations: SEED_REMEDIATIONS,
+      manualCompletedIds: [],
+      alertRulesCount: 3,
+      snapshotsCount: 1,
+      teamInvitesCount: 0,
+    })[0], order: 2, id: 'second', completed: false },
+    { ...buildOnboardingChecklist({
+      appliedWizardConfig: null,
+      visitedPages: [],
+      integrations: SEED_INTEGRATIONS,
+      mitigatedEdgeIds: [],
+      executionHistory: [],
+      remediations: SEED_REMEDIATIONS,
+      manualCompletedIds: [],
+      alertRulesCount: 3,
+      snapshotsCount: 1,
+      teamInvitesCount: 0,
+    })[1], order: 1, id: 'first', completed: false },
+  ];
+  assert.equal(computeOnboardingProgress(steps).nextStep?.id, 'first');
 });
 
 test('buildOnboardingChecklist auto-detects progress and advances milestoneTier', () => {
@@ -65,11 +103,13 @@ test('buildOnboardingChecklist auto-detects progress and advances milestoneTier'
       autoFlagUnownedAgents: true,
       starterRuleTemplateIds: ['wiz-deny-ai-prod-records'],
     },
-    visitedPages: ['telemetry-3d', 'thread-map', 'pathspec', 'remediation', 'evidence', 'reports'],
+    visitedPages: ['telemetry-3d', 'thread-map', 'evidence'],
     integrations: connectedIntegrations,
     mitigatedEdgeIds: ['edge-flagship-3-bridge'],
-    executionHistory: [],
-    remediations: SEED_REMEDIATIONS,
+    executionHistory: Array.from({ length: 6 }, () => ({ outcome: 'PASS' })) as never,
+    remediations: SEED_REMEDIATIONS.map((r, idx) =>
+      idx === 0 ? { ...r, status: 'verified' as const } : r,
+    ),
     manualCompletedIds: [],
     alertRulesCount: 4,
     snapshotsCount: 2,

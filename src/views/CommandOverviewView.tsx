@@ -3,17 +3,24 @@ import {
   AlertTriangle,
   ArrowRight,
   Box,
+  Camera,
   CheckCircle2,
   Compass,
+  FileBarChart2,
   GitBranch,
   Layers,
   Network,
   Play,
+  PlayCircle,
+  RotateCcw,
+  ShieldCheck,
   Sliders,
   Sparkles,
+  TrendingUp,
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import { MetricCard, OutcomeLabel, SeverityLabel } from '../components/ui';
+import { PostureGauge, MetricCard, OutcomeLabel, SeverityLabel } from '../components/ui';
+import { computeWorkspacePosture, estimateSnapshotPosture } from '../engine/posture';
 
 export const CommandOverviewView: React.FC = () => {
   const {
@@ -30,7 +37,41 @@ export const CommandOverviewView: React.FC = () => {
     openAnalystWithPrompt,
     onboardingProgress,
     startGuidedTour,
+    runAllPathSpecRules,
+    captureSnapshot,
+    resetMitigations,
+    snapshots,
   } = useWorkspace();
+
+  const posture = useMemo(
+    () =>
+      computeWorkspacePosture({
+        findings,
+        rules,
+        latestResults,
+        nodes,
+        edges,
+        integrations,
+      }),
+    [findings, rules, latestResults, nodes, edges, integrations],
+  );
+
+  const postureTrend = useMemo(
+    () =>
+      snapshots
+        .slice(0, 8)
+        .reverse()
+        .map((s) => ({
+          id: s.id,
+          label: s.label,
+          score: estimateSnapshotPosture(s),
+        })),
+    [snapshots],
+  );
+  const trendDelta =
+    postureTrend.length >= 2
+      ? postureTrend[postureTrend.length - 1].score - postureTrend[0].score
+      : 0;
 
   const stats = useMemo(() => {
     const identities = nodes.filter((n) => n.kind === 'identity');
@@ -205,6 +246,166 @@ export const CommandOverviewView: React.FC = () => {
             Open Onboarding Hub
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
+        </div>
+      </div>
+
+      {/* Composite Posture Score, Trend & Quick Actions */}
+      <div className="grid lg:grid-cols-12 gap-4">
+        <div className="lg:col-span-7 rounded-xl border border-[#293638] bg-[#11191B] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-4 min-w-0">
+              <PostureGauge
+                score={posture.score}
+                grade={posture.grade}
+                label={posture.label}
+              />
+            </div>
+            <div className="flex flex-col items-end gap-1.5">
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-[#293638] bg-[#0B1012] px-2.5 py-1 font-mono text-[11px] text-[#A3B1AC]">
+                <ShieldCheck className="w-3.5 h-3.5 text-[#86C7CF]" />
+                Posture {posture.grade} · {posture.score}/100
+              </div>
+              {postureTrend.length >= 2 && (
+                <div
+                  className={`inline-flex items-center gap-1 font-mono text-[11px] ${
+                    trendDelta >= 0 ? 'text-[#BCE4D3]' : 'text-[#F07167]'
+                  }`}
+                >
+                  <TrendingUp className="w-3.5 h-3.5" />
+                  {trendDelta >= 0 ? '+' : ''}
+                  {trendDelta} pts vs baseline
+                </div>
+              )}
+            </div>
+          </div>
+          <p className="text-xs text-[#A3B1AC] leading-relaxed">{posture.summary}</p>
+          <div className="grid sm:grid-cols-2 gap-3">
+            {posture.factors.map((factor) => (
+              <div key={factor.id} className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-[#E9E7DF] font-medium">{factor.label}</span>
+                  <span className="font-mono text-[11px] text-[#A3B1AC]">
+                    {factor.score}/100 · {Math.round(factor.weight * 100)}%
+                  </span>
+                </div>
+                <div className="h-1.5 rounded bg-[#0B1012] overflow-hidden">
+                  <div
+                    className={`h-full transition-all ${
+                      factor.score >= 70
+                        ? 'bg-[#34D399]'
+                        : factor.score >= 45
+                          ? 'bg-[#E8BF73]'
+                          : 'bg-[#F07167]'
+                    }`}
+                    style={{ width: `${factor.score}%` }}
+                  />
+                </div>
+                <div className="text-[11px] text-[#A3B1AC] leading-snug">
+                  {factor.detail}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="lg:col-span-5 rounded-xl border border-[#293638] bg-[#11191B] p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-display font-semibold text-[#E9E7DF]">
+              Operations Quick Actions
+            </h3>
+            <span className="font-mono text-[10px] uppercase tracking-wider text-[#A3B1AC]">
+              {mitigatedEdgeIds.length} mitigation(s) active
+            </span>
+          </div>
+
+          {postureTrend.length >= 2 && (
+            <div className="rounded-lg border border-[#293638] bg-[#0B1012] p-3">
+              <div className="flex items-center justify-between text-[11px] font-mono text-[#A3B1AC] mb-2">
+                <span>Posture Snapshot Trend</span>
+                <span>{postureTrend.length} captures</span>
+              </div>
+              <svg
+                viewBox="0 0 200 44"
+                className="w-full h-11"
+                role="img"
+                aria-label="Posture score trend across captured snapshots"
+              >
+                <polyline
+                  fill="none"
+                  stroke="#86C7CF"
+                  strokeWidth="2"
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                  points={postureTrend
+                    .map((point, index) => {
+                      const x =
+                        postureTrend.length === 1
+                          ? 100
+                          : (index / (postureTrend.length - 1)) * 196 + 2;
+                      const y = 40 - (Math.max(0, Math.min(100, point.score)) / 100) * 36;
+                      return `${x},${y}`;
+                    })
+                    .join(' ')}
+                />
+                {postureTrend.map((point, index) => {
+                  const x =
+                    postureTrend.length === 1
+                      ? 100
+                      : (index / (postureTrend.length - 1)) * 196 + 2;
+                  const y = 40 - (Math.max(0, Math.min(100, point.score)) / 100) * 36;
+                  return (
+                    <circle
+                      key={point.id}
+                      cx={x}
+                      cy={y}
+                      r="2.6"
+                      fill="#E99A65"
+                    />
+                  );
+                })}
+              </svg>
+            </div>
+          )}
+
+          <div className="grid sm:grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => runAllPathSpecRules()}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md bg-[#E99A65] text-[#0B1012] text-xs font-semibold hover:bg-[#e58a4d] transition-colors"
+            >
+              <PlayCircle className="w-3.5 h-3.5" />
+              Run PathSpec Suite
+            </button>
+            <button
+              type="button"
+              onClick={() => captureSnapshot(`Manual Snapshot · ${findings.length} findings`)}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] hover:border-[#86C7CF] transition-colors"
+            >
+              <Camera className="w-3.5 h-3.5 text-[#86C7CF]" />
+              Capture Snapshot
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('reports')}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] hover:border-[#BCE4D3] transition-colors"
+            >
+              <FileBarChart2 className="w-3.5 h-3.5 text-[#BCE4D3]" />
+              Build Report
+            </button>
+            <button
+              type="button"
+              onClick={() => resetMitigations()}
+              disabled={mitigatedEdgeIds.length === 0}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] hover:border-[#F07167] disabled:opacity-40 transition-colors"
+            >
+              <RotateCcw className="w-3.5 h-3.5 text-[#F07167]" />
+              Reset Mitigations
+            </button>
+          </div>
+          <p className="text-[11px] text-[#A3B1AC] leading-relaxed">
+            PathSpec runs and snapshots are recorded in the tamper-evident evidence
+            chain and persist locally across reloads.
+          </p>
         </div>
       </div>
 
@@ -403,8 +604,11 @@ export const CommandOverviewView: React.FC = () => {
               <div key={ev.id} className="py-2.5 space-y-1">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-mono text-[#E99A65]">{ev.action}</span>
-                  <span className="font-mono text-[11px] text-[#A3B1AC]">
-                    {ev.hash}
+                  <span
+                    className="font-mono text-[11px] text-[#A3B1AC] truncate max-w-[190px]"
+                    title={ev.hash}
+                  >
+                    {ev.hash.length > 22 ? `${ev.hash.slice(0, 22)}…` : ev.hash}
                   </span>
                 </div>
                 <div className="text-[#E9E7DF]">{ev.details}</div>

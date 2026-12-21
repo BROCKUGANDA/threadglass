@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -176,6 +176,15 @@ export const DetailDrawer: React.FC<{
   subtitle?: string;
   children: React.ReactNode;
 }> = ({ open, onClose, title, subtitle, children }) => {
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
   return (
     <div
@@ -183,8 +192,12 @@ export const DetailDrawer: React.FC<{
       role="dialog"
       aria-modal="true"
       aria-label={title}
+      onClick={onClose}
     >
-      <div className="w-full max-w-xl h-full bg-[#11191B] border-l border-[#293638] flex flex-col">
+      <div
+        className="w-full max-w-xl h-full bg-[#11191B] border-l border-[#293638] flex flex-col"
+        onClick={(event) => event.stopPropagation()}
+      >
         <div className="flex items-start justify-between gap-4 p-5 border-b border-[#293638]">
           <div className="min-w-0">
             <h2 className="text-base font-display font-semibold text-[#E9E7DF] truncate">
@@ -207,6 +220,86 @@ export const DetailDrawer: React.FC<{
         </div>
         <div className="flex-1 overflow-y-auto p-5 space-y-5">{children}</div>
       </div>
+    </div>
+  );
+};
+
+export const PostureGauge: React.FC<{
+  score: number;
+  grade: string;
+  label: string;
+  compact?: boolean;
+}> = ({ score, grade, label, compact = false }) => {
+  const clamped = Math.max(0, Math.min(100, Math.round(score || 0)));
+  const radius = 34;
+  const circumference = 2 * Math.PI * radius;
+  const dashOffset = circumference * (1 - clamped / 100);
+  const tone =
+    clamped >= 85
+      ? { stroke: '#34D399', text: 'text-[#34D399]' }
+      : clamped >= 70
+        ? { stroke: '#22D3EE', text: 'text-[#22D3EE]' }
+        : clamped >= 55
+          ? { stroke: '#86C7CF', text: 'text-[#86C7CF]' }
+          : clamped >= 40
+            ? { stroke: '#E8BF73', text: 'text-[#E8BF73]' }
+            : { stroke: '#F07167', text: 'text-[#F07167]' };
+  const size = compact ? 64 : 92;
+  return (
+    <div
+      className="inline-flex items-center gap-3"
+      role="img"
+      aria-label={`Workspace posture score ${clamped} out of 100, grade ${grade}, ${label}`}
+    >
+      <div className="relative shrink-0" style={{ width: size, height: size }}>
+        <svg viewBox="0 0 84 84" className="w-full h-full -rotate-90">
+          <circle
+            cx="42"
+            cy="42"
+            r={radius}
+            fill="none"
+            stroke="#182326"
+            strokeWidth="7"
+          />
+          <circle
+            cx="42"
+            cy="42"
+            r={radius}
+            fill="none"
+            stroke={tone.stroke}
+            strokeWidth="7"
+            strokeLinecap="round"
+            strokeDasharray={circumference}
+            strokeDashoffset={dashOffset}
+            className="transition-[stroke-dashoffset] duration-700 ease-out"
+          />
+        </svg>
+        <div className="absolute inset-0 flex flex-col items-center justify-center">
+          <span
+            className={`font-display font-semibold leading-none ${tone.text} ${
+              compact ? 'text-lg' : 'text-2xl'
+            }`}
+          >
+            {clamped}
+          </span>
+          <span className="mt-0.5 font-mono text-[9px] uppercase tracking-wider text-[#A3B1AC]">
+            Grade {grade}
+          </span>
+        </div>
+      </div>
+      {!compact && (
+        <div className="min-w-0">
+          <div className="text-[10px] font-mono uppercase tracking-[0.14em] text-[#A3B1AC]">
+            Composite Posture
+          </div>
+          <div className={`text-sm font-display font-semibold ${tone.text}`}>
+            {label}
+          </div>
+          <div className="mt-0.5 text-[11px] text-[#A3B1AC]">
+            Weighted exposure, PathSpec, hygiene & telemetry
+          </div>
+        </div>
+      )}
     </div>
   );
 };

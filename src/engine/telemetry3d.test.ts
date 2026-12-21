@@ -58,9 +58,18 @@ test('buildSpatialServiceTopology maps core nodes, connectors, and reacts to mit
     mitigatedEdgeIds: [],
   });
 
-  assert.equal(baseline.services.length, 4 + SEED_INTEGRATIONS.length);
+  assert.equal(baseline.services.length, 5 + SEED_INTEGRATIONS.length);
   const slack = baseline.services.find((s) => s.id === 'conn-slack-legacy');
   assert.equal(slack?.status, 'degraded');
+  // Every rendered core link must correspond to a real seed edge.
+  for (const link of baseline.links.filter((l) => l.id.startsWith('core-link-'))) {
+    assert.ok(
+      SEED_EDGES.some(
+        (e) => e.source === link.sourceId && e.target === link.targetId,
+      ),
+      `core link ${link.sourceId}->${link.targetId} must exist in seed edges`,
+    );
+  }
 
   const mitigated = buildSpatialServiceTopology({
     integrations: SEED_INTEGRATIONS,
@@ -70,11 +79,59 @@ test('buildSpatialServiceTopology maps core nodes, connectors, and reacts to mit
     mitigatedEdgeIds: ['edge-flagship-3-bridge'],
   });
   const mcpBridge = mitigated.services.find((s) => s.id === 'mcp-warehouse-bridge');
-  assert.equal(mcpBridge?.status, 'isolated');
+  // Partially mitigated bridge (flagship-2 still active) degrades but is not isolated.
+  assert.equal(mcpBridge?.status, 'degraded');
   const coreLink = mitigated.links.find(
-    (l) => l.sourceId === 'mcp-warehouse-bridge' && l.targetId === 'prod-customer-ledger',
+    (l) =>
+      l.sourceId === 'mcp-warehouse-bridge' &&
+      l.targetId === 'svc-etl-legacy-sync',
   );
   assert.equal(coreLink?.isMitigated, true);
+
+  // Cut both connected edges of the MCP bridge to truly isolate it.
+  const fullyIsolated = buildSpatialServiceTopology({
+    integrations: SEED_INTEGRATIONS,
+    nodes: SEED_NODES,
+    edges: SEED_EDGES,
+    findings: [],
+    mitigatedEdgeIds: ['edge-flagship-2', 'edge-flagship-3-bridge'],
+  });
+  assert.equal(
+    fullyIsolated.services.find((s) => s.id === 'mcp-warehouse-bridge')?.status,
+    'isolated',
+  );
+});
+
+test('telemetry classification gives faults precedence and tolerates nullish inputs', () => {
+  assert.equal(
+    classifyServiceStatus({
+      connectorStatus: 'connected',
+      hasCriticalFinding: false,
+      isIsolated: true,
+      hasInjectedFault: true,
+    }),
+    'critical',
+  );
+  assert.equal(
+    classifyServiceStatus({
+      connectorStatus: 'disconnected',
+      hasCriticalFinding: false,
+      isIsolated: false,
+      hasInjectedFault: false,
+    }),
+    'critical',
+  );
+  const safe = buildSpatialServiceTopology({
+    integrations: SEED_INTEGRATIONS,
+    nodes: SEED_NODES,
+    edges: SEED_EDGES,
+    findings: [],
+    mitigatedEdgeIds: [],
+    faultOverrides: {},
+  });
+  assert.equal(safe.services.length, 5 + SEED_INTEGRATIONS.length);
+  assert.equal(generateInitialTelemetrySeries([], 999).length, 240);
+  assert.ok(Number.isFinite(computeNextTelemetrySample(null as never, Number.NaN).p95LatencyMs));
 });
 
 test('telemetry simulation generates bounded series and reflects fault recovery', () => {

@@ -143,4 +143,32 @@ test('edge cases: environment filter is strict and distinct reverse cycles both 
   const backward = cycles.some((cy) => cy.join('->') === 'a->c->b->a');
   assert.ok(forward, 'forward 3-cycle reported');
   assert.ok(backward, 'distinct reverse 3-cycle reported over same node set');
+
+  // Cycles that pass through a resource are not identity delegation loops.
+  const mixedNodes: GraphNode[] = [mk('a'), mk('b'), mk('r', 'resource')];
+  const mixedEdges: GraphEdge[] = [
+    mke('e1', 'a', 'r', 'production'),
+    mke('e2', 'r', 'a', 'production'),
+  ];
+  assert.deepEqual(detectCircularDelegations(mixedNodes, mixedEdges), []);
+
+  // Blast-radius hop layers are internally consistent and honor includeIndirect.
+  const radius = computeBlastRadius('nexus-reporting-agent', SEED_NODES, SEED_EDGES, { maxHops: 4 });
+  for (const layer of radius.hopLayers) {
+    assert.ok(layer.nodeIds.length >= 1);
+  }
+  const defaultRadius = computeBlastRadius('mcp-warehouse-bridge', SEED_NODES, SEED_EDGES, {
+    maxHops: 4,
+  });
+  assert.ok(defaultRadius.reachableResourceIds.includes('prod-customer-ledger'));
+  const directOnly = computeBlastRadius('mcp-warehouse-bridge', SEED_NODES, SEED_EDGES, {
+    maxHops: 4,
+    includeIndirect: false,
+  });
+  assert.ok(!directOnly.reachableResourceIds.includes('prod-customer-ledger'));
+  const indirectPathExcluded = findBoundedPaths('mcp-warehouse-bridge', 'prod-customer-ledger', SEED_NODES, SEED_EDGES, {
+    maxHops: 4,
+    includeIndirect: false,
+  });
+  assert.equal(indirectPathExcluded.paths.length, 0);
 });

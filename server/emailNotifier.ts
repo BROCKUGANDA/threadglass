@@ -35,6 +35,25 @@ export interface EmailNotifierStatus {
 
 const RESEND_ENDPOINT = 'https://api.resend.com/emails';
 
+export function escapeHtml(value: unknown): string {
+  return String(value ?? '').replace(/[&<>"']/g, (ch) => {
+    switch (ch) {
+      case '&':
+        return '&amp;';
+      case '<':
+        return '&lt;';
+      case '>':
+        return '&gt;';
+      case '"':
+        return '&quot;';
+      case "'":
+        return '&#39;';
+      default:
+        return ch;
+    }
+  });
+}
+
 function readEnv(name: string): string | undefined {
   const v = process.env[name];
   return v && v.trim() ? v.trim() : undefined;
@@ -55,6 +74,7 @@ export function createEmailNotifier(): EmailNotifier {
   const events: EmailEvent[] = [];
   const sendTimes: number[] = [];
   let paused = false;
+  let flushing = false;
   let timer: ReturnType<typeof setInterval> | null = null;
   let lastSendAt: string | null = null;
   let lastSendOk: boolean | null = null;
@@ -107,9 +127,9 @@ export function createEmailNotifier(): EmailNotifier {
     const subject = `THREADGLASS ${event.type.replace(/_/g, ' ')} event ${event.id}`;
     const html = [
       '<html><body style="font-family:sans-serif">',
-      `<p><strong>THREADGLASS security event: ${event.type}</strong></p>`,
-      `<p>${truncate(event.summary, 2000)}</p>`,
-      `<p>Event id: ${event.id}<br/>Recorded at (UTC): ${humanTime(event.createdAt)}</p>`,
+      `<p><strong>THREADGLASS security event: ${escapeHtml(event.type)}</strong></p>`,
+      `<p>${escapeHtml(truncate(event.summary, 2000))}</p>`,
+      `<p>Event id: ${escapeHtml(event.id)}<br/>Recorded at (UTC): ${escapeHtml(humanTime(event.createdAt))}</p>`,
       '<p>This is an automated security notification. Do not reply.</p>',
       '</body></html>',
     ].join('\n');
@@ -147,43 +167,54 @@ export function createEmailNotifier(): EmailNotifier {
       skipped = events.filter((e) => e.status === 'pending').length;
       return { attempted, sent, failed, skipped };
     }
-    const reason = misconfiguredReason();
-    const pending = events.filter((e) => e.status === 'pending');
-    const pendingTotal = pending.length;
-    for (const event of pending.slice(0, batchCap)) {
-      if (reason) {
-        event.lastError = reason;
-        event.lastAttemptAt = isoNow();
-        skipped += 1;
-        continue;
-      }
-      const now = Date.now();
-      pruneSendWindow(now);
-      if (sendTimes.length >= maxPerHour) {
-        skipped += pendingTotal - attempted;
-        break;
-      }
-      event.attempts += 1;
-      event.lastAttemptAt = isoNow();
-      const ok = await sendOne(event);
-      attempted += 1;
-      if (ok) {
-        event.status = 'sent';
-        event.sentAt = isoNow();
-        event.lastError = null;
-        sendTimes.push(now);
-        lastSendAt = isoNow();
-        lastSendOk = true;
-        sent += 1;
-      } else {
-        lastSendAt = isoNow();
-        lastSendOk = false;
-        if (event.attempts >= maxAttempts) event.status = 'failed';
-        failed += 1;
-      }
+    if (flushing) {
+      skipped = events.filter((e) => e.status === 'pending').length;
+      return { attempted, sent, failed, skipped };
     }
-    skipped += Math.max(0, pendingTotal - attempted - skipped);
-    return { attempted, sent, failed, skipped };
+    flushing = true;
+    try {
+      const reason = misconfiguredReason();
+      const pending = events.filter((e) => e.status === 'pending');
+      const pendingTotal = pending.length;
+      for (const event of pending.slice(0, batchCap)) {
+        if (reason) {
+          event.lastError = reason;
+          event.lastAttemptAt = isoNow();
+          skipped += 1;
+          continue;
+        }
+        const now = Date.now();
+        pruneSendWindow(now);
+        if (sendTimes.length >= maxPerHour) {
+          skipped += pendingTotal - attempted;
+          break;
+        }
+        event.attempts += 1;
+        event.lastAttemptAt = isoNow();
+        // Reserve an hourly send slot per attempt so failing upstream requests
+        // cannot bypass the send budget with unthrottled retries.
+        sendTimes.push(now);
+        const ok = await sendOne(event);
+        attempted += 1;
+        if (ok) {
+          event.status = 'sent';
+          event.sentAt = isoNow();
+          event.lastError = null;
+          lastSendAt = isoNow();
+          lastSendOk = true;
+          sent += 1;
+        } else {
+          lastSendAt = isoNow();
+          lastSendOk = false;
+          if (event.attempts >= maxAttempts) event.status = 'failed';
+          failed += 1;
+        }
+      }
+      skipped += Math.max(0, pendingTotal - attempted - skipped);
+      return { attempted, sent, failed, skipped };
+    } finally {
+      flushing = false;
+    }
   }
 
   return {

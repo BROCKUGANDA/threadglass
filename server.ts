@@ -4,13 +4,21 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createHash } from 'node:crypto';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
+import { getFirestore } from 'firebase-admin/firestore';
 import { z } from 'zod';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 import { emailNotifier } from './server/emailNotifier.ts';
+import {
+  buildSecurityHeaders,
+  collectStartupWarnings,
+  FixedWindowRateLimiter,
+  isAllowedRequestOrigin,
+  isStateChangingMethod,
+  rateLimitHeaders,
+} from './server/httpSecurity.ts';
 import {
   computeBlastRadius,
   findBoundedPaths,
@@ -47,6 +55,38 @@ const adminApp = isValidProject
     : initializeApp({ projectId: firebaseConfig.projectId })
   : null;
 
+// Anonymous access is convenient for the local synthetic demo, but production
+// defaults to authenticated access unless explicitly opted in.
+const ALLOW_ANONYMOUS_DEMO =
+  process.env.THREADGLASS_ALLOW_ANONYMOUS_DEMO === '1' ||
+  (process.env.THREADGLASS_ALLOW_ANONYMOUS_DEMO !== '0' &&
+    process.env.NODE_ENV !== 'production');
+
+async function isActiveTenantMember(
+  uid: string | null,
+  tenantId: string,
+): Promise<boolean> {
+  if (!uid || !adminApp) return false;
+  try {
+    const db = firebaseConfig.firestoreDatabaseId
+      ? getFirestore(adminApp, firebaseConfig.firestoreDatabaseId)
+      : getFirestore(adminApp);
+    const snap = await db
+      .collection('tenants')
+      .doc(tenantId)
+      .collection('members')
+      .doc(uid)
+      .get();
+    return snap.exists && snap.data()?.status === 'active';
+  } catch (err) {
+    console.error(
+      '[tg-membership-check-error]',
+      err instanceof Error ? err.message : String(err),
+    );
+    return false;
+  }
+}
+
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
@@ -56,26 +96,41 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-// Simple per-IP sliding window rate limiter
-const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+// Per-process sliding-window limits. Keys are scope-prefixed; authenticated
+// routes additionally key by Firebase uid to prevent cross-user DoS.
+const API_GENERAL_PER_MIN = Number(process.env.API_RATE_LIMIT_PER_MIN || 240);
+const apiRateLimiter = new FixedWindowRateLimiter(API_GENERAL_PER_MIN, 60_000, 10_000);
+const pathspecRateLimiter = new FixedWindowRateLimiter(30, 60_000, 5_000);
+const importRateLimiter = new FixedWindowRateLimiter(20, 60_000, 5_000);
+const analystRateLimiter = new FixedWindowRateLimiter(25, 60_000, 5_000);
+const analystUserRateLimiter = new FixedWindowRateLimiter(40, 60_000, 5_000);
+const adminRateLimiter = new FixedWindowRateLimiter(120, 60_000, 2_000);
 const ANALYST_MAX_CONCURRENT_PER_TENANT = 2;
 const tenantActiveAnalyst = new Map<string, number>();
 const analystFingerprints = new Map<string, Set<string>>();
 const importFingerprints = new Map<string, Set<string>>();
-function checkRateLimit(ip: string, limit = 30, windowMs = 60_000): boolean {
+
+function enforceRateLimit(
+  res: Response,
+  limiter: FixedWindowRateLimiter,
+  key: string,
+  errorMessage: string,
+): boolean {
   const now = Date.now();
-  if (rateBuckets.size > 5000) {
-    for (const [key, bucket] of rateBuckets) {
-      if (now > bucket.resetAt) rateBuckets.delete(key);
-    }
+  const decision = limiter.check(key, now);
+  const headers = rateLimitHeaders(decision, now);
+  for (const [name, value] of Object.entries(headers)) {
+    if (value !== undefined) res.setHeader(name, value);
   }
-  const entry = rateBuckets.get(ip);
-  if (!entry || now > entry.resetAt) {
-    rateBuckets.set(ip, { count: 1, resetAt: now + windowMs });
-    return true;
+  if (!decision.allowed) {
+    res.status(429).json({
+      error: errorMessage,
+      code: 'rate_limited',
+      retryable: true,
+      retryAfterSeconds: decision.retryAfterSeconds,
+    });
+    return false;
   }
-  if (entry.count >= limit) return false;
-  entry.count += 1;
   return true;
 }
 
@@ -114,24 +169,41 @@ async function resolveCaller(req: Request): Promise<{
   authenticated: boolean;
   uid: string | null;
   email: string | null;
+  emailVerified: boolean;
   privilege: PrivilegeLevel | null;
   platformAdmin: boolean;
   tokenError?: string;
 }> {
   const authHeader = req.headers.authorization;
   if (!authHeader?.startsWith('Bearer ')) {
-    return { authenticated: false, uid: null, email: null, privilege: null, platformAdmin: false };
+    return {
+      authenticated: false,
+      uid: null,
+      email: null,
+      emailVerified: false,
+      privilege: null,
+      platformAdmin: false,
+    };
   }
   const token = authHeader.slice('Bearer '.length).trim();
   if (!token || !adminApp) {
-    return { authenticated: false, uid: null, email: null, privilege: null, platformAdmin: false };
+    return {
+      authenticated: false,
+      uid: null,
+      email: null,
+      emailVerified: false,
+      privilege: null,
+      platformAdmin: false,
+    };
   }
   try {
-    const decoded = await getAuth(adminApp).verifyIdToken(token);
+    // checkRevoked=true rejects tokens from disabled/revoked sessions.
+    const decoded = await getAuth(adminApp).verifyIdToken(token, true);
     return {
       authenticated: true,
       uid: decoded.uid,
       email: decoded.email ?? null,
+      emailVerified: decoded.email_verified === true,
       privilege: privilegeOf(decoded as { privilege?: unknown }),
       platformAdmin: isPlatformAdmin(decoded as { privilege?: unknown; admin?: unknown; role?: unknown }),
     };
@@ -140,6 +212,7 @@ async function resolveCaller(req: Request): Promise<{
       authenticated: false,
       uid: null,
       email: null,
+      emailVerified: false,
       privilege: null,
       platformAdmin: false,
       tokenError: err instanceof Error ? err.message : 'Invalid token',
@@ -166,6 +239,15 @@ async function authGate(
           ? 'Authentication required. Provide a valid Firebase ID token as a Bearer credential.'
           : 'Invalid authentication token.',
         code: headerMissing ? 'auth_required' : 'auth_invalid',
+      },
+    };
+  }
+  if (!caller.emailVerified) {
+    return {
+      status: 403,
+      body: {
+        error: 'Verified email address is required for this operation.',
+        code: 'email_unverified',
       },
     };
   }
@@ -392,22 +474,79 @@ function truncateServerText(text: string, max = 300): string {
 
 async function startServer() {
   const app = express();
+  const isProduction = process.env.NODE_ENV === 'production';
+  const securityHeaders = buildSecurityHeaders({ production: isProduction });
+
+  app.disable('x-powered-by');
+  if (process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true') {
+    app.set('trust proxy', 1);
+  }
+
+  for (const warning of collectStartupWarnings(process.env)) {
+    console.warn(`[tg-startup-warning] ${warning}`);
+  }
 
   app.use((req, res, next) => {
     const corrId = `tg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
     res.setHeader('X-Correlation-Id', corrId);
+    res.setHeader('X-Request-Id', corrId);
+    for (const [name, value] of Object.entries(securityHeaders)) {
+      res.setHeader(name, value);
+    }
+    if (req.path.startsWith('/api/') || req.path === '/api') {
+      res.setHeader('Cache-Control', 'no-store, max-age=0');
+      res.setHeader('Pragma', 'no-cache');
+    }
     next();
   });
 
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '512kb' }));
+
+  // API CSRF/origin guard + broad per-IP rate limit (credential-less routes).
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    if (
+      isStateChangingMethod(req.method) &&
+      !isAllowedRequestOrigin(
+        req.headers.origin ?? null,
+        req.headers.host ?? null,
+        process.env.APP_URL ?? null,
+      )
+    ) {
+      return res.status(403).json({
+        error: 'Cross-origin state-changing API requests are not allowed.',
+        code: 'origin_not_allowed',
+      });
+    }
+    if (
+      !enforceRateLimit(
+        res,
+        apiRateLimiter,
+        `api:${req.ip || 'local'}`,
+        'Too many API requests. Please slow down and retry shortly.',
+      )
+    ) {
+      return;
+    }
+    return next();
+  });
 
   app.get('/api/v1/health', (_req: Request, res: Response) => {
     const hasGemini = Boolean(getGeminiClient());
+    const notifierState = emailNotifier.status();
     res.json({
       status: 'ok',
       service: 'threadglass-api',
+      version: process.env.npm_package_version || '1.0.0',
+      environment: process.env.NODE_ENV || 'development',
+      uptimeSeconds: Math.round(process.uptime()),
       aiConfigured: hasGemini,
       aiModel: AI_MODEL,
+      checks: {
+        api: 'ok',
+        firebaseAdmin: adminApp ? 'configured' : 'unconfigured',
+        ai: hasGemini ? 'configured' : 'unconfigured',
+        emailNotifier: notifierState.configured ? 'configured' : 'unconfigured',
+      },
       timestamp: new Date().toISOString(),
     });
   });
@@ -418,12 +557,19 @@ async function startServer() {
   app.post(
     '/api/v1/pathspec/evaluate',
     asyncHandler(async (req: Request, res: Response) => {
-      const ip = req.ip || 'local';
-      if (!checkRateLimit(ip, 30, 60_000)) {
-        return res.status(429).json({
-          error: 'Rate limit exceeded for PathSpec evaluation. Please wait 60 seconds.',
-          retryable: true,
-        });
+      if (
+        !enforceRateLimit(
+          res,
+          pathspecRateLimiter,
+          `pathspec:${req.ip || 'local'}`,
+          'Rate limit exceeded for PathSpec evaluation. Please wait 60 seconds.',
+        )
+      ) {
+        return;
+      }
+      if (!ALLOW_ANONYMOUS_DEMO) {
+        const gate = await authGate(req, 'authenticated');
+        if (gate) return res.status(gate.status).json(gate.body);
       }
       const parsed = PathSpecEvaluateSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -474,18 +620,41 @@ async function startServer() {
       evaluatePathSpecRule(r, SEED_NODES, SEED_EDGES, { mitigatedEdgeIds }),
     );
     const report = formatPathSpecCliReport(command, results);
+    if (command === 'diff') {
+      const baseline = rulesToRun.map((r) =>
+        evaluatePathSpecRule(r, SEED_NODES, SEED_EDGES),
+      );
+      return res.json({
+        ...report,
+        mitigatedEdgeIds,
+        baselineSummary: {
+          total: baseline.length,
+          passed: baseline.filter((r) => r.outcome === 'PASS').length,
+          failed: baseline.filter((r) => r.outcome === 'FAIL').length,
+          inconclusive: baseline.filter((r) => r.outcome === 'INCONCLUSIVE').length,
+          errors: baseline.filter((r) => r.outcome === 'ERROR').length,
+        },
+      });
+    }
     return res.json(report);
   }));
 
   app.post(
     '/api/v1/integrations/import',
     asyncHandler(async (req: Request, res: Response) => {
-      const ip = req.ip || 'local';
-      if (!checkRateLimit(ip, 20, 60_000)) {
-        return res.status(429).json({
-          error: 'Rate limit exceeded for integration import. Please wait 60 seconds.',
-          retryable: true,
-        });
+      if (
+        !enforceRateLimit(
+          res,
+          importRateLimiter,
+          `import:${req.ip || 'local'}`,
+          'Rate limit exceeded for integration import. Please wait 60 seconds.',
+        )
+      ) {
+        return;
+      }
+      if (!ALLOW_ANONYMOUS_DEMO) {
+        const gate = await authGate(req, 'authenticated');
+        if (gate) return res.status(gate.status).json(gate.body);
       }
       const parsed = ImportBundleSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -623,16 +792,32 @@ async function startServer() {
   app.post(
     '/api/v1/ai/analyst',
     asyncHandler(async (req: Request, res: Response) => {
-    const ip = req.ip || 'local';
-    if (!checkRateLimit(ip, 25, 60_000)) {
-      return res.status(429).json({
-        error: 'Rate limit exceeded for AI Security Analyst. Please wait 60 seconds.',
-      });
+    if (
+      !enforceRateLimit(
+        res,
+        analystRateLimiter,
+        `analyst:${req.ip || 'local'}`,
+        'Rate limit exceeded for AI Security Analyst. Please wait 60 seconds.',
+      )
+    ) {
+      return;
     }
 
     const caller = await resolveCaller(req);
     if (req.headers.authorization && !caller.authenticated) {
       return res.status(401).json({ error: 'Authentication token rejected.' });
+    }
+    if (caller.authenticated && caller.uid) {
+      if (
+        !enforceRateLimit(
+          res,
+          analystUserRateLimiter,
+          `analyst-uid:${caller.uid}`,
+          'Rate limit exceeded for AI Security Analyst on this account. Please wait 60 seconds.',
+        )
+      ) {
+        return;
+      }
     }
 
     const parsed = AnalystRequestSchema.safeParse(req.body ?? {});
@@ -644,11 +829,29 @@ async function startServer() {
     }
 
     const { tenantId, query: rawQuery, focusNodeId, mitigatedEdgeIds } = parsed.data;
-    // Require authenticated token for non-demo tenants
-    if (tenantId !== 'northstar-demo' && !caller.authenticated) {
+    const isDemoTenant = tenantId === 'northstar-demo';
+    if (ALLOW_ANONYMOUS_DEMO) {
+      // Local synthetic demo: anonymous callers may only target the demo tenant.
+      if (!isDemoTenant && !caller.authenticated) {
+        return res.status(401).json({
+          error: 'Sign-in required to query AI Security Analyst for private workspaces.',
+        });
+      }
+    } else if (!caller.authenticated) {
       return res.status(401).json({
-        error: 'Sign-in required to query AI Security Analyst for private workspaces.',
+        error: 'Sign-in required to query AI Security Analyst.',
+        code: 'auth_required',
       });
+    }
+    if (caller.authenticated && caller.uid && !isDemoTenant) {
+      const syntheticLocalTenant =
+        tenantId.startsWith('local-') || tenantId.startsWith('wiz-');
+      if (!syntheticLocalTenant && !(await isActiveTenantMember(caller.uid, tenantId))) {
+        return res.status(403).json({
+          error: 'You are not an active member of the requested tenant workspace.',
+          code: 'tenant_membership_required',
+        });
+      }
     }
 
     // Per-tenant in-flight dedupe/abort: identical concurrent analyst requests for the same
@@ -1014,8 +1217,14 @@ Analyst question: ${safeQuery}`;
     } catch {
       // best-effort notification hook
     }
+    const corrId = String(res.getHeader('X-Correlation-Id') ?? 'tg-none');
+    console.error(
+      `[tg-ai-failure] corr=${corrId} tenant=${tenantId} error=${truncateServerText(lastError, 300)}`,
+    );
     return res.status(502).json({
-      error: `AI Security Analyst request failed: ${lastError}`,
+      error: 'AI Security Analyst request failed. Please retry shortly.',
+      code: 'ai_analyst_failed',
+      correlationId: corrId,
       model: AI_MODEL,
       retryable: true,
     });
@@ -1130,15 +1339,31 @@ Analyst question: ${safeQuery}`;
     }),
   );
 
-  app.use('/api/v1/admin', adminRouter);
+  app.use(
+    '/api/v1/admin',
+    (req: Request, res: Response, next: NextFunction) => {
+      if (
+        !enforceRateLimit(
+          res,
+          adminRateLimiter,
+          `admin:${req.ip || 'local'}`,
+          'Rate limit exceeded for admin operations. Please wait 60 seconds.',
+        )
+      ) {
+        return;
+      }
+      next();
+    },
+    adminRouter,
+  );
 
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API route not found.', code: 'route_not_found' });
   });
 
-  app.use(errorBoundary);
-
-  if (process.env.NODE_ENV !== 'production') {
+  if (!isProduction) {
+    // Load Vite only in development so production installs can omit devDependencies.
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1146,22 +1371,56 @@ Analyst question: ${safeQuery}`;
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    if (!fs.existsSync(path.join(distDir, 'index.html'))) {
+      console.error('[tg-startup-fatal] dist/index.html not found. Run `npm run build` before starting in production.');
+      process.exitCode = 1;
+      return;
+    }
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       const indexFile = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
-      } else {
-        res.status(404).send('Build output not found. Run npm run build.');
-      }
+      res.sendFile(indexFile);
     });
   }
 
+  // Error boundary mounts last so it also captures Vite/static middleware errors.
+  app.use(errorBoundary);
+
   emailNotifier.start();
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`THREADGLASS server listening on http://localhost:${PORT}`);
+    if (ALLOW_ANONYMOUS_DEMO && isProduction) {
+      console.warn(
+        '[tg-startup-warning] THREADGLASS_ALLOW_ANONYMOUS_DEMO is enabled in production; set it to 0 to require sign-in.',
+      );
+    }
   });
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 35_000;
+  server.keepAliveTimeout = 65_000;
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    console.error(`[tg-listen-error] ${err.code ?? 'ERROR'}: ${err.message}`);
+    process.exitCode = 1;
+  });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[tg-shutdown] received ${signal}; closing HTTP server.`);
+    emailNotifier.stop();
+    server.close(() => {
+      process.exit(process.exitCode ?? 0);
+    });
+    const forceTimer = setTimeout(() => {
+      console.error('[tg-shutdown] graceful close timed out; forcing exit.');
+      process.exit(1);
+    }, 8_000);
+    forceTimer.unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer();

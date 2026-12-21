@@ -42,7 +42,7 @@ export interface TelemetrySamplePoint {
 }
 
 export interface TelemetryFaultOverrides {
-  injectedLatencyServiceIds: string[];
+  injectedLatencyServiceIds?: string[];
 }
 
 export function classifyServiceStatus(params: {
@@ -51,11 +51,18 @@ export function classifyServiceStatus(params: {
   isIsolated: boolean;
   hasInjectedFault: boolean;
 }): TelemetryHealthStatus {
-  if (params.isIsolated) return 'isolated';
-  if (params.hasInjectedFault || params.hasCriticalFinding) return 'critical';
-  if (params.connectorStatus === 'degraded' || params.connectorStatus === 'disconnected') {
-    return 'degraded';
-  }
+  const p = params ?? {
+    connectorStatus: undefined,
+    hasCriticalFinding: false,
+    isIsolated: false,
+    hasInjectedFault: false,
+  };
+  // Active faults and critical findings always surface as critical, even when
+  // the node is also isolated; isolation is reported only for healthy trauma.
+  if (p.hasInjectedFault || p.hasCriticalFinding) return 'critical';
+  if (p.isIsolated) return 'isolated';
+  if (p.connectorStatus === 'disconnected') return 'critical';
+  if (p.connectorStatus === 'degraded') return 'degraded';
   return 'nominal';
 }
 
@@ -71,16 +78,23 @@ export function buildSpatialServiceTopology(params: {
   links: SpatialServiceLink[];
 } {
   const {
-    integrations,
-    nodes,
-    edges,
-    findings,
-    mitigatedEdgeIds,
-    faultOverrides = { injectedLatencyServiceIds: [] },
-  } = params;
+    integrations = [],
+    nodes = [],
+    edges = [],
+    findings = [],
+    mitigatedEdgeIds = [],
+    faultOverrides,
+  } = params ?? {};
+  const safeIntegrations = (integrations ?? []).filter(Boolean);
+  const safeNodes = (nodes ?? []).filter(Boolean);
+  const safeEdges = (edges ?? []).filter(Boolean);
+  const safeFindings = (findings ?? []).filter(Boolean);
+  const safeMitigated = mitigatedEdgeIds ?? [];
+  const faultIds = faultOverrides?.injectedLatencyServiceIds ?? [];
+  const hasInjectedFault = (id: string): boolean => faultIds.includes(id);
 
   const criticalNodeIds = new Set<string>();
-  for (const f of findings) {
+  for (const f of safeFindings) {
     if (f.severity === 'critical') {
       criticalNodeIds.add(f.targetResourceId);
       for (const id of f.impactedIdentityIds) criticalNodeIds.add(id);
@@ -120,22 +134,32 @@ export function buildSpatialServiceTopology(params: {
       role: 'Privileged Control Plane',
       pos: [0, 0.45, -2.7],
     },
+    {
+      graphId: 'svc-etl-legacy-sync',
+      fallbackLabel: 'Legacy ETL Service Account',
+      role: 'Unowned Service Account',
+      pos: [1.25, -0.35, -1.5],
+    },
   ];
 
   coreTargets.forEach((ct, idx) => {
-    const gNode = nodes.find((n) => n.id === ct.graphId);
-    const connectedEdges = edges.filter(
+    const gNode = safeNodes.find((n) => n.id === ct.graphId);
+    const connectedEdges = safeEdges.filter(
       (e) => e.source === ct.graphId || e.target === ct.graphId,
     );
     const mitigatedCount = connectedEdges.filter((e) =>
-      mitigatedEdgeIds.includes(e.id),
+      safeMitigated.includes(e.id),
     ).length;
+    const activeCount = connectedEdges.length - mitigatedCount;
     const hasCriticalFinding =
       criticalNodeIds.has(ct.graphId) && mitigatedCount === 0;
-    const hasFault = faultOverrides.injectedLatencyServiceIds.includes(ct.graphId);
+    const hasFault = hasInjectedFault(ct.graphId);
+    const isIsolated = connectedEdges.length > 0 && activeCount === 0;
+    const isPartiallyMitigated = mitigatedCount > 0 && activeCount > 0;
     const status = classifyServiceStatus({
+      connectorStatus: isPartiallyMitigated ? 'degraded' : 'connected',
       hasCriticalFinding,
-      isIsolated: mitigatedCount > 0 && !hasCriticalFinding && !hasFault,
+      isIsolated,
       hasInjectedFault: hasFault,
     });
 
@@ -159,13 +183,13 @@ export function buildSpatialServiceTopology(params: {
 
   // Ring 2: Outer telemetry connectors placed symmetrically around orbital perimeter
   const outerRadius = 5.4;
-  integrations.forEach((conn, idx) => {
-    const angle = (idx / Math.max(1, integrations.length)) * Math.PI * 2 + 0.32;
+  safeIntegrations.forEach((conn, idx) => {
+    const angle = (idx / Math.max(1, safeIntegrations.length)) * Math.PI * 2 + 0.32;
     const x = Math.cos(angle) * outerRadius;
     const z = Math.sin(angle) * outerRadius;
     const y = Math.sin(idx * 1.4) * 0.45 - 0.15;
 
-    const hasFault = faultOverrides.injectedLatencyServiceIds.includes(conn.id);
+    const hasFault = hasInjectedFault(conn.id);
     const status = classifyServiceStatus({
       connectorStatus: conn.status,
       hasCriticalFinding: false,
@@ -196,23 +220,19 @@ export function buildSpatialServiceTopology(params: {
     });
   });
 
-  // Build spatial links connecting connectors to core hub nodes
+  // Build spatial links connecting core hub nodes from REAL graph edges so
+  // every rendered link corresponds to an actual, mitigatable topology edge.
   const links: SpatialServiceLink[] = [];
   const coreIds = coreTargets.map((c) => c.graphId);
-
-  // Core-to-core flagship links
-  const corePairs: Array<[string, string, string]> = [
-    ['nexus-reporting-agent', 'mcp-warehouse-bridge', 'edge-flagship-2'],
-    ['mcp-warehouse-bridge', 'prod-customer-ledger', 'edge-flagship-3-bridge'],
-    ['nexus-reporting-agent', 'prod-iam-control-plane', 'edge-ci-3'],
-    ['prod-iam-control-plane', 'prod-customer-ledger', 'edge-flagship-4-ledger'],
-  ];
-
-  corePairs.forEach(([src, dst, edgeId], idx) => {
-    const srcSvc = services.find((s) => s.id === src);
-    const dstSvc = services.find((s) => s.id === dst);
+  const coreIdSet = new Set(coreIds);
+  const coreLinks = safeEdges.filter(
+    (e) => coreIdSet.has(e.source) && coreIdSet.has(e.target) && e.source !== e.target,
+  );
+  coreLinks.forEach((edge, idx) => {
+    const srcSvc = services.find((s) => s.id === edge.source);
+    const dstSvc = services.find((s) => s.id === edge.target);
     if (!srcSvc || !dstSvc) return;
-    const isMitigated = mitigatedEdgeIds.includes(edgeId);
+    const isMitigated = safeMitigated.includes(edge.id);
     const linkStatus: TelemetryHealthStatus = isMitigated
       ? 'isolated'
       : srcSvc.status === 'critical' || dstSvc.status === 'critical'
@@ -220,8 +240,8 @@ export function buildSpatialServiceTopology(params: {
         : 'nominal';
     links.push({
       id: `core-link-${idx}`,
-      sourceId: src,
-      targetId: dst,
+      sourceId: edge.source,
+      targetId: edge.target,
       status: linkStatus,
       bandwidthScore: isMitigated ? 0.1 : 0.92,
       isMitigated,
@@ -229,7 +249,7 @@ export function buildSpatialServiceTopology(params: {
   });
 
   // Connector-to-core links
-  integrations.forEach((conn, idx) => {
+  safeIntegrations.forEach((conn, idx) => {
     const targetCore = coreIds[idx % coreIds.length];
     const svc = services.find((s) => s.id === conn.id);
     if (!svc) return;
@@ -251,7 +271,8 @@ export function generateInitialTelemetrySeries(
   count = 20,
 ): TelemetrySamplePoint[] {
   const points: TelemetrySamplePoint[] = [];
-  for (let i = 0; i < count; i++) {
+  const boundedCount = Math.max(0, Math.min(240, Math.floor(Number(count) || 0)));
+  for (let i = 0; i < boundedCount; i++) {
     points.push(computeNextTelemetrySample(services, i));
   }
   return points;
@@ -261,18 +282,23 @@ export function computeNextTelemetrySample(
   services: SpatialServiceNode[],
   tickIndex: number,
 ): TelemetrySamplePoint {
-  const activeCount = Math.max(1, services.length);
-  const criticalCount = services.filter((s) => s.status === 'critical').length;
-  const degradedCount = services.filter((s) => s.status === 'degraded').length;
-  const isolatedCount = services.filter((s) => s.status === 'isolated').length;
+  const serviceList = (services ?? []).filter(Boolean);
+  const safeTick = Number.isFinite(tickIndex) ? tickIndex : 0;
+  const activeCount = Math.max(1, serviceList.length);
+  const criticalCount = serviceList.filter((s) => s.status === 'critical').length;
+  const degradedCount = serviceList.filter((s) => s.status === 'degraded').length;
+  const isolatedCount = serviceList.filter((s) => s.status === 'isolated').length;
 
   const meanLatency =
-    services.reduce((acc, s) => acc + s.latencyMs, 0) / activeCount;
-  const totalThroughput = services.reduce((acc, s) => acc + s.throughputRps, 0);
+    serviceList.reduce((acc, s) => acc + (Number(s.latencyMs) || 0), 0) / activeCount;
+  const totalThroughput = serviceList.reduce(
+    (acc, s) => acc + (Number(s.throughputRps) || 0),
+    0,
+  );
 
   // Deterministic wave harmonics simulating real telemetry variation without Math.random jitter
-  const waveA = Math.sin(tickIndex * 0.55) * 4.5;
-  const waveB = Math.cos(tickIndex * 0.35) * 2.8;
+  const waveA = Math.sin(safeTick * 0.55) * 4.5;
+  const waveB = Math.cos(safeTick * 0.35) * 2.8;
 
   const p95LatencyMs = Math.max(
     12,
@@ -285,13 +311,17 @@ export function computeNextTelemetrySample(
   const errorRatePct = Number(
     Math.max(
       0.04,
-      0.18 + criticalCount * 0.58 + degradedCount * 0.42 - isolatedCount * 0.14 + Math.abs(Math.sin(tickIndex * 0.4)) * 0.22,
+      0.18 +
+        criticalCount * 0.58 +
+        degradedCount * 0.42 -
+        isolatedCount * 0.14 +
+        Math.abs(Math.sin(safeTick * 0.4)) * 0.22,
     ).toFixed(2),
   );
   const trustEvaluationsPerSec = Math.round(throughputRps * 1.48);
 
-  const sec = (tickIndex * 2) % 60;
-  const min = Math.floor((tickIndex * 2) / 60) % 60;
+  const sec = (safeTick * 2) % 60;
+  const min = Math.floor((safeTick * 2) / 60) % 60;
   const timestampLabel = `T+${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
 
   return {

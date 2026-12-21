@@ -8,6 +8,22 @@ test('Firestore rules enforce global default-deny safety net', () => {
   assert.match(rules, /match \/{document=\*\*} \{\s*allow read, write: if false;/);
 });
 
+test('Firestore rules contain no hardcoded personal admin emails and protect owner role', () => {
+  assert.doesNotMatch(rules, /request\.auth\.token\.email\s*==/);
+  assert.match(rules, /existing\(\)\.role != 'owner' && incoming\(\)\.role != 'owner'/);
+});
+
+test('Firestore rules harden remediation transitions and prohibit self-approval', () => {
+  assert.match(
+    rules,
+    /existing\(\)\.proposedBy == request\.auth\.uid[\s\S]*incoming\(\)\.status in \['proposed', 'simulated', 'in_review'\]/,
+  );
+  assert.match(rules, /incoming\(\)\.approvedBy == request\.auth\.uid/);
+  assert.match(rules, /request\.auth\.uid != existing\(\)\.proposedBy/);
+  assert.doesNotMatch(rules, /incoming\(\)\.status != 'approved'/);
+  assert.match(rules, /incoming\(\)\.plan == existing\(\)\.plan \|\| isAdmin\(\)/);
+});
+
 test('Firestore rules enforce verified email, strict key checks, and PII isolation', () => {
   assert.match(rules, /request\.auth\.token\.email_verified == true/);
   assert.match(rules, /match \/private\/\{docId\}/);

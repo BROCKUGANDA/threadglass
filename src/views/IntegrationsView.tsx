@@ -44,7 +44,10 @@ export const IntegrationsView: React.FC = () => {
     JSON.stringify(SAMPLE_IMPORT_BUNDLE, null, 2),
   );
   const [importing, setImporting] = useState(false);
-  const [importFeedback, setImportFeedback] = useState<string | null>(null);
+  const [importFeedback, setImportFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const mountedRef = useRef(true);
   useEffect(
     () => () => {
@@ -64,9 +67,12 @@ export const IntegrationsView: React.FC = () => {
     try {
       const parsed = JSON.parse(jsonInput);
       const res = await importJsonBundle(parsed);
-      setImportFeedback(res.message);
+      setImportFeedback({ ok: res.ok, message: res.message });
     } catch (err) {
-      setImportFeedback(friendlyErrorMessage(err, 'Invalid JSON payload.'));
+      setImportFeedback({
+        ok: false,
+        message: friendlyErrorMessage(err, 'Invalid JSON payload.'),
+      });
     } finally {
       if (mountedRef.current) setImporting(false);
     }
@@ -201,8 +207,14 @@ export const IntegrationsView: React.FC = () => {
           />
           <div className="flex flex-wrap items-center justify-between gap-3">
             {importFeedback && (
-              <span className="text-xs font-mono text-[#BCE4D3]">
-                {importFeedback}
+              <span
+                role="status"
+                className={`text-xs font-mono ${
+                  importFeedback.ok ? 'text-[#BCE4D3]' : 'text-[#F07167]'
+                }`}
+              >
+                {importFeedback.ok ? 'PASS · ' : 'BLOCKED · '}
+                {importFeedback.message}
               </span>
             )}
             <button

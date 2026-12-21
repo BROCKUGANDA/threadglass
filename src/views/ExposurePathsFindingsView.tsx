@@ -47,7 +47,7 @@ export const ExposurePathsFindingsView: React.FC<{
     if (draftBusy || !finding.recommendedEdgeId) return;
     setDraftBusy(true);
     try {
-      await createRemediationDraft({
+      const res = await createRemediationDraft({
         title: `Break ${finding.recommendedEdgeId} (${finding.title.slice(0, 50)})`,
         findingId: finding.id,
         targetEdgeId: finding.recommendedEdgeId,
@@ -55,7 +55,7 @@ export const ExposurePathsFindingsView: React.FC<{
         proposedPermission: finding.recommendedAction,
         businessJustification: `Mitigates ${finding.severity} finding (${finding.risk.totalScore}/100).`,
       });
-      if (!mountedRef.current) return;
+      if (!res.ok || !mountedRef.current) return;
       navigate('remediation');
     } finally {
       if (mountedRef.current) setDraftBusy(false);
@@ -102,6 +102,23 @@ export const ExposurePathsFindingsView: React.FC<{
 
       <div className="grid xl:grid-cols-12 gap-4">
         <div className="xl:col-span-5 space-y-2.5 max-h-[680px] overflow-y-auto">
+          {filtered.length === 0 && (
+            <div className="rounded-xl border border-[#293638] bg-[#11191B] p-6 text-center space-y-2">
+              <div className="text-xs font-medium text-[#E9E7DF]">
+                No {severityFilter} severity findings
+              </div>
+              <p className="text-[11px] text-[#A3B1AC]">
+                Findings exist at other severities. Reset the filter to view them.
+              </p>
+              <button
+                type="button"
+                onClick={() => setSeverityFilter('all')}
+                className="px-3 py-1.5 rounded-md bg-[#E99A65] text-[#0B1012] text-xs font-semibold"
+              >
+                Show All Findings
+              </button>
+            </div>
+          )}
           {filtered.map((f) => {
             const isSel = activeFinding?.id === f.id;
             return (

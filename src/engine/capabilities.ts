@@ -1,5 +1,6 @@
 import { detectCircularDelegations, applyCounterfactualOverlay } from './graph';
 import { calculateNodeRisk } from './risk';
+import { hmacSha256Hex, timingSafeEqualHex } from './crypto';
 import {
   EvidenceRecord,
   ExposureFinding,
@@ -264,6 +265,8 @@ export interface ThreatHuntFilter {
   unownedOnly: boolean;
   staleOnly: boolean;
   searchText: string;
+  /** Optional explicit node allowlist used when pivoting from a hygiene scanner. */
+  nodeIds?: string[];
 }
 
 export interface SavedThreatHunt {
@@ -277,10 +280,10 @@ export const PRESET_THREAT_HUNTS: SavedThreatHunt[] = [
   {
     id: 'hunt-unowned-ai',
     name: 'Unowned AI Agents & MCP Bridges',
-    description: 'Finds autonomous agents or MCP connectors operating without an assigned human steward.',
+    description: 'Finds autonomous agents, sub-agents, or MCP connectors operating without an assigned human steward.',
     filter: {
       kind: 'identity',
-      category: 'ai_agent',
+      category: 'ai_surface',
       environment: 'all',
       minRisk: 40,
       unownedOnly: true,
@@ -401,27 +404,36 @@ export function executeThreatHuntQuery(
   edges: GraphEdge[],
   filter: ThreatHuntFilter,
 ): ThreatHuntMatch[] {
-  const f = filter ?? ({} as ThreatHuntFilter);
-  if (f.kind == null) f.kind = 'all';
-  if (f.category == null) f.category = 'all';
-  if (f.environment == null) f.environment = 'all';
-  if (typeof f.minRisk !== 'number') f.minRisk = 0;
+  // Normalize into locals so caller filter objects are never mutated.
+  const raw = filter ?? ({} as Partial<ThreatHuntFilter>);
+  const kind = raw.kind ?? 'all';
+  const category = raw.category ?? 'all';
+  const environment = raw.environment ?? 'all';
+  const minRisk = typeof raw.minRisk === 'number' && Number.isFinite(raw.minRisk) ? raw.minRisk : 0;
+  const unownedOnly = raw.unownedOnly === true;
+  const staleOnly = raw.staleOnly === true;
+  const q = (raw.searchText ?? '').trim().toLowerCase();
+  const allowedNodeIds =
+    Array.isArray(raw.nodeIds) && raw.nodeIds.length > 0
+      ? new Set(raw.nodeIds.filter((id): id is string => typeof id === 'string'))
+      : null;
   const nodeList = (nodes ?? []).filter(Boolean);
   const edgeList = (edges ?? []).filter(Boolean);
-  const q = (f.searchText ?? '').trim().toLowerCase();
+  const AI_SURFACE = new Set(['ai_agent', 'agent_sub', 'mcp_server']);
   const matches: ThreatHuntMatch[] = [];
 
   for (const node of nodeList) {
     if (!node) continue;
-    if (f.kind !== 'all' && node.kind !== f.kind) continue;
-    if (f.category !== 'all' && node.category !== f.category) continue;
-    if (f.environment !== 'all' && node.environment !== f.environment) continue;
-    if (f.unownedOnly && node.owner !== null) continue;
-    if (
-      f.staleOnly &&
-      node.accountState !== 'stale' &&
-      node.accountState !== 'orphaned'
-    ) {
+    if (allowedNodeIds && !allowedNodeIds.has(node.id)) continue;
+    if (kind !== 'all' && node.kind !== kind) continue;
+    if (category === 'ai_surface') {
+      if (!AI_SURFACE.has(node.category)) continue;
+    } else if (category !== 'all' && node.category !== category) {
+      continue;
+    }
+    if (environment !== 'all' && node.environment !== environment) continue;
+    if (unownedOnly && node.owner && node.owner.trim() !== '') continue;
+    if (staleOnly && node.accountState !== 'stale' && node.accountState !== 'orphaned') {
       continue;
     }
     if (
@@ -435,7 +447,7 @@ export function executeThreatHuntQuery(
     }
 
     const r = calculateNodeRisk(node, edgeList);
-    if (r.totalScore < f.minRisk) continue;
+    if (r.totalScore < minRisk) continue;
 
     const inboundEdges = edgeList.filter((e) => e.target === node.id).length;
     const outboundEdges = edgeList.filter((e) => e.source === node.id).length;
@@ -503,7 +515,8 @@ export function evaluateComplianceFrameworks(params: {
 
   const passingRules = ruleList.filter((r) => resultMap[r.id]?.outcome === 'PASS').length;
   const totalRules = Math.max(1, ruleList.length);
-  const allConnectorsHealthy = integrationList.every((c) => c.status === 'connected');
+  const allConnectorsHealthy =
+    integrationList.length > 0 && integrationList.every((c) => c.status === 'connected');
   const staleCount = nodeList.filter(
     (n) => n.accountState === 'stale' || n.accountState === 'orphaned',
   ).length;
@@ -516,6 +529,19 @@ export function evaluateComplianceFrameworks(params: {
     (r) => r.status === 'verified' || r.status === 'applied_sim',
   );
   const criticalFindingsCount = findingList.filter((f) => f.severity === 'critical').length;
+  const aiNodes = nodeList.filter(
+    (n) =>
+      n.category === 'ai_agent' || n.category === 'agent_sub' || n.category === 'mcp_server',
+  );
+  const unownedAiNodeCount = aiNodes.filter((n) => !n.owner).length;
+  const aiLedgerRule =
+    ruleList.find((r) => r.id === 'deny-reporting-agent-prod-ledger') ??
+    ruleList.find(
+      (r) =>
+        r.subject?.identity === 'nexus-reporting-agent' &&
+        r.target?.resource === 'prod-customer-ledger',
+    );
+  const aiLedgerOutcome = aiLedgerRule ? resultMap[aiLedgerRule.id]?.outcome ?? 'PENDING' : 'MISSING';
 
   const buildFramework = (
     id: ComplianceFrameworkId,
@@ -582,8 +608,13 @@ export function evaluateComplianceFrameworks(params: {
         {
           controlId: 'A.5.15',
           title: 'Multi-Hop Access Policy & Privilege Boundaries',
-          status: mitigatedList.length > 0 && criticalFindingsCount <= 1 ? 'PARTIAL' : criticalFindingsCount === 0 ? 'PASS' : 'FAIL',
-          evidenceSummary: `${mitigatedList.length} mitigation edge(s) active; ${findingList.length} open findings.`,
+          status:
+            criticalFindingsCount === 0
+              ? 'PASS'
+              : mitigatedList.length > 0 && criticalFindingsCount <= 1
+                ? 'PARTIAL'
+                : 'FAIL',
+          evidenceSummary: `${mitigatedList.length} mitigation edge(s) active; ${findingList.length} open findings, ${criticalFindingsCount} critical.`,
           remediationHint: 'Apply counterfactual cuts across all critical bridge edges.',
         },
         {
@@ -607,7 +638,7 @@ export function evaluateComplianceFrameworks(params: {
           controlId: 'A.8.15',
           title: 'Cryptographic Event Chaining & Log Integrity',
           status: evidenceList.length >= 4 ? 'PASS' : 'PARTIAL',
-          evidenceSummary: `${evidenceList.length} FNV-chained evidence artifacts sealed.`,
+          evidenceSummary: `${evidenceList.length} SHA-256 chained evidence artifacts sealed.`,
           remediationHint: 'Verify hash integrity inside Evidence Vault.',
         },
       ],
@@ -627,17 +658,23 @@ export function evaluateComplianceFrameworks(params: {
         {
           controlId: 'MAP-2.3',
           title: 'MCP Tool & Sub-Agent Delegation Mapping',
-          status: 'PASS',
-          evidenceSummary: `${nodeList.filter((n) => n.category === 'ai_agent' || n.category === 'mcp_server').length} AI & MCP nodes mapped in graph.`,
-          remediationHint: 'Keep MCP ecosystems connector synchronized.',
+          status: aiNodes.length === 0 ? 'FAIL' : unownedAiNodeCount === 0 ? 'PASS' : 'PARTIAL',
+          evidenceSummary: `${aiNodes.length} AI/MCP/sub-agent node(s) mapped in graph; ${unownedAiNodeCount} unowned.`,
+          remediationHint: 'Assign accountable owners and keep MCP ecosystems connector synchronized.',
         },
         {
           controlId: 'MANAGE-2.2',
           title: 'Prevention of Transitive AI Writes to Crown Data',
           status:
-            resultMap['pathspec-ai-prod-ledger']?.outcome === 'PASS' ? 'PASS' : 'FAIL',
-          evidenceSummary: `AI -> Customer Ledger rule: ${resultMap['pathspec-ai-prod-ledger']?.outcome ?? 'PENDING'}.`,
-          remediationHint: 'Break nexus-reporting-agent -> mcp-warehouse-bridge path.',
+            aiLedgerOutcome === 'PASS'
+              ? 'PASS'
+              : aiLedgerOutcome === 'INCONCLUSIVE'
+                ? 'PARTIAL'
+                : 'FAIL',
+          evidenceSummary: aiLedgerRule
+            ? `Rule "${aiLedgerRule.id}": ${aiLedgerOutcome}.`
+            : 'No AI → crown-data PathSpec invariant is authored (FAIL).',
+          remediationHint: 'Author and pass a deny PathSpec rule for nexus-reporting-agent → prod-customer-ledger.',
         },
       ],
     ),
@@ -686,20 +723,61 @@ export function generatePolicyArtifact(params: {
   const { format, tenant, findings, rules, mitigatedEdgeIds } = p;
   const findingList = (findings ?? []).filter(Boolean);
   const ruleList = (rules ?? []).filter(Boolean);
-  const mitigatedList = mitigatedEdgeIds ?? [];
-  const tenantInfo = { slug: tenant?.slug ?? 'tenant', name: tenant?.name ?? 'Tenant' };
+  const mitigatedList = (mitigatedEdgeIds ?? []).filter((id): id is string => typeof id === 'string');
+  const safeSlug =
+    String(tenant?.slug ?? 'tenant')
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 60) || 'tenant';
+  const safeName =
+    String(tenant?.name ?? 'Tenant')
+      .replace(/[\u0000-\u001F\u007F]/g, ' ')
+      .trim()
+      .slice(0, 120) || 'Tenant';
+  const sanitizeToken = (value: unknown, fallback: string): string => {
+    const clean = String(value ?? '')
+      .replace(/[^a-zA-Z0-9_.:-]+/g, '_')
+      .slice(0, 128);
+    return clean || fallback;
+  };
+  const tenantInfo = { slug: safeSlug, name: safeName };
   const topFinding = findingList[0];
-  const breakEdge = mitigatedList[0] ?? topFinding?.recommendedEdgeId ?? 'edge-flagship-3-bridge';
+  const breakEdge = sanitizeToken(
+    mitigatedList[0] ?? topFinding?.recommendedEdgeId,
+    'edge-flagship-3-bridge',
+  );
+  const safeEdgeList = (mitigatedList.length > 0 ? mitigatedList : [breakEdge])
+    .map((id) => sanitizeToken(id, 'edge'))
+    .slice(0, 50);
+  const escapeComment = (value: string): string =>
+    value.replace(/[\r\n]+/g, ' ').slice(0, 200);
+  const escapeQuoted = (value: string): string =>
+    escapeComment(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const escapeMarkdown = (value: string): string =>
+    escapeComment(value).replace(/`/g, "'");
 
-  if (format === 'terraform_iam') {
+  const validFormats: PolicyArtifactFormat[] = [
+    'terraform_iam',
+    'opa_rego',
+    'k8s_rbac',
+    'mcp_allowlist',
+    'github_actions',
+    'markdown_brief',
+  ];
+  const effectiveFormat: PolicyArtifactFormat = validFormats.includes(format)
+    ? format
+    : 'markdown_brief';
+
+  if (effectiveFormat === 'terraform_iam') {
     return {
       filename: `${tenantInfo.slug}-least-privilege.tf`,
       language: 'hcl',
-      content: `# Generated by THREADGLASS Policy Synthesizer for ${tenantInfo.name}
+      content: `# Generated by THREADGLASS Policy Synthesizer for ${escapeComment(tenantInfo.name)}
 # Targets highest-priority bridge: ${breakEdge}
 
 resource "aws_iam_policy" "threadglass_guard_boundary" {
-  name        = "${tenantInfo.slug}-ai-mcp-boundary"
+  name        = "${escapeQuoted(tenantInfo.slug)}-ai-mcp-boundary"
   description = "Blocks transitive AI/MCP escalation to crown data assets"
 
   policy = jsonencode({
@@ -730,17 +808,17 @@ resource "aws_iam_policy" "threadglass_guard_boundary" {
     };
   }
 
-  if (format === 'opa_rego') {
+  if (effectiveFormat === 'opa_rego') {
     return {
       filename: `${tenantInfo.slug}-pathspec-guard.rego`,
       language: 'rego',
       content: `package threadglass.guardrails
 
-# Synthesized for ${tenantInfo.name} (${ruleList.length} active PathSpec rules)
+# Synthesized for ${escapeComment(tenantInfo.name)} (${ruleList.length} active PathSpec rules)
 default allow_delegation = false
 
 deny[msg] {
-  input.edge.id == "${breakEdge}"
+  input.edge.id == "${escapeQuoted(breakEdge)}"
   msg := sprintf("Blocked prohibited bridge edge %s under PathSpec zero-trust guardrail", [input.edge.id])
 }
 
@@ -753,7 +831,7 @@ deny[msg] {
     };
   }
 
-  if (format === 'k8s_rbac') {
+  if (effectiveFormat === 'k8s_rbac') {
     return {
       filename: `${tenantInfo.slug}-mcp-isolation-rbac.yaml`,
       language: 'yaml',
@@ -761,7 +839,7 @@ deny[msg] {
 kind: NetworkPolicy
 metadata:
   name: threadglass-isolate-mcp-bridge
-  namespace: ${tenantInfo.slug}-ai-runtime
+  namespace: ${escapeQuoted(tenantInfo.slug)}-ai-runtime
 spec:
   podSelector:
     matchLabels:
@@ -779,7 +857,7 @@ spec:
     };
   }
 
-  if (format === 'mcp_allowlist') {
+  if (effectiveFormat === 'mcp_allowlist') {
     return {
       filename: `${tenantInfo.slug}-mcp-allowlist.json`,
       language: 'json',
@@ -788,7 +866,7 @@ spec:
           schema: 'threadglass.mcp.allowlist/v1',
           tenant: tenantInfo.slug,
           generatedAt: new Date().toISOString(),
-          blockedBridgeEdges: mitigatedList.length > 0 ? mitigatedList : [breakEdge],
+          blockedBridgeEdges: safeEdgeList,
           servers: [
             {
               id: 'mcp-warehouse-bridge',
@@ -805,7 +883,7 @@ spec:
     };
   }
 
-  if (format === 'github_actions') {
+  if (effectiveFormat === 'github_actions') {
     return {
       filename: 'threadglass-pathspec-ci.yml',
       language: 'yaml',
@@ -818,8 +896,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run Deterministic PathSpec Reachability Suite
-        run: npx tsx src/cli/pathspec-cli.ts test --tenantInfo ${tenantInfo.slug} --strict
+        run: npx tsx src/cli/threadglass.ts test
         env:
+          THREADGLASS_TENANT: ${escapeQuoted(tenantInfo.slug)}
           THREADGLASS_FAIL_ON_CRITICAL: "true"`,
     };
   }
@@ -827,14 +906,14 @@ jobs:
   return {
     filename: `${tenantInfo.slug}-security-brief.md`,
     language: 'markdown',
-    content: `# ${tenantInfo.name} — Security Architecture & Remediation Brief
+    content: `# ${escapeMarkdown(tenantInfo.name)} — Security Architecture & Remediation Brief
 
 - **Open Multi-Hop Findings:** ${findingList.length}
 - **Active PathSpec Invariants:** ${ruleList.length}
 - **Simulated Bridge Mitigations:** ${mitigatedList.length}
 
 ## Priority Remediation Action
-1. Isolate bridge edge \`${breakEdge}\` (${topFinding?.title ?? 'AI Agent -> Crown Asset chain'}).
+1. Isolate bridge edge \`${safeEdgeList[0]}\` (${escapeMarkdown(topFinding?.title ?? 'AI Agent -> Crown Asset chain')}).
 2. Enforce Separation of Duties approval workflow before deploying Terraform IAM boundaries.
 3. Keep PathSpec CI checks enabled on every infrastructure PR.`,
   };
@@ -844,7 +923,9 @@ export type AlertRuleMetric =
   | 'critical_findings'
   | 'failing_pathspecs'
   | 'unowned_identities'
-  | 'degraded_connectors';
+  | 'degraded_connectors'
+  | 'expired_grants'
+  | 'mean_risk_score';
 
 export interface AlertRule {
   id: string;
@@ -922,6 +1003,13 @@ export function evaluateAlertRules(params: {
   ).length;
   const unownedCount = nodeList.filter((n) => n.kind === 'identity' && !n.owner).length;
   const degradedCount = integrationList.filter((c) => c.status !== 'connected').length;
+  const expiredGrantCount = findingList.filter((f) => f.category === 'expired_active_grant').length;
+  const meanRiskScore =
+    findingList.length > 0
+      ? Math.round(
+          findingList.reduce((acc, f) => acc + (f.risk?.totalScore ?? 0), 0) / findingList.length,
+        )
+      : 0;
 
   const triggered: AlertNotification[] = [];
 
@@ -941,6 +1029,12 @@ export function evaluateAlertRules(params: {
     } else if (r.metric === 'degraded_connectors') {
       currentValue = degradedCount;
       targetPage = 'integrations';
+    } else if (r.metric === 'expired_grants') {
+      currentValue = expiredGrantCount;
+      targetPage = 'findings';
+    } else if (r.metric === 'mean_risk_score') {
+      currentValue = meanRiskScore;
+      targetPage = 'findings';
     }
 
     const threshold = typeof r.threshold === 'number' && r.threshold >= 0 ? r.threshold : 0;
@@ -962,41 +1056,121 @@ export function evaluateAlertRules(params: {
   return triggered;
 }
 
+const WEBHOOK_PRIVATE_IPV4 =
+  /^(?:0\.|10\.|127\.|169\.254\.|192\.168\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|172\.(?:1[6-9]|2\d|3[01])\.)/;
+
+/**
+ * Validates that a webhook endpoint is a public HTTPS URL without embedded
+ * credentials, private/loopback hosts, or non-routable IP literals.
+ */
+export function isSafeWebhookEndpoint(rawUrl: string): boolean {
+  const candidate = (rawUrl ?? '').trim();
+  if (candidate.length < 12 || candidate.length > 2048) return false;
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'https:') return false;
+  if (url.username || url.password) return false;
+  if (url.port && url.port !== '443') return false;
+  const host = url.hostname.toLowerCase().replace(/\.$/, '');
+  if (!host) return false;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.home.arpa')
+  ) {
+    return false;
+  }
+  if (host.startsWith('[') || host.includes(':')) {
+    // Reject IPv6 loopback, link-local, and unique-local literals.
+    const bare = host.replace(/^\[|\]$/g, '');
+    if (bare === '::1' || bare === '::' || /^f[cd]/i.test(bare) || /^fe[89ab]/i.test(bare)) {
+      return false;
+    }
+    return true;
+  }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    return !WEBHOOK_PRIVATE_IPV4.test(host);
+  }
+  // Public DNS name must contain at least one dot and a valid TLD-like label.
+  return /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(host);
+}
+
 export function buildSignedWebhookPayload(params: {
   tenantSlug: string;
   endpointUrl: string;
   eventType: string;
   findingsCount: number;
   failingPathSpecs: number;
+  /** Shared signing secret. When omitted an empty key is used for demo payloads only. */
+  secret?: string;
 }): {
   signatureHeader: string;
   payloadJson: string;
   validUrl: boolean;
+  timestamp: number;
+  signatureAlgorithm: 'hmac-sha256';
 } {
   const p = params ?? {};
-  const validUrl = /^https:\/\/[a-z0-9.-]+/i.test((p.endpointUrl ?? '').trim());
+  const validUrl = isSafeWebhookEndpoint(p.endpointUrl ?? '');
+  const timestamp = Math.floor(Date.now() / 1000);
   const body = {
     schema: 'threadglass.webhook.v1',
     event: p.eventType ?? 'unknown',
     tenant: p.tenantSlug ?? 'unknown',
-    sentAt: new Date().toISOString(),
+    sentAt: new Date(timestamp * 1000).toISOString(),
+    timestamp,
     metrics: {
       openFindings: p.findingsCount ?? 0,
       failingPathSpecs: p.failingPathSpecs ?? 0,
     },
   };
   const payloadJson = JSON.stringify(body, null, 2);
-  let hash = 2166136261;
-  for (let i = 0; i < payloadJson.length; i++) {
-    hash ^= payloadJson.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  const sig = (hash >>> 0).toString(16).padStart(8, '0');
+  const secret = typeof p.secret === 'string' ? p.secret : '';
+  const signature = hmacSha256Hex(secret, `${timestamp}.${payloadJson}`);
   return {
-    signatureHeader: `t=${Math.floor(Date.now() / 1000)},v1=tg_hmac_${sig}`,
+    signatureHeader: `t=${timestamp},v1=tg_hmac_${signature}`,
     payloadJson,
     validUrl,
+    timestamp,
+    signatureAlgorithm: 'hmac-sha256',
   };
+}
+
+/**
+ * Verifies a THREADGLASS webhook signature header (`t=...,v1=tg_hmac_...`)
+ * against the raw payload JSON and shared secret, enforcing replay tolerance.
+ */
+export function verifySignedWebhookPayload(params: {
+  secret: string;
+  payloadJson: string;
+  signatureHeader: string;
+  toleranceSeconds?: number;
+  nowSeconds?: number;
+}): { valid: boolean; reason?: string } {
+  const header = typeof params?.signatureHeader === 'string' ? params.signatureHeader : '';
+  const parts = new Map(
+    header
+      .split(',')
+      .map((chunk) => chunk.trim().split('='))
+      .filter((pair) => pair.length === 2)
+      .map(([k, v]) => [k.trim(), v.trim()] as const),
+  );
+  const t = Number(parts.get('t'));
+  const provided = parts.get('v1') ?? '';
+  if (!Number.isFinite(t) || t <= 0) return { valid: false, reason: 'Missing or invalid timestamp.' };
+  if (!provided.startsWith('tg_hmac_')) return { valid: false, reason: 'Missing v1 signature.' };
+  const tolerance = params.toleranceSeconds ?? 300;
+  const now = params.nowSeconds ?? Math.floor(Date.now() / 1000);
+  if (Math.abs(now - t) > tolerance) return { valid: false, reason: 'Signature timestamp outside replay tolerance.' };
+  const expected = `tg_hmac_${hmacSha256Hex(params.secret ?? '', `${t}.${params.payloadJson ?? ''}`)}`;
+  if (!timingSafeEqualHex(provided, expected)) return { valid: false, reason: 'Signature mismatch.' };
+  return { valid: true };
 }
 
 let snapSerial = 0;
@@ -1015,6 +1189,7 @@ export interface WorkspaceSnapshotRecord {
   healthyConnectors: number;
   mitigatedEdgeIds: string[];
   findingIds: string[];
+  ruleOutcomes?: Record<string, 'PASS' | 'FAIL' | 'INCONCLUSIVE' | 'ERROR' | 'PENDING'>;
 }
 
 export function captureWorkspaceSnapshot(params: {
@@ -1040,7 +1215,9 @@ export function captureWorkspaceSnapshot(params: {
   const labelText = label ?? '';
   const nodeList = (nodes ?? []).filter(Boolean);
   const edgeList = (edges ?? []).filter(Boolean);
-  const findingList = (findings ?? []).filter(Boolean);
+  const findingList = ((findings ?? []).filter(Boolean)).filter(
+    (f) => f.status !== 'resolved_sim',
+  );
   const ruleList = (rules ?? []).filter(Boolean);
   const resultMap = latestResults ?? {};
   const integrationList = (integrations ?? []).filter(Boolean);
@@ -1051,6 +1228,13 @@ export function captureWorkspaceSnapshot(params: {
           findingList.reduce((acc, f) => acc + (f.risk?.totalScore ?? 0), 0) / findingList.length,
         )
       : 0;
+  const ruleOutcomes: Record<
+    string,
+    'PASS' | 'FAIL' | 'INCONCLUSIVE' | 'ERROR' | 'PENDING'
+  > = {};
+  for (const r of ruleList) {
+    ruleOutcomes[r.id] = resultMap[r.id]?.outcome ?? 'PENDING';
+  }
   return {
     id: `snap-${Date.now().toString(36)}-${(snapSerial += 1).toString(36)}`,
     label: labelText.trim() || 'Posture Snapshot',
@@ -1065,6 +1249,7 @@ export function captureWorkspaceSnapshot(params: {
     healthyConnectors: integrationList.filter((c) => c.status === 'connected').length,
     mitigatedEdgeIds: [...mitigatedList],
     findingIds: findingList.map((f) => f.id),
+    ruleOutcomes,
   };
 }
 
@@ -1076,7 +1261,10 @@ export interface SnapshotDiffSummary {
   connectorsDelta: number;
   mitigationsDelta: number;
   resolvedFindingIds: string[];
+  newFindingIds: string[];
   newlyAddedMitigations: string[];
+  newlyFailingRules: string[];
+  newlyPassingRules: string[];
 }
 
 export function diffWorkspaceSnapshots(
@@ -1090,7 +1278,17 @@ export function diffWorkspaceSnapshots(
   const baseMitigations = base.mitigatedEdgeIds ?? [];
   const tgtMitigations = tgt.mitigatedEdgeIds ?? [];
   const resolvedFindingIds = baseFindingIds.filter((id) => !tgtFindingIds.includes(id));
+  const newFindingIds = tgtFindingIds.filter((id) => !baseFindingIds.includes(id));
   const newlyAddedMitigations = tgtMitigations.filter((id) => !baseMitigations.includes(id));
+  const baseRules = base.ruleOutcomes ?? {};
+  const tgtRules = tgt.ruleOutcomes ?? {};
+  const ruleIds = Array.from(new Set([...Object.keys(baseRules), ...Object.keys(tgtRules)]));
+  const newlyFailingRules = ruleIds.filter(
+    (id) => tgtRules[id] === 'FAIL' && baseRules[id] !== 'FAIL',
+  );
+  const newlyPassingRules = ruleIds.filter(
+    (id) => tgtRules[id] === 'PASS' && baseRules[id] !== 'PASS',
+  );
 
   return {
     findingsDelta: (tgt.openFindingsCount ?? 0) - (base.openFindingsCount ?? 0),
@@ -1100,7 +1298,10 @@ export function diffWorkspaceSnapshots(
     connectorsDelta: (tgt.healthyConnectors ?? 0) - (base.healthyConnectors ?? 0),
     mitigationsDelta: tgtMitigations.length - baseMitigations.length,
     resolvedFindingIds,
+    newFindingIds,
     newlyAddedMitigations,
+    newlyFailingRules,
+    newlyPassingRules,
   };
 }
 
