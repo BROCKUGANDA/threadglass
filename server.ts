@@ -14,6 +14,7 @@ import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import {
   DEFAULT_NEW_TENANT_PLAN,
+  getDefaultRetentionDays,
   getPlanEntitlements,
   isTenantPlan,
   type TenantPlan,
@@ -803,8 +804,24 @@ const PathSpecEvaluateSchema = z.object({
   mitigatedEdgeIds: z.array(z.string().max(128)).max(50).default([]),
 });
 
+const PathSpecRuleSaveSchema = z.object({
+  tenantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  id: z.string().min(2).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+  name: z.string().min(2).max(140),
+  yaml: z.string().min(10).max(16000),
+  subjectId: z.string().min(1).max(128),
+  targetId: z.string().min(1).max(128),
+  maxHops: z.number().int().min(1).max(16),
+  environment: z.enum(['production', 'staging', 'development', 'all']),
+  severity: z.enum(['critical', 'high', 'medium', 'low']),
+  enabled: z.boolean(),
+  version: z.number().int().min(1).max(1000),
+  lastOutcome: z.enum(['PASS', 'FAIL', 'INCONCLUSIVE', 'ERROR', 'PENDING']),
+});
+
 const ImportBundleSchema = z.object({
   sourceName: z.string().min(2).max(80),
+  tenantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/).optional(),
   identities: z
     .array(
       z.object({
@@ -1068,6 +1085,74 @@ async function startServer() {
   }));
 
   app.post(
+    '/api/v1/pathspec/rules',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (
+        !(await enforceRateLimit(
+          res,
+          pathspecRateLimiter,
+          `pathspec-rule:${req.ip || 'local'}`,
+          'Rate limit exceeded for PathSpec authoring. Please wait 60 seconds.',
+        ))
+      ) {
+        return;
+      }
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const parsed = PathSpecRuleSaveSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Invalid PathSpec rule payload', details: parsed.error.issues });
+      }
+      const db = getAdminFirestore();
+      if (!db) {
+        return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
+      }
+      const { tenantId, id, ...ruleFields } = parsed.data;
+      const membership = await getTenantMembership(caller.uid, tenantId);
+      const canAuthor =
+        caller.platformAdmin ||
+        (membership?.status === 'active' &&
+          ['owner', 'ciso', 'analyst', 'engineer'].includes(membership.role));
+      if (!canAuthor) {
+        return res.status(403).json({
+          error: 'Owner, CISO, Analyst or Engineer membership is required to author PathSpec rules.',
+          code: 'insufficient_privilege',
+        });
+      }
+      const context = await getTenantBillingContext(tenantId);
+      if (!context) return res.status(404).json({ error: 'Tenant not found', code: 'tenant_not_found' });
+      const ruleRef = db.collection('tenants').doc(tenantId).collection('pathspecRules').doc(id);
+      const existing = await ruleRef.get();
+      if (!existing.exists) {
+        const rulesSnap = await db.collection('tenants').doc(tenantId).collection('pathspecRules').get();
+        const entitlements = getPlanEntitlements(context.effectivePlan);
+        if (rulesSnap.size >= entitlements.maxPathSpecRules) {
+          return res.status(403).json({
+            error: `Your plan (${entitlements.label}) allows ${entitlements.maxPathSpecRules} PathSpec invariants. Upgrade to add more.`,
+            code: 'plan_limit_reached',
+          });
+        }
+      }
+      await ruleRef.set(
+        {
+          id,
+          tenantId,
+          ...ruleFields,
+          createdBy: existing.exists && typeof existing.data()?.createdBy === 'string'
+            ? existing.data()!.createdBy
+            : caller.uid,
+          createdAt: existing.exists && existing.data()?.createdAt
+            ? existing.data()!.createdAt
+            : FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: false },
+      );
+      return res.status(existing.exists ? 200 : 201).json({ saved: true, id, tenantId });
+    }),
+  );
+
+  app.post(
     '/api/v1/integrations/import',
     asyncHandler(async (req: Request, res: Response) => {
       if (
@@ -1125,6 +1210,48 @@ async function startServer() {
           error: 'Verified email address is required for this operation.',
           code: 'email_unverified',
         });
+      }
+      if (parsed.data.tenantId) {
+        if (!importCaller.authenticated) {
+          return res.status(401).json({
+            error: 'Sign-in is required to import into a cloud workspace.',
+            code: 'auth_required',
+          });
+        }
+        const db = getAdminFirestore();
+        if (!db) {
+          return res.status(503).json({
+            error: 'Workspace storage is not configured.',
+            code: 'storage_unavailable',
+            retryable: true,
+          });
+        }
+        const membership = await tenantMembershipStatus(importCaller.uid, parsed.data.tenantId);
+        if (membership === 'error') {
+          return res.status(503).json({
+            error: 'Unable to verify tenant membership. Please retry shortly.',
+            code: 'membership_unavailable',
+            retryable: true,
+          });
+        }
+        if (membership !== 'active') {
+          return res.status(403).json({
+            error: 'You are not an active member of the requested tenant workspace.',
+            code: 'tenant_membership_required',
+          });
+        }
+        const context = await getTenantBillingContext(parsed.data.tenantId);
+        if (!context) {
+          return res.status(404).json({ error: 'Tenant not found', code: 'tenant_not_found' });
+        }
+        const entitlements = getPlanEntitlements(context.effectivePlan);
+        const storedUsage = await getUsageSnapshot(db, parsed.data.tenantId);
+        if (storedUsage.identities + parsed.data.identities.length > entitlements.maxIdentities) {
+          return res.status(403).json({
+            error: `Your plan (${entitlements.label}) allows up to ${entitlements.maxIdentities.toLocaleString()} identities & resources. This import would exceed that limit.`,
+            code: 'plan_limit_reached',
+          });
+        }
       }
 
       // Cheap per-source in-flight dedupe: abort an identical concurrent import bundle.
@@ -1968,9 +2095,18 @@ Analyst question: ${safeQuery}`;
       if (!db) {
         return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable', retryable: true });
       }
-      const plan = caller.platformAdmin && parsed.data.plan ? parsed.data.plan : DEFAULT_NEW_TENANT_PLAN;
-      const entitlements = getPlanEntitlements(plan);
       const ownedSnap = await db.collection('tenants').where('ownerId', '==', caller.uid).limit(50).get();
+      const planRank: Record<TenantPlan, number> = { foundation: 0, professional: 1, enterprise: 2 };
+      let inheritedPlan: TenantPlan = DEFAULT_NEW_TENANT_PLAN;
+      if (!caller.platformAdmin) {
+        for (const ownedDoc of ownedSnap.docs) {
+          const ownedContext = await getTenantBillingContext(ownedDoc.id).catch(() => null);
+          const candidate = ownedContext?.effectivePlan ?? normalizeStoredPlan(ownedDoc.data()?.plan);
+          if (planRank[candidate] > planRank[inheritedPlan]) inheritedPlan = candidate;
+        }
+      }
+      const plan = caller.platformAdmin && parsed.data.plan ? parsed.data.plan : inheritedPlan;
+      const entitlements = getPlanEntitlements(plan);
       if (ownedSnap.size >= entitlements.maxTenants) {
         return res.status(403).json({
           error: `Your plan (${entitlements.label}) allows ${entitlements.maxTenants} workspace(s). Contact AI AZIMARA to upgrade.`,
@@ -1992,8 +2128,8 @@ Analyst question: ${safeQuery}`;
         ownerId: caller.uid,
         plan,
         isDemo: true,
-        retentionDays: 365,
-        aiEnabled: true,
+        retentionDays: getDefaultRetentionDays(plan),
+        aiEnabled: entitlements.aiAnalyst,
         createdAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
       });
@@ -2046,8 +2182,8 @@ Analyst question: ${safeQuery}`;
           slug,
           plan,
           isDemo: true,
-          retentionDays: 365,
-          aiEnabled: true,
+          retentionDays: getDefaultRetentionDays(plan),
+          aiEnabled: entitlements.aiAnalyst,
         }),
       });
     }),
@@ -2240,6 +2376,21 @@ Analyst question: ${safeQuery}`;
       const tenantRef = db.collection('tenants').doc(tenantId);
       const tenantSnap = await tenantRef.get();
       if (!tenantSnap.exists) return res.status(404).json({ error: 'Tenant not found' });
+      const billingContext = await getTenantBillingContext(tenantId);
+      const acceptEntitlements = getPlanEntitlements(
+        billingContext?.effectivePlan ?? normalizeStoredPlan(tenantSnap.data()?.plan),
+      );
+      const memberTargetRef = tenantRef.collection('members').doc(caller.uid);
+      const existingMember = await memberTargetRef.get();
+      if (!existingMember.exists) {
+        const membersSnap = await tenantRef.collection('members').get();
+        if (membersSnap.size >= acceptEntitlements.maxMembers) {
+          return res.status(403).json({
+            error: `Your plan (${acceptEntitlements.label}) allows ${acceptEntitlements.maxMembers} workspace members.`,
+            code: 'plan_limit_reached',
+          });
+        }
+      }
       const role = String(invite.role || 'observer');
       const displayName = (caller.email.split('@')[0] || 'Teammate').slice(0, 100);
       await db.runTransaction(async (tx) => {
@@ -2248,7 +2399,7 @@ Analyst question: ${safeQuery}`;
         if (!freshInvite.exists || fresh?.status !== 'pending') {
           throw Object.assign(new Error('Invitation is no longer pending'), { status: 409 });
         }
-        tx.set(tenantRef.collection('members').doc(caller.uid), {
+        tx.set(memberTargetRef, {
           uid: caller.uid,
           tenantId,
           role,
@@ -2579,7 +2730,7 @@ Analyst question: ${safeQuery}`;
         evaluation,
         canManageBilling,
         trialAvailable: !context.billing.trialUsed && !hasActivePaid && !hasActiveTrial && context.effectivePlan === 'foundation',
-        trialDays: 14,
+        trialDays: BILLING_CATALOG.professional.trialDays,
         paystack: {
           configured: isPaystackConfigured(config),
           mode: config.mode,
@@ -2666,13 +2817,14 @@ Analyst question: ${safeQuery}`;
       const context = await getTenantBillingContext(parsed.data.tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found' });
       if (context.billing.trialUsed) {
-        return res.status(409).json({ error: 'The 14-day trial has already been used on this workspace.', code: 'trial_already_used' });
+        return res.status(409).json({ error: 'The trial has already been used on this workspace.', code: 'trial_already_used' });
       }
       if (context.effectivePlan !== 'foundation') {
         return res.status(409).json({ error: 'A paid plan or active trial already applies to this workspace.', code: 'subscription_active' });
       }
       const now = new Date();
-      const trialEndsAt = new Date(now.getTime() + 14 * 86_400_000).toISOString();
+      const trialDays = BILLING_CATALOG[parsed.data.plan].trialDays;
+      const trialEndsAt = new Date(now.getTime() + trialDays * 86_400_000).toISOString();
       await updateTenantBillingState(db, parsed.data.tenantId, {
         provider: 'trial',
         status: 'trialing',
@@ -2697,7 +2849,7 @@ Analyst question: ${safeQuery}`;
         type: 'subscription.trial_started',
         source: 'app',
         actorUid: caller.uid,
-        summary: `14-day trial started on ${BILLING_CATALOG[parsed.data.plan].name} (${parsed.data.interval}).`,
+        summary: `${trialDays}-day trial started on ${BILLING_CATALOG[parsed.data.plan].name} (${parsed.data.interval}).`,
         data: { plan: parsed.data.plan, interval: parsed.data.interval, trialEndsAt, from: context.storedPlan },
       });
       if (context.storedPlan !== parsed.data.plan) {

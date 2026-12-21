@@ -89,6 +89,8 @@ const isCloudTenantId = (tenantId: string): boolean =>
   !tenantId.startsWith('wiz-');
 
 import { computeBlastRadius } from '../engine/graph';
+import { getPlanEntitlements } from '../engine/plans';
+import { reportBillingUsage } from '../firebase/billingApi';
 import {
   buildPathSpecYamlFromTemplate,
   slugifyOrganization,
@@ -1284,8 +1286,22 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       ) {
         showToast(
           'error',
-          'Plan upgrades are provisioned by AI AZIMARA platform admins. Contact us to change this workspace tier.',
+          'Plan changes are managed from Billing & Plan with Paystack.',
         );
+        return;
+      }
+      const planEntitlements = getPlanEntitlements(activeTenant.plan);
+      if (
+        updates.retentionDays !== undefined &&
+        updates.retentionDays > planEntitlements.maxRetentionDays
+      ) {
+        const msg = `${planEntitlements.label} allows evidence retention up to ${planEntitlements.maxRetentionDays} days.`;
+        showToast('error', msg);
+        return;
+      }
+      if (updates.aiEnabled === true && !planEntitlements.aiAnalyst) {
+        const msg = `AI Security Analyst is available on Professional and Enterprise plans. This workspace is on ${planEntitlements.label}.`;
+        showToast('error', msg);
         return;
       }
       setTenants((prev) =>
@@ -1497,6 +1513,13 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         return { ok: false, message: invalid };
       }
       const parsedRule = validation.rule;
+      const ruleLimit = getPlanEntitlements(activeTenant.plan).maxPathSpecRules;
+      const isExistingRule = rules.some((r) => r.id === parsedRule.id);
+      if (!isExistingRule && rules.length >= ruleLimit) {
+        const msg = `${getPlanEntitlements(activeTenant.plan).label} allows ${ruleLimit} PathSpec invariants. Upgrade to add more.`;
+        showToast('error', msg);
+        return { ok: false, message: msg };
+      }
       const evalRes = evaluatePathSpecRule(parsedRule, nodes, edges, {
         mitigatedEdgeIds,
       });
@@ -1550,6 +1573,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       mitigatedEdgeIds,
       user,
       activeTenant.id,
+      activeTenant.plan,
+      rules,
       appendLocalAuditAndEvidence,
       showToast,
     ],
@@ -1986,6 +2011,10 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         importControllerRef.current?.abort();
         const controller = new AbortController();
         importControllerRef.current = controller;
+        const payload =
+          bundle && typeof bundle === 'object' && !Array.isArray(bundle)
+            ? { ...(bundle as Record<string, unknown>), tenantId: isCloudTenantId(activeTenant.id) ? activeTenant.id : undefined }
+            : bundle;
         const resp = await fetch('/api/v1/integrations/import', {
           signal: controller.signal,
           method: 'POST',
@@ -1993,7 +2022,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
             'Content-Type': 'application/json',
             ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
-          body: JSON.stringify(bundle),
+          body: JSON.stringify(payload),
         });
         const data = await resp.json();
         if (!mountedRef.current) {
@@ -2013,12 +2042,24 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
           ...nodes,
           ...(data.nodes as GraphNode[]).filter((n) => !existingNodeIds.has(n.id)),
         ];
+        const importEntitlements = getPlanEntitlements(activeTenant.plan);
+        if (nextNodes.length > importEntitlements.maxIdentities) {
+          const limitMsg = `${importEntitlements.label} allows up to ${importEntitlements.maxIdentities.toLocaleString()} identities & resources. This import would bring the workspace to ${nextNodes.length.toLocaleString()}.`;
+          showToast('error', limitMsg);
+          return { ok: false, message: limitMsg };
+        }
         const nextEdges = [
           ...edges,
           ...(data.edges as GraphEdge[]).filter((e) => !existingEdgeIds.has(e.id)),
         ];
         setNodes(nextNodes);
         setEdges(nextEdges);
+        if (user && isCloudTenantId(activeTenant.id)) {
+          void reportBillingUsage(activeTenant.id, {
+            identities: nextNodes.length,
+            rules: rules.length,
+          }).catch(() => undefined);
+        }
 
         // Immediately re-evaluate enabled PathSpec invariants against the
         // projected graph so imported exposure is never invisible to assurance.
@@ -2058,7 +2099,19 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         return { ok: false, message: msg };
       }
     },
-    [hasPermission, activeOperator.role, user, nodes, edges, rules, mitigatedEdgeIds, appendLocalAuditAndEvidence, showToast],
+    [
+      hasPermission,
+      activeOperator.role,
+      user,
+      nodes,
+      edges,
+      rules,
+      mitigatedEdgeIds,
+      activeTenant.id,
+      activeTenant.plan,
+      appendLocalAuditAndEvidence,
+      showToast,
+    ],
   );
 
   const toggleConnectorSync = useCallback(
@@ -2117,7 +2170,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
             created = await createCustomTenant(
               user,
               config.organizationName.trim(),
-              config.plan,
+              'foundation',
             );
           } catch (err) {
             const msg = friendlyErrorMessage(err, 'Workspace provisioning could not complete.');
@@ -2133,10 +2186,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
           setActiveTenantId(created.id);
           applyTenantSlice(null);
           createdNewTenant = true;
+          const createdEntitlements = getPlanEntitlements(created.plan);
           try {
             await updateTenantSettingsInCloud(created.id, {
-              retentionDays: config.retentionDays,
-              aiEnabled: config.aiEnabled,
+              retentionDays: Math.min(config.retentionDays, createdEntitlements.maxRetentionDays),
+              aiEnabled: config.aiEnabled && createdEntitlements.aiAnalyst,
             });
           } catch (err) {
             const msg = friendlyErrorMessage(err, 'Workspace settings could not be saved to the cloud.');
@@ -2144,14 +2198,15 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
             return { ok: false, message: msg };
           }
         } else {
+          const localEntitlements = getPlanEntitlements(config.plan);
           const localTenant: TenantWorkspace = {
             id: `wiz-${config.organizationSlug}-${Date.now().toString(36)}`,
             name: config.organizationName.trim(),
             slug: config.organizationSlug.trim(),
             plan: config.plan,
             isDemo: true,
-            retentionDays: config.retentionDays,
-            aiEnabled: config.aiEnabled,
+            retentionDays: Math.min(config.retentionDays, localEntitlements.maxRetentionDays),
+            aiEnabled: config.aiEnabled && localEntitlements.aiAnalyst,
             lastSyncAt: new Date().toISOString(),
             snapshotId: `snap-${Date.now().toString(36)}`,
           };
@@ -2161,6 +2216,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
           createdNewTenant = true;
         }
       } else {
+        const updateEntitlements = getPlanEntitlements(activeTenant.plan);
+        const boundedRetention = Math.min(config.retentionDays, updateEntitlements.maxRetentionDays);
         setTenants((prev) =>
           prev.map((t) =>
             t.id === activeTenant.id
@@ -2168,9 +2225,9 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
                   ...t,
                   name: config.organizationName.trim(),
                   slug: config.organizationSlug.trim(),
-                  plan: config.plan,
-                  retentionDays: config.retentionDays,
-                  aiEnabled: config.aiEnabled,
+                  plan: t.plan,
+                  retentionDays: boundedRetention,
+                  aiEnabled: config.aiEnabled && updateEntitlements.aiAnalyst,
                   lastSyncAt: new Date().toISOString(),
                 }
               : t,
@@ -2180,9 +2237,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
           try {
             await updateTenantSettingsInCloud(activeTenant.id, {
               name: config.organizationName.trim(),
-              plan: config.plan,
-              retentionDays: config.retentionDays,
-              aiEnabled: config.aiEnabled,
+              retentionDays: boundedRetention,
+              aiEnabled: config.aiEnabled && updateEntitlements.aiAnalyst,
             });
           } catch (err) {
             const msg = friendlyErrorMessage(err, 'Workspace settings could not be saved to the cloud.');

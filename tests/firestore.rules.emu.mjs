@@ -202,7 +202,7 @@ test('CISO cannot create an owner or revoke the existing owner', async () => {
   );
 });
 
-test('integration_admin cannot write PathSpec rules while member reads still work', async () => {
+test('PathSpec rules are server-written while member reads still work', async () => {
   const integration = authed('integration-1');
   await assertSucceeds(getDoc(doc(integration, 'tenants', TENANT, 'pathspecRules', 'rule-1')));
   await expectDenied(
@@ -224,6 +224,61 @@ test('integration_admin cannot write PathSpec rules while member reads still wor
       updatedAt: serverTimestamp(),
     }),
     'integration_admin pathspec create',
+  );
+  const owner = authed('owner-1');
+  await expectDenied(
+    setDoc(doc(owner, 'tenants', TENANT, 'pathspecRules', 'rule-3'), {
+      id: 'rule-3',
+      tenantId: TENANT,
+      name: 'Client rule',
+      yaml: 'id: rule-3\nname: Client rule\nsubject:\n  identity: a\ntarget:\n  resource: b\ncondition:\n  type: unreachable\n  maximum_hops: 4\n  environment: production\nverification:\n  require_evidence: true\n  include_indirect_access: true',
+      subjectId: 'a',
+      targetId: 'b',
+      maxHops: 4,
+      environment: 'production',
+      severity: 'high',
+      enabled: true,
+      version: 1,
+      lastOutcome: 'PENDING',
+      createdBy: 'owner-1',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    }),
+    'owner pathspec create (server-mediated API required)',
+  );
+});
+
+test('Foundation tenants cannot write simulations or exceed plan retention', async () => {
+  const owner = authed('owner-1');
+  await expectDenied(
+    setDoc(doc(owner, 'tenants', TENANT, 'simulations', 'sim-1'), {
+      id: 'sim-1',
+      tenantId: TENANT,
+      name: 'Blocked simulation',
+      compromisedId: 'nexus-reporting-agent',
+      scenarioType: 'ai_agent_compromised',
+      reachableCount: 2,
+      criticalCount: 1,
+      maxHops: 5,
+      mitigatedEdgeIds: [],
+      createdBy: 'owner-1',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    }),
+    'foundation simulation create',
+  );
+  await expectDenied(
+    updateDoc(doc(owner, 'tenants', TENANT), {
+      retentionDays: 730,
+      updatedAt: serverTimestamp(),
+    }),
+    'foundation retention above 365 days',
+  );
+  await assertSucceeds(
+    updateDoc(doc(owner, 'tenants', TENANT), {
+      retentionDays: 180,
+      updatedAt: serverTimestamp(),
+    }),
   );
 });
 

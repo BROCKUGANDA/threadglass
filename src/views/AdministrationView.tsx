@@ -58,7 +58,7 @@ export const AdministrationView: React.FC = () => {
 
   const [newOrgName, setNewOrgName] = useState('');
   const [newOrgPlan, setNewOrgPlan] =
-    useState<TenantWorkspace['plan']>('enterprise');
+    useState<TenantWorkspace['plan']>('foundation');
   const [creating, setCreating] = useState(false);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [signingBusy, setSigningBusy] = useState(false);
@@ -168,12 +168,14 @@ export const AdministrationView: React.FC = () => {
                 className="flex-1 min-w-[160px] px-3 py-2 rounded border border-[#293638] bg-[#0B1012] text-[#E9E7DF]"
               />
               <select
-                value={newOrgPlan}
+                value={user ? 'foundation' : newOrgPlan}
+                disabled={Boolean(user)}
+                title={user ? 'Cloud workspaces start on Foundation; upgrade from Billing & Plan.' : undefined}
                 onChange={(e) =>
                   setNewOrgPlan(e.target.value as TenantWorkspace['plan'])
                 }
                 aria-label="New organization plan"
-                className="px-2.5 py-2 rounded border border-[#293638] bg-[#0B1012] text-[#E9E7DF]"
+                className="px-2.5 py-2 rounded border border-[#293638] bg-[#0B1012] text-[#E9E7DF] disabled:opacity-60"
               >
                 <option value="foundation">Foundation</option>
                 <option value="professional">Professional</option>
@@ -197,6 +199,12 @@ export const AdministrationView: React.FC = () => {
                 )}
               </button>
             </div>
+            {user && (
+              <div className="text-[11px] text-[#A3B1AC]">
+                Cloud workspaces start on the Foundation plan. Professional and Enterprise upgrades are handled in
+                Billing &amp; Plan with Paystack.
+              </div>
+            )}
           </form>
         </div>
 
@@ -295,16 +303,22 @@ export const AdministrationView: React.FC = () => {
             </div>
             <button
               type="button"
-              disabled={settingsBusy || !canManageSettings}
-              title={!canManageSettings ? 'Requires Owner or CISO role' : undefined}
+              disabled={settingsBusy || !canManageSettings || !planEntitlements.aiAnalyst}
+              title={
+                !planEntitlements.aiAnalyst
+                  ? 'Available on Professional and Enterprise plans'
+                  : !canManageSettings
+                    ? 'Requires Owner or CISO role'
+                    : undefined
+              }
               onClick={() => handleToggleSetting({ aiEnabled: !activeTenant.aiEnabled })}
               className={`px-3 py-1.5 rounded font-mono text-[11px] font-semibold ${
-                activeTenant.aiEnabled
+                activeTenant.aiEnabled && planEntitlements.aiAnalyst
                   ? 'bg-[#BCE4D3] text-[#0B1012]'
                   : 'border border-[#293638] text-[#A3B1AC]'
               } disabled:opacity-40`}
             >
-              {activeTenant.aiEnabled ? 'ENABLED' : 'DISABLED'}
+              {planEntitlements.aiAnalyst ? (activeTenant.aiEnabled ? 'ENABLED' : 'DISABLED') : 'PRO+'}
             </button>
           </div>
 
@@ -313,7 +327,7 @@ export const AdministrationView: React.FC = () => {
               Evidence Retention Window
             </div>
             <select
-              value={activeTenant.retentionDays}
+              value={Math.min(activeTenant.retentionDays, planEntitlements.maxRetentionDays)}
               disabled={settingsBusy || !canManageSettings}
               title={!canManageSettings ? 'Requires Owner or CISO role' : undefined}
               onChange={(e) =>
@@ -325,7 +339,9 @@ export const AdministrationView: React.FC = () => {
               <option value={90}>90 Days</option>
               <option value={180}>180 Days</option>
               <option value={365}>365 Days (Recommended)</option>
-              <option value={730}>730 Days</option>
+              <option value={730} disabled={planEntitlements.maxRetentionDays < 730}>
+                730 Days {planEntitlements.maxRetentionDays < 730 ? '(Enterprise)' : ''}
+              </option>
             </select>
           </div>
 
@@ -337,7 +353,14 @@ export const AdministrationView: React.FC = () => {
             <div className="text-[11px] text-[#A3B1AC] leading-relaxed">
               {planEntitlements.maxIdentities.toLocaleString()} identities ·{' '}
               {planEntitlements.maxPathSpecRules} PathSpec rules · {planEntitlements.maxMembers} members ·{' '}
-              AI Analyst {planEntitlements.aiAnalyst ? 'enabled' : 'unavailable'}
+              {planEntitlements.maxTenants} workspace{planEntitlements.maxTenants === 1 ? '' : 's'} ·{' '}
+              {planEntitlements.maxRetentionDays}-day retention
+            </div>
+            <div className="text-[11px] text-[#A3B1AC] leading-relaxed">
+              AI Analyst {planEntitlements.aiAnalyst ? 'enabled' : 'unavailable'} · Counterfactual{' '}
+              {planEntitlements.counterfactualLab ? 'enabled' : 'unavailable'} · Remediation{' '}
+              {planEntitlements.remediationStudio ? 'enabled' : 'unavailable'} · Evidence Vault{' '}
+              {planEntitlements.evidenceVault ? 'enabled' : 'unavailable'}
             </div>
             <div className="text-[11px] text-[#A3B1AC]">
               {auditLogs.length} audit events recorded in active chain

@@ -44,8 +44,8 @@ Partnership, evaluation and commercial enquiries: https://aiazimara.com/contact/
 
 ## Plans and commercial billing
 
-- **Foundation** — $0. Up to 1,000 identities/resources, 25 PathSpec invariants, 5 members, 1 workspace. Visibility and inventory; AI Analyst unavailable.
-- **Professional** — $499/month or $4,990/year (14-day trial). Up to 5,000 identities/resources, 250 PathSpec invariants, 25 members, 3 workspaces; Counterfactual Exposure Lab and AI Security Analyst enabled.
-- **Enterprise** — $2,499/month or $24,990/year (14-day trial). Up to 50,000 identities/resources, 1,000 PathSpec invariants, 250 members, 25 workspaces; multi-workspace governance, RBAC separation of duties, retention controls and evidence vault.
+- **Foundation** — $0. Up to 1,000 identities/resources, 25 PathSpec invariants, 5 members, 1 workspace (365-day retention). Identity inventory, 2D Thread Map, exposure findings, core PathSpec testing, JSON snapshot ingestion and CSV/executive risk reports. AI Security Analyst, Counterfactual Exposure Lab, Remediation Studio and Evidence Vault are unavailable.
+- **Professional** — $499/month or $4,990/year (14-day trial). Up to 5,000 identities/resources, 250 PathSpec invariants, 25 members, 3 workspaces (365-day retention). Counterfactual Exposure Lab, Remediation Studio with CISO/Owner separation of duties, Evidence Vault (hash-chained audit trail), AI Security Analyst and MCP bridge analysis enabled.
+- **Enterprise** — $2,499/month or $24,990/year (14-day trial). Up to 50,000 identities/resources, 1,000 PathSpec invariants, 250 members, 25 workspaces. Everything in Professional plus extended evidence retention up to 730 days and priority commercial support and onboarding.
 
 Billing is owner-managed in the workspace Billing & Plan page: Paystack Checkout (card, bank transfer, USSD, mobile money), 14-day trial, plan upgrades/downgrades, renewal, cancel-at-period-end, resume, invoices and an immutable billing event ledger. Plan entitlements are enforced server-side. Payments, renewals, failures and disputes are verified through signed Paystack webhooks and transaction verification.

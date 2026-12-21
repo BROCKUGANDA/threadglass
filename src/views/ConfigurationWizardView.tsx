@@ -32,6 +32,11 @@ import {
   WizardConfigState,
 } from '../engine/wizard';
 import { TenantWorkspace } from '../engine/types';
+import {
+  PLAN_ENTITLEMENTS,
+  PLAN_ORDER,
+  formatPlanUsd,
+} from '../engine/plans';
 
 const WIZARD_STEPS = [
   {
@@ -99,6 +104,9 @@ export const ConfigurationWizardView: React.FC = () => {
   const step3Validation = useMemo(() => validateWizardStep(3, config, integrations), [config, integrations]);
   const step4Validation = useMemo(() => validateWizardStep(4, config, integrations), [config, integrations]);
 
+  const displayedPlan = user && config.mode === 'create' ? 'foundation' : config.plan;
+  const activePlanEntitlements = PLAN_ENTITLEMENTS[displayedPlan];
+  const planLocked = Boolean(user);
   const stepValidations: Record<number, ReturnType<typeof validateWizardStep>> = {
     1: step1Validation,
     2: step2Validation,
@@ -519,34 +527,25 @@ export const ConfigurationWizardView: React.FC = () => {
                     Security Assurance Plan Tier
                   </div>
                   <div className="grid sm:grid-cols-3 gap-3">
-                    {(
-                      [
-                        {
-                          id: 'foundation',
-                          label: 'Foundation',
-                          detail: 'Up to 10k identities · PathSpec CI CLI',
-                        },
-                        {
-                          id: 'professional',
-                          label: 'Professional',
-                          detail: '100k identities · Counterfactual Lab + SIEM',
-                        },
-                        {
-                          id: 'enterprise',
-                          label: 'Enterprise',
-                          detail: 'Unlimited AI agents · Separation of Duties + Gemini',
-                        },
-                      ] as Array<{ id: TenantWorkspace['plan']; label: string; detail: string }>
-                    ).map((tier) => {
-                      const active = config.plan === tier.id;
+                    {PLAN_ORDER.map((planId) => {
+                      const tier = PLAN_ENTITLEMENTS[planId];
+                      const active = displayedPlan === planId;
+                      const detail =
+                        planId === 'foundation'
+                          ? `Up to ${tier.maxIdentities.toLocaleString()} identities · ${tier.maxPathSpecRules} invariants · ${tier.maxTenants} workspace`
+                          : planId === 'professional'
+                            ? `Up to ${tier.maxIdentities.toLocaleString()} identities · Counterfactual Lab · AI Analyst`
+                            : `Up to ${tier.maxIdentities.toLocaleString()} identities · Counterfactual Lab · AI Analyst · ${tier.maxRetentionDays}-day retention`;
                       return (
                         <button
-                          key={tier.id}
+                          key={planId}
                           type="button"
+                          disabled={planLocked}
+                          title={planLocked ? 'Cloud plan changes are managed through Billing & Plan.' : undefined}
                           onClick={() =>
-                            setConfig((prev) => ({ ...prev, plan: tier.id }))
+                            setConfig((prev) => ({ ...prev, plan: planId }))
                           }
-                          className={`text-left rounded-xl border p-3.5 transition-all ${
+                          className={`text-left rounded-xl border p-3.5 transition-all disabled:cursor-not-allowed ${
                             active
                               ? 'border-[#22D3EE] bg-[#10242A]/90'
                               : 'border-[#293638] bg-[#0B1012]/60 hover:border-[#86C7CF]/50'
@@ -561,16 +560,22 @@ export const ConfigurationWizardView: React.FC = () => {
                             )}
                           </div>
                           <div className="mt-1 text-[11px] text-[#A3B1AC]">
-                            {tier.detail}
+                            {detail}
+                          </div>
+                          <div className="mt-1 text-[10px] font-mono text-[#86C7CF]">
+                            {tier.priceMonthlyCents === 0
+                              ? 'Free'
+                              : `${formatPlanUsd(tier.priceMonthlyCents)}/mo · ${tier.trialDays}-day trial`}
                           </div>
                         </button>
                       );
                     })}
                   </div>
-                  {config.mode === 'create' && user && (
+                  {user && (
                     <div className="text-[11px] text-[#A3B1AC] rounded-lg border border-[#293638] bg-[#0B1012]/60 p-3">
-                      New cloud workspaces start on the Foundation plan. Professional and Enterprise
-                      upgrades are provisioned by AI AZIMARA platform admins.
+                      {config.mode === 'create'
+                        ? 'New cloud workspaces start on the Foundation plan. Upgrade the workspace from Billing & Plan after provisioning.'
+                        : 'Cloud plan changes are managed from Billing & Plan; workspace settings below cannot alter the plan tier.'}
                     </div>
                   )}
                 </div>
@@ -765,6 +770,7 @@ export const ConfigurationWizardView: React.FC = () => {
                       label: 'Enforce Separation of Duties',
                       desc: 'Requires CISO/Owner peer sign-off before simulated changes apply.',
                       Icon: Lock,
+                      disabled: !activePlanEntitlements.remediationStudio,
                     },
                     {
                       key: 'autoFlagUnownedAgents' as const,
@@ -777,17 +783,20 @@ export const ConfigurationWizardView: React.FC = () => {
                       label: 'Enable AI Security Analyst',
                       desc: 'Allow read-only tool-grounded Gemini reasoning in this tenant.',
                       Icon: Sparkles,
+                      disabled: !activePlanEntitlements.aiAnalyst,
                     },
-                  ].map(({ key, label, desc, Icon }) => {
-                    const enabled = config[key];
+                  ].map(({ key, label, desc, Icon, disabled }) => {
+                    const enabled = config[key] && !disabled;
                     return (
                       <button
                         key={key}
                         type="button"
+                        disabled={disabled}
+                        title={disabled ? `Unavailable on the ${activePlanEntitlements.label} plan` : undefined}
                         onClick={() =>
                           setConfig((prev) => ({ ...prev, [key]: !prev[key] }))
                         }
-                        className={`text-left rounded-xl border p-4 transition-all ${
+                        className={`text-left rounded-xl border p-4 transition-all disabled:opacity-45 disabled:cursor-not-allowed ${
                           enabled
                             ? 'border-[#34D399]/60 bg-[#0D1E22]/85'
                             : 'border-[#293638] bg-[#0B1012]/60'
@@ -961,7 +970,7 @@ export const ConfigurationWizardView: React.FC = () => {
                         Domain: {config.primaryDomain}
                       </div>
                       <div className="font-mono text-[11px] text-[#E99A65] uppercase">
-                        {config.plan} · {config.region}
+                        {displayedPlan} · {config.region}
                       </div>
                     </div>
 

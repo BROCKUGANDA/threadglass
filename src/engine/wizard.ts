@@ -2,6 +2,7 @@ import {
   IntegrationConnector,
   TenantWorkspace,
 } from './types';
+import { getPlanEntitlements } from './plans';
 
 export type WizardMode = 'create' | 'update';
 export type DeploymentRegion = 'us-east-1' | 'eu-central-1' | 'ap-southeast-1';
@@ -243,9 +244,11 @@ export function validateStep3(state: WizardConfigState): StepValidationResult {
   const riskAlertThreshold = Number(state?.riskAlertThreshold);
   const retentionDays = Number(state?.retentionDays);
   const templateIds = state?.starterRuleTemplateIds ?? [];
+  const planEntitlements = getPlanEntitlements(state?.plan);
   const hopsValid = maxHopDepth >= 2 && maxHopDepth <= 8;
   const thresholdValid = riskAlertThreshold >= 40 && riskAlertThreshold <= 95;
-  const retentionValid = retentionDays >= 90 && retentionDays <= 730;
+  const retentionValid =
+    retentionDays >= 90 && retentionDays <= planEntitlements.maxRetentionDays;
   const templatesValid = templateIds.length >= 1;
 
   const fields: Record<string, FieldValidationResult> = {
@@ -283,7 +286,7 @@ export function validateStep3(state: WizardConfigState): StepValidationResult {
       : {
           valid: false,
           tone: 'error',
-          message: 'Evidence retention must be between 90 and 730 days.',
+          message: `Evidence retention on ${planEntitlements.label} must be between 90 and ${planEntitlements.maxRetentionDays} days.`,
         },
     starterRules: templatesValid
       ? {

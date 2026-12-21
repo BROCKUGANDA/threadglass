@@ -113,15 +113,15 @@ export async function loadUserTenants(_uid: string): Promise<TenantWorkspace[]> 
 
 export async function savePathSpecRuleToCloud(
   tenantId: string,
-  uid: string,
+  _uid: string,
   rule: PathSpecRule,
   lastOutcome: 'PASS' | 'FAIL' | 'INCONCLUSIVE' | 'ERROR' | 'PENDING',
 ): Promise<void> {
-  if (!db) return;
-  const path = `tenants/${tenantId}/pathspecRules/${rule.id}`;
-  try {
-    const ref = doc(db, 'tenants', tenantId, 'pathspecRules', rule.id);
-    const fields = {
+  await apiRequest('/api/v1/pathspec/rules', {
+    method: 'POST',
+    body: JSON.stringify({
+      tenantId,
+      id: rule.id,
       name: rule.name.slice(0, 140),
       yaml: rule.yaml.slice(0, 16000),
       subjectId: rule.subject.identity.slice(0, 128),
@@ -132,24 +132,8 @@ export async function savePathSpecRuleToCloud(
       enabled: rule.enabled,
       version: rule.version,
       lastOutcome,
-      updatedAt: serverTimestamp(),
-    };
-    const existing = await getDoc(ref);
-    if (existing.exists()) {
-      // Preserve immutable createdAt/createdBy/tenantId required by security rules.
-      await updateDoc(ref, fields);
-    } else {
-      await setDoc(ref, {
-        id: rule.id,
-        tenantId,
-        ...fields,
-        createdBy: uid,
-        createdAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+    }),
+  });
 }
 
 export async function saveSimulationToCloud(

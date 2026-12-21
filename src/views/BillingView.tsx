@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   CreditCard,
   ExternalLink,
+  GitBranch,
   Loader2,
   Lock,
   Receipt,
@@ -14,6 +15,7 @@ import {
   ShieldCheck,
   Sparkles,
   Wallet,
+  Wrench,
   XCircle,
   Zap,
 } from 'lucide-react';
@@ -229,6 +231,7 @@ export const BillingView: React.FC = () => {
   const effectivePlan: TenantPlan = summary?.plan ?? activeTenant.plan;
   const storedPlan: TenantPlan = summary?.storedPlan ?? activeTenant.plan;
   const evaluation = summary?.evaluation ?? localEvaluation;
+  const planLimits = BILLING_CATALOG[effectivePlan].limits;
   const billing = summary?.billing;
   const status: BillingStatus = billing?.status ?? 'none';
   const statusTone = billingStatusTone(status);
@@ -237,7 +240,7 @@ export const BillingView: React.FC = () => {
   const paystackMode = summary?.paystack.mode ?? 'unconfigured';
   const paystackWebhookConfigured = summary?.paystack.webhookConfigured ?? false;
   const trialAvailable = Boolean(summary?.trialAvailable);
-  const trialDays = summary?.trialDays ?? 14;
+  const trialDays = summary?.trialDays ?? BILLING_CATALOG.professional.trialDays;
   const periodEndMs = billing?.currentPeriodEnd ? Date.parse(billing.currentPeriodEnd) : NaN;
   const activePaid =
     billing?.provider === 'paystack' &&
@@ -676,18 +679,50 @@ export const BillingView: React.FC = () => {
             })}
           </div>
 
-          <div className="rounded-lg border border-[#293638] bg-[#0B1012] p-3.5 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-xs text-[#E9E7DF] min-w-0">
-              <Sparkles className={`w-4 h-4 shrink-0 ${evaluation.aiAnalystAvailable ? 'text-[#E99A65]' : 'text-[#A3B1AC]'}`} />
-              <span className="truncate">AI Security Analyst</span>
-            </div>
-            <span
-              className={`text-[10px] font-mono uppercase px-2 py-1 rounded border shrink-0 ${
-                evaluation.aiAnalystAvailable ? STATUS_STYLES.success : STATUS_STYLES.neutral
-              }`}
-            >
-              {evaluation.aiAnalystAvailable ? 'Available' : 'Professional+'}
-            </span>
+          <div className="grid sm:grid-cols-2 gap-3">
+            {[
+              {
+                key: 'aiAnalyst',
+                label: 'AI Security Analyst',
+                Icon: Sparkles,
+                available: evaluation.aiAnalystAvailable,
+              },
+              {
+                key: 'counterfactualLab',
+                label: 'Counterfactual Exposure Lab',
+                Icon: GitBranch,
+                available: planLimits.counterfactualLab,
+              },
+              {
+                key: 'remediationStudio',
+                label: 'Remediation Studio',
+                Icon: Wrench,
+                available: planLimits.remediationStudio,
+              },
+              {
+                key: 'evidenceVault',
+                label: 'Evidence Vault',
+                Icon: Lock,
+                available: planLimits.evidenceVault,
+              },
+            ].map(({ key, label, Icon, available }) => (
+              <div
+                key={key}
+                className="rounded-lg border border-[#293638] bg-[#0B1012] p-3.5 flex items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-2 text-xs text-[#E9E7DF] min-w-0">
+                  <Icon className={`w-4 h-4 shrink-0 ${available ? 'text-[#E99A65]' : 'text-[#A3B1AC]'}`} />
+                  <span className="truncate">{label}</span>
+                </div>
+                <span
+                  className={`text-[10px] font-mono uppercase px-2 py-1 rounded border shrink-0 ${
+                    available ? STATUS_STYLES.success : STATUS_STYLES.neutral
+                  }`}
+                >
+                  {available ? 'Available' : 'Professional+'}
+                </span>
+              </div>
+            ))}
           </div>
         </div>
       </div>

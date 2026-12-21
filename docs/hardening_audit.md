@@ -161,3 +161,12 @@ After the initial hardening pass, the remaining audit backlog was addressed:
 - Billing API: `GET /billing/plans`, `GET /billing/summary`, `POST /billing/usage`, `POST /billing/trial`, `POST /billing/checkout`, `POST /billing/verify`, `POST /billing/subscription/change|cancel|resume`, `GET /billing/invoices`, `GET /billing/events`, `POST /billing/webhook` (raw HMAC-SHA512), plus admin plan override.
 - Frontend: Billing & Plan UI now speaks Paystack with currency selector, trial/pay actions, renewal/upgrade, cancellation/resume, invoices and billing event ledger. Stripe references were removed from the codebase, env template, README and llms.txt.
 - Deployed live on Render `threadglass` with Paystack keys; `PAYSTACK_SECRET_KEY`, `PAYSTACK_PUBLIC_KEY`, `PAYSTACK_WEBHOOK_SECRET` configured in Render env.
+
+---
+
+## Plan entitlement alignment (2026-12-22)
+
+- `src/engine/plans.ts` is now the single source of truth for plan pricing, quotas, retention caps and feature gates; `src/engine/billing.ts` derives `BILLING_CATALOG` from it.
+- Landing pricing cards, Setup Wizard tier cards, Administration plan summary, Billing usage/feature cards and `llms.txt` / JSON-LD now show the same limits and capabilities.
+- Foundation is visibility/core PathSpec only: Counterfactual Exposure Lab, Remediation Studio, Evidence Vault and AI Security Analyst are Professional+; retention is capped at 365 days on Foundation/Professional and 730 days on Enterprise.
+- Enforcement: server-mediated PathSpec rule save counts invariants; import API and client check identity caps; invites and invite acceptance check member caps; new workspaces inherit the owner's highest effective plan when within its workspace cap; Firestore rules gate simulation/remediation writes to Professional+ and cap retention days.

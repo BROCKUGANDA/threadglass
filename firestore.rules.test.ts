@@ -47,6 +47,14 @@ test('Firestore rules block CISO owner creation and owner revocation', () => {
   );
 });
 
+test('Firestore rules enforce plan-gated writes and server-mediated PathSpec authoring', () => {
+  assert.match(rules, /function isProfessionalOrHigher\(tenantId\)/);
+  assert.match(rules, /match \/pathspecRules\/\{ruleId\}[\s\S]*allow create, update, delete: if false;/);
+  assert.match(rules, /match \/simulations\/\{simId\}[\s\S]*isProfessionalOrHigher\(tenantId\)/);
+  assert.match(rules, /match \/remediations\/\{remId\}[\s\S]*isProfessionalOrHigher\(tenantId\)/);
+  assert.match(rules, /maxRetentionDaysForPlan\(data\.plan\)/);
+});
+
 test('Firestore rules allow remediation apply/verify/rollback transitions', () => {
   assert.match(rules, /existing\(\)\.status == 'approved'[\s\S]*incoming\(\)\.status in \['applied_sim', 'verified'\]/);
   assert.match(rules, /existing\(\)\.status in \['applied_sim', 'verified'\] &&[\s\S]*incoming\(\)\.status == 'rolled_back'/);

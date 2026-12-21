@@ -55,6 +55,18 @@ service cloud.firestore {
       return isTenantMember(tenantId) && (tenantRole(tenantId) in ['owner', 'ciso', 'analyst', 'engineer']);
     }
 
+    function tenantPlan(tenantId) {
+      return get(/databases/$(database)/documents/tenants/$(tenantId)).data.plan;
+    }
+
+    function isProfessionalOrHigher(tenantId) {
+      return tenantPlan(tenantId) in ['professional', 'enterprise'];
+    }
+
+    function maxRetentionDaysForPlan(plan) {
+      return plan == 'enterprise' ? 730 : 365;
+    }
+
     // --- Validation Blueprints ---
     function isValidUserPublic(data) {
       return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt']) &&
@@ -83,7 +95,7 @@ service cloud.firestore {
         isValidId(data.ownerId) &&
         data.plan in ['foundation', 'professional', 'enterprise'] &&
         data.isDemo is bool &&
-        data.retentionDays is int && data.retentionDays >= 7 && data.retentionDays <= 3650 &&
+        data.retentionDays is int && data.retentionDays >= 7 && data.retentionDays <= maxRetentionDaysForPlan(data.plan) &&
         data.aiEnabled is bool &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -256,35 +268,22 @@ service cloud.firestore {
       match /pathspecRules/{ruleId} {
         allow get: if isValidId(tenantId) && isValidId(ruleId) && (isTenantMember(tenantId) || isAdmin());
         allow list: if isValidId(tenantId) && (resource.data.tenantId == tenantId && (isTenantMember(tenantId) || isAdmin()));
-        allow create: if isValidId(tenantId) && isValidId(ruleId) && isVerified() && (isTenantEditor(tenantId) || isAdmin()) &&
-          isValidPathSpecRule(incoming()) &&
-          incoming().id == ruleId &&
-          incoming().tenantId == tenantId &&
-          incoming().createdBy == request.auth.uid &&
-          incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time;
-        allow update: if isValidId(tenantId) && isValidId(ruleId) && isVerified() && (isTenantEditor(tenantId) || isAdmin()) &&
-          isValidPathSpecRule(incoming()) &&
-          incoming().id == existing().id &&
-          incoming().tenantId == existing().tenantId &&
-          incoming().createdBy == existing().createdBy &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'yaml', 'subjectId', 'targetId', 'maxHops', 'environment', 'severity', 'enabled', 'version', 'lastOutcome', 'updatedAt']);
-        allow delete: if false;
+        // PathSpec authoring is server-mediated (/api/v1/pathspec/rules) so the
+        // per-plan invariant limit and role checks are enforced centrally.
+        allow create, update, delete: if false;
       }
 
       match /simulations/{simId} {
         allow get: if isValidId(tenantId) && isValidId(simId) && (isTenantMember(tenantId) || isAdmin());
         allow list: if isValidId(tenantId) && (resource.data.tenantId == tenantId && (isTenantMember(tenantId) || isAdmin()));
-        allow create: if isValidId(tenantId) && isValidId(simId) && isVerified() && (isTenantEditor(tenantId) || isAdmin()) &&
+        allow create: if isValidId(tenantId) && isValidId(simId) && isVerified() && isProfessionalOrHigher(tenantId) && (isTenantEditor(tenantId) || isAdmin()) &&
           isValidSimulation(incoming()) &&
           incoming().id == simId &&
           incoming().tenantId == tenantId &&
           incoming().createdBy == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time;
-        allow update: if isValidId(tenantId) && isValidId(simId) && isVerified() && (isTenantEditor(tenantId) || isAdmin()) &&
+        allow update: if isValidId(tenantId) && isValidId(simId) && isVerified() && isProfessionalOrHigher(tenantId) && (isTenantEditor(tenantId) || isAdmin()) &&
           isValidSimulation(incoming()) &&
           incoming().id == existing().id &&
           incoming().tenantId == existing().tenantId &&
@@ -298,7 +297,7 @@ service cloud.firestore {
       match /remediations/{remId} {
         allow get: if isValidId(tenantId) && isValidId(remId) && (isTenantMember(tenantId) || isAdmin());
         allow list: if isValidId(tenantId) && (resource.data.tenantId == tenantId && (isTenantMember(tenantId) || isAdmin()));
-        allow create: if isValidId(tenantId) && isValidId(remId) && isVerified() && (isTenantEditor(tenantId) || isAdmin()) &&
+        allow create: if isValidId(tenantId) && isValidId(remId) && isVerified() && isProfessionalOrHigher(tenantId) && (isTenantEditor(tenantId) || isAdmin()) &&
           isValidRemediation(incoming()) &&
           incoming().id == remId &&
           incoming().tenantId == tenantId &&
@@ -306,7 +305,7 @@ service cloud.firestore {
           incoming().status in ['proposed', 'simulated'] &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time;
-        allow update: if isValidId(tenantId) && isValidId(remId) && isVerified() && (isTenantEditor(tenantId) || isAdmin()) &&
+        allow update: if isValidId(tenantId) && isValidId(remId) && isVerified() && isProfessionalOrHigher(tenantId) && (isTenantEditor(tenantId) || isAdmin()) &&
           isValidRemediation(incoming()) &&
           incoming().id == existing().id &&
           incoming().tenantId == existing().tenantId &&

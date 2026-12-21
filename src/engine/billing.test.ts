@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { PLAN_ENTITLEMENTS } from './plans';
 import {
   BILLING_CATALOG,
   BILLING_PLAN_ORDER,
@@ -25,6 +26,19 @@ import {
 test('billing catalog exposes paid prices, currencies, and annual savings', () => {
   assert.deepEqual(BILLING_PLAN_ORDER, ['foundation', 'professional', 'enterprise']);
   assert.equal(BILLING_CATALOG.foundation.paid, false);
+  for (const plan of BILLING_PLAN_ORDER) {
+    const entitlements = PLAN_ENTITLEMENTS[plan];
+    assert.equal(BILLING_CATALOG[plan].prices.month, entitlements.priceMonthlyCents);
+    assert.equal(BILLING_CATALOG[plan].prices.year, entitlements.priceAnnualCents);
+    assert.equal(BILLING_CATALOG[plan].limits.identities, entitlements.maxIdentities);
+    assert.equal(BILLING_CATALOG[plan].limits.rules, entitlements.maxPathSpecRules);
+    assert.equal(BILLING_CATALOG[plan].limits.members, entitlements.maxMembers);
+    assert.equal(BILLING_CATALOG[plan].limits.tenants, entitlements.maxTenants);
+    assert.equal(BILLING_CATALOG[plan].limits.counterfactualLab, entitlements.counterfactualLab);
+    assert.equal(BILLING_CATALOG[plan].limits.remediationStudio, entitlements.remediationStudio);
+    assert.equal(BILLING_CATALOG[plan].limits.evidenceVault, entitlements.evidenceVault);
+    assert.equal(BILLING_CATALOG[plan].limits.retentionDays, entitlements.maxRetentionDays);
+  }
   assert.equal(getPlanPrice('foundation', 'month'), null);
   const proMonthly = getPlanPrice('professional', 'month');
   assert.equal(proMonthly?.amountCents, 49900);

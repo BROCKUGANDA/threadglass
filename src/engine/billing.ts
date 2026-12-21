@@ -1,4 +1,4 @@
-import { PLAN_ENTITLEMENTS, type TenantPlan } from './plans';
+import { PLAN_ENTITLEMENTS, PLAN_ORDER, type TenantPlan } from './plans';
 
 export type BillingInterval = 'month' | 'year';
 
@@ -87,96 +87,48 @@ export interface BillingPlanDefinition {
     members: number;
     tenants: number;
     aiAnalyst: boolean;
+    counterfactualLab: boolean;
+    remediationStudio: boolean;
+    evidenceVault: boolean;
+    retentionDays: number;
   };
 }
 
-const PLAN_PRICES: Record<TenantPlan, Record<BillingInterval, number>> = {
-  foundation: { month: 0, year: 0 },
-  professional: { month: 49900, year: 499000 },
-  enterprise: { month: 249900, year: 2499000 },
-};
+export const BILLING_PLAN_ORDER: TenantPlan[] = [...PLAN_ORDER];
 
-export const BILLING_PLAN_ORDER: TenantPlan[] = ['foundation', 'professional', 'enterprise'];
+function planDefinition(plan: TenantPlan): BillingPlanDefinition {
+  const entitlements = PLAN_ENTITLEMENTS[plan];
+  return {
+    plan,
+    name: entitlements.label,
+    badge: entitlements.badge,
+    description: entitlements.description,
+    paid: entitlements.priceMonthlyCents > 0,
+    contactSales: false,
+    trialDays: entitlements.trialDays,
+    prices: {
+      month: entitlements.priceMonthlyCents,
+      year: entitlements.priceAnnualCents,
+    },
+    features: entitlements.features,
+    limits: {
+      identities: entitlements.maxIdentities,
+      rules: entitlements.maxPathSpecRules,
+      members: entitlements.maxMembers,
+      tenants: entitlements.maxTenants,
+      aiAnalyst: entitlements.aiAnalyst,
+      counterfactualLab: entitlements.counterfactualLab,
+      remediationStudio: entitlements.remediationStudio,
+      evidenceVault: entitlements.evidenceVault,
+      retentionDays: entitlements.maxRetentionDays,
+    },
+  };
+}
 
 export const BILLING_CATALOG: Record<TenantPlan, BillingPlanDefinition> = {
-  foundation: {
-    plan: 'foundation',
-    name: 'Foundation',
-    badge: 'Visibility',
-    description:
-      'Identity universe inventory, 2D Thread Map, and transparent 8-factor path risk scoring.',
-    paid: false,
-    contactSales: false,
-    trialDays: 0,
-    prices: PLAN_PRICES.foundation,
-    features: [
-      'Up to 1,000 identities & resources',
-      '25 PathSpec invariants',
-      '5 workspace members',
-      'JSON snapshot ingestion adapter',
-      'CSV & executive risk reporting',
-    ],
-    limits: {
-      identities: PLAN_ENTITLEMENTS.foundation.maxIdentities,
-      rules: PLAN_ENTITLEMENTS.foundation.maxPathSpecRules,
-      members: PLAN_ENTITLEMENTS.foundation.maxMembers,
-      tenants: PLAN_ENTITLEMENTS.foundation.maxTenants,
-      aiAnalyst: PLAN_ENTITLEMENTS.foundation.aiAnalyst,
-    },
-  },
-  professional: {
-    plan: 'professional',
-    name: 'Professional',
-    badge: 'Simulation & PathSpec',
-    description:
-      'Counterfactual Exposure Lab, PathSpec YAML tests, CI/CD JSON output, and AI Security Analyst.',
-    paid: true,
-    contactSales: false,
-    trialDays: 14,
-    prices: PLAN_PRICES.professional,
-    features: [
-      'Up to 5,000 identities & resources',
-      '250 PathSpec invariants',
-      '25 workspace members · 3 workspaces',
-      'Counterfactual hop-by-hop playback',
-      'AI Security Analyst with Gemini reasoning',
-      'AI Agent & MCP bridge path analysis',
-    ],
-    limits: {
-      identities: PLAN_ENTITLEMENTS.professional.maxIdentities,
-      rules: PLAN_ENTITLEMENTS.professional.maxPathSpecRules,
-      members: PLAN_ENTITLEMENTS.professional.maxMembers,
-      tenants: PLAN_ENTITLEMENTS.professional.maxTenants,
-      aiAnalyst: PLAN_ENTITLEMENTS.professional.aiAnalyst,
-    },
-  },
-  enterprise: {
-    plan: 'enterprise',
-    name: 'Enterprise',
-    badge: 'Governance & Assurance',
-    description:
-      'Multi-workspace isolation, RBAC separation of duties, retention controls, and hash-chained evidence vault.',
-    paid: true,
-    contactSales: false,
-    trialDays: 14,
-    prices: PLAN_PRICES.enterprise,
-    features: [
-      'Up to 50,000 identities & resources',
-      '1,000 PathSpec invariants',
-      '250 workspace members · 25 workspaces',
-      'Multi-workspace isolation & retention controls',
-      'CISO/Owner separation-of-duties approval',
-      'Tamper-evident evidence & audit exports',
-      'Priority commercial support & onboarding',
-    ],
-    limits: {
-      identities: PLAN_ENTITLEMENTS.enterprise.maxIdentities,
-      rules: PLAN_ENTITLEMENTS.enterprise.maxPathSpecRules,
-      members: PLAN_ENTITLEMENTS.enterprise.maxMembers,
-      tenants: PLAN_ENTITLEMENTS.enterprise.maxTenants,
-      aiAnalyst: PLAN_ENTITLEMENTS.enterprise.aiAnalyst,
-    },
-  },
+  foundation: planDefinition('foundation'),
+  professional: planDefinition('professional'),
+  enterprise: planDefinition('enterprise'),
 };
 
 export const DEFAULT_TENANT_BILLING_STATE: TenantBillingState = {

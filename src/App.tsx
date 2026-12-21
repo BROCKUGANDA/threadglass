@@ -37,6 +37,8 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { LandingPage } from './components/LandingPage';
 import { ThreadglassLogo } from './components/ThreadglassLogo';
 import { AiAnalystPanel } from './components/AiAnalystPanel';
+import { PlanFeatureGate } from './components/PlanFeatureGate';
+import { getPlanEntitlements } from './engine/plans';
 import { OnboardingTourOverlay } from './components/OnboardingTourOverlay';
 import { CommandOverviewView } from './views/CommandOverviewView';
 import { OnboardingHubView } from './views/OnboardingHubView';
@@ -315,6 +317,25 @@ const WorkspaceShell: React.FC = () => {
 
   const currentNav = NAV_ITEMS.find((n) => n.id === activePage) ?? NAV_ITEMS[0];
   const accentStyle = ACCENT_STYLES[workspaceThemeAccent];
+
+  const planEntitlements = getPlanEntitlements(activeTenant.plan);
+  const gatedFeature =
+    activePage === 'counterfactual'
+      ? 'counterfactualLab'
+      : activePage === 'remediation'
+        ? 'remediationStudio'
+        : activePage === 'evidence'
+          ? 'evidenceVault'
+          : null;
+  if (gatedFeature && !planEntitlements[gatedFeature]) {
+    return (
+      <PlanFeatureGate
+        feature={gatedFeature}
+        plan={activeTenant.plan}
+        onUpgrade={() => navigate('billing')}
+      />
+    );
+  }
 
   const renderPage = () => {
     switch (activePage) {

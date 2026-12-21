@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { NORTHSTAR_WORKSPACE } from '../engine/seed';
+import { getPlanEntitlements } from '../engine/plans';
 
 interface AnalystOutput {
   summary: string;
@@ -113,6 +114,9 @@ export const AiAnalystPanel: React.FC = () => {
   }, [analystOpen]);
 
   if (!analystOpen) return null;
+
+  const planEntitlements = getPlanEntitlements(activeTenant.plan);
+  const analystAvailable = planEntitlements.aiAnalyst && activeTenant.aiEnabled;
 
   const submitQuery = async (textOverride?: string) => {
     const finalQuery = (textOverride ?? queryInput).trim();
@@ -258,7 +262,7 @@ export const AiAnalystPanel: React.FC = () => {
               </div>
               <button
                 type="submit"
-                disabled={loading || !activeTenant.aiEnabled}
+                disabled={loading || !analystAvailable}
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-[#E99A65] text-[#0B1012] text-xs font-semibold hover:bg-[#e58a4d] disabled:opacity-45"
               >
                 {loading ? (
@@ -286,7 +290,7 @@ export const AiAnalystPanel: React.FC = () => {
                 <button
                   key={p}
                   type="button"
-                  disabled={loading || !activeTenant.aiEnabled}
+                  disabled={loading || !analystAvailable}
                   onClick={() => {
                     setQueryInput(p);
                     submitQuery(p);
@@ -299,9 +303,11 @@ export const AiAnalystPanel: React.FC = () => {
             </div>
           </div>
 
-          {!activeTenant.aiEnabled && (
+          {!analystAvailable && (
             <div className="rounded-lg border border-[#E8BF73]/60 bg-[#0B1012] p-3 text-xs text-[#E8BF73]">
-              AI Security Analyst is disabled by workspace administrator policy in Administration settings.
+              {!planEntitlements.aiAnalyst
+                ? `AI Security Analyst requires the Professional or Enterprise plan. This workspace is on ${planEntitlements.label}.`
+                : 'AI Security Analyst is disabled by workspace administrator policy in Administration settings.'}
             </div>
           )}
 

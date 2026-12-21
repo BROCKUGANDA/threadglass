@@ -25,6 +25,11 @@ import {
   SEED_PATHSPEC_RULES,
 } from '../engine/seed';
 import { evaluatePathSpecRule } from '../engine/pathspec';
+import {
+  PLAN_ENTITLEMENTS,
+  PLAN_ORDER,
+  formatPlanUsd,
+} from '../engine/plans';
 
 export const LandingPage: React.FC = () => {
   const { enterWorkspace, handleSignIn, user } = useWorkspace();
@@ -488,48 +493,21 @@ verification:
           </div>
 
           <div className="grid md:grid-cols-3 gap-5">
-            {[
-              {
-                name: 'Foundation',
-                badge: 'Visibility',
-                price: '$0',
-                priceNote: 'Free · visibility & inventory',
-                desc: 'Identity universe inventory, 2D Thread Map, and transparent 8-factor path risk scoring.',
-                items: [
-                  'Up to 1,000 identities & resources',
-                  '25 PathSpec invariants · 5 members',
-                  'JSON snapshot ingestion adapter',
-                  'CSV & Executive risk reporting',
-                ],
-              },
-              {
-                name: 'Professional',
-                badge: 'Simulation & PathSpec',
-                price: '$499',
-                priceNote: '/mo · $4,990/yr · 14-day trial',
-                desc: 'Counterfactual Exposure Lab, PathSpec YAML tests, CI/CD JSON output, and AI Security Analyst.',
-                items: [
-                  'Up to 5,000 identities & 250 PathSpec invariants',
-                  'Counterfactual hop-by-hop playback',
-                  'AI Security Analyst & MCP bridge analysis',
-                  '3 workspaces · 25 members',
-                ],
-                featured: true,
-              },
-              {
-                name: 'Enterprise',
-                badge: 'Governance & Assurance',
-                price: '$2,499',
-                priceNote: '/mo · $24,990/yr · 14-day trial',
-                desc: 'Multi-workspace isolation, RBAC separation of duties, retention controls, and hash-chained vault.',
-                items: [
-                  'Up to 50,000 identities & 1,000 invariants',
-                  '25 workspaces · 250 members',
-                  'CISO/Owner approval enforcement',
-                  'Tamper-evident evidence & audit exports',
-                ],
-              },
-            ].map((tier) => (
+            {PLAN_ORDER.map((plan) => {
+              const entitlements = PLAN_ENTITLEMENTS[plan];
+              const tier = {
+                name: entitlements.label,
+                badge: entitlements.badge,
+                price: formatPlanUsd(entitlements.priceMonthlyCents),
+                priceNote:
+                  entitlements.priceMonthlyCents === 0
+                    ? 'Free · visibility & inventory'
+                    : `/mo · ${formatPlanUsd(entitlements.priceAnnualCents)}/yr · ${entitlements.trialDays}-day trial`,
+                desc: entitlements.description,
+                items: entitlements.features,
+                featured: plan === 'professional',
+              };
+              return (
               <div
                 key={tier.name}
                 className={`rounded-xl border p-6 space-y-4 ${
@@ -560,7 +538,8 @@ verification:
                   ))}
                 </ul>
               </div>
-            ))}
+              );
+            })}
           </div>
 
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 rounded-xl border border-[#293638] bg-[#11191B] p-5">

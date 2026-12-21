@@ -85,7 +85,24 @@ Exit codes: `0` (all pass), `1` (rule failure or inconclusive evidence), `2` (va
 
 ## Commercial billing
 
-THREADGLASS enforces plan entitlements server-side (Foundation / Professional / Enterprise) and exposes owner-only billing flows:
+THREADGLASS uses `src/engine/plans.ts` as the single source of truth for plan pricing, quotas and feature gates. All surfaces (landing, Setup Wizard, Administration, Billing, API catalog, `llms.txt` and JSON-LD) derive from that catalog, and the limits/features are enforced in the UI, API and Firestore rules:
+
+| Entitlement | Foundation | Professional | Enterprise |
+| --- | --- | --- | --- |
+| Price | $0 | $499/mo · $4,990/yr | $2,499/mo · $24,990/yr |
+| Trial | — | 14 days | 14 days |
+| Identities & resources | 1,000 | 5,000 | 50,000 |
+| PathSpec invariants | 25 | 250 | 1,000 |
+| Workspaces | 1 | 3 | 25 |
+| Workspace members | 5 | 25 | 250 |
+| Evidence retention | 365 days | 365 days | up to 730 days |
+| Counterfactual Exposure Lab | — | ✓ | ✓ |
+| Remediation Studio (CISO/Owner SoD) | — | ✓ | ✓ |
+| Evidence Vault | — | ✓ | ✓ |
+| AI Security Analyst | — | ✓ | ✓ |
+| Multi-workspace cloud | — | 3 workspaces | 25 workspaces |
+
+THREADGLASS enforces plan entitlements server-side and exposes owner-only billing flows:
 
 - `GET /api/v1/billing/plans` — public catalog with monthly/annual quotes.
 - `GET /api/v1/billing/summary?tenantId=...` — effective plan, entitlements, usage evaluation, payment method, invoices and billing events.
@@ -94,6 +111,9 @@ THREADGLASS enforces plan entitlements server-side (Foundation / Professional / 
 - `POST /api/v1/billing/trial` — start a one-time 14-day Professional/Enterprise trial (expires back to Foundation).
 - `POST /api/v1/billing/subscription/change|cancel|resume` — plan changes, period-end or immediate cancellation, and renewal resume.
 - `POST /api/v1/billing/usage` — client usage metering with warning/exceeded event transitions.
+- `POST /api/v1/pathspec/rules` — server-mediated PathSpec rule save enforcing the plan's invariant limit, immutable authorship fields and editor roles (clients cannot write `pathspecRules` directly).
+- `POST /api/v1/integrations/import` — verified tenant imports enforce the plan identity cap against stored usage (`tenantId` required for cloud imports).
+- Firestore rules restrict simulation/remediation writes to Professional+ workspaces and reject retention windows above the plan maximum.
 - `POST /api/v1/billing/webhook` — HMAC-SHA512-verified Paystack webhook with event idempotency (`paystackEvents`) handling `charge.success`, `charge.failed`, `subscription.create/not_renew/enable/disable`, `invoice.create/update/payment_failed`, refunds and disputes.
 - `POST /api/v1/tenants/:tenantId/plan` — platform-admin plan override (comp/manual provisioning).
 
