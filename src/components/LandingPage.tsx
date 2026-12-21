@@ -492,9 +492,12 @@ verification:
               {
                 name: 'Foundation',
                 badge: 'Visibility',
+                price: '$0',
+                priceNote: 'Free · visibility & inventory',
                 desc: 'Identity universe inventory, 2D Thread Map, and transparent 8-factor path risk scoring.',
                 items: [
                   'Up to 1,000 identities & resources',
+                  '25 PathSpec invariants · 5 members',
                   'JSON snapshot ingestion adapter',
                   'CSV & Executive risk reporting',
                 ],
@@ -502,20 +505,26 @@ verification:
               {
                 name: 'Professional',
                 badge: 'Simulation & PathSpec',
+                price: '$499',
+                priceNote: '/mo · $4,990/yr · 14-day trial',
                 desc: 'Counterfactual Exposure Lab, PathSpec YAML tests, CI/CD JSON output, and AI Security Analyst.',
                 items: [
-                  'Unlimited PathSpec security invariants',
+                  'Up to 5,000 identities & 250 PathSpec invariants',
                   'Counterfactual hop-by-hop playback',
-                  'AI Agent & MCP bridge path analysis',
+                  'AI Security Analyst & MCP bridge analysis',
+                  '3 workspaces · 25 members',
                 ],
                 featured: true,
               },
               {
                 name: 'Enterprise',
                 badge: 'Governance & Assurance',
+                price: '$2,499',
+                priceNote: '/mo · $24,990/yr · 14-day trial',
                 desc: 'Multi-workspace isolation, RBAC separation of duties, retention controls, and hash-chained vault.',
                 items: [
-                  'Custom organization workspaces (Firestore)',
+                  'Up to 50,000 identities & 1,000 invariants',
+                  '25 workspaces · 250 members',
                   'CISO/Owner approval enforcement',
                   'Tamper-evident evidence & audit exports',
                 ],
@@ -536,6 +545,12 @@ verification:
                   <span className="text-xs font-mono text-[#E99A65]">{tier.badge}</span>
                 </div>
                 <p className="text-xs text-[#A3B1AC] leading-relaxed">{tier.desc}</p>
+                <div className="pt-1">
+                  <div className="flex items-baseline gap-1.5 flex-wrap">
+                    <span className="text-2xl font-display font-semibold text-[#E9E7DF]">{tier.price}</span>
+                    <span className="text-[11px] text-[#A3B1AC]">{tier.priceNote}</span>
+                  </div>
+                </div>
                 <ul className="space-y-2 pt-2 border-t border-[#293638] text-xs text-[#E9E7DF]">
                   {tier.items.map((it) => (
                     <li key={it} className="flex items-start gap-2">
@@ -561,8 +576,16 @@ verification:
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => enterWorkspace('overview')}
+                onClick={() => enterWorkspace('billing')}
                 className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md bg-[#E99A65] text-[#0B1012] text-xs font-semibold hover:bg-[#e58a4d] transition-colors"
+              >
+                <span>View Plans &amp; Billing</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => enterWorkspace('overview')}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md border border-[#293638] text-xs font-medium text-[#E9E7DF] hover:border-[#86C7CF]/60 hover:bg-[#182326] transition-colors"
               >
                 <span>Open Workspace</span>
                 <ArrowRight className="w-3.5 h-3.5" />

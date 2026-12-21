@@ -142,6 +142,7 @@ export type WorkspacePageId =
   | 'evidence'
   | 'integrations'
   | 'reports'
+  | 'billing'
   | 'admin';
 
 export interface OperatorPersona {
@@ -358,8 +359,9 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
   const initialInviteEmail = (initialParams?.get('invite') ?? '').trim().toLowerCase();
   const initialInviteToken = (initialParams?.get('inviteToken') ?? '').trim();
   const initialUrlTenantSlug = (initialParams?.get('tenant') ?? '').trim().toLowerCase();
+  const initialBillingReturn = Boolean(initialParams?.get('billing'));
   const initialAutostart =
-    initialParams?.get('autostart') === '1' || Boolean(initialInviteEmail);
+    initialParams?.get('autostart') === '1' || Boolean(initialInviteEmail) || initialBillingReturn;
 
   const storage = useMemo(() => browserStorage(), []);
   const initialPrefsRef = useRef<WorkspacePreferences | null>(null);
@@ -415,7 +417,9 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
   const initialSlice = initialSliceRef.current;
 
   const [enteredWorkspace, setEnteredWorkspace] = useState<boolean>(initialAutostart);
-  const [activePage, setActivePage] = useState<WorkspacePageId>('overview');
+  const [activePage, setActivePage] = useState<WorkspacePageId>(
+    initialBillingReturn ? 'billing' : 'overview',
+  );
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null);
   const [selectedRuleId, setSelectedRuleId] = useState<string | null>(

@@ -80,4 +80,26 @@ Exit codes: `0` (all pass), `1` (rule failure or inconclusive evidence), `2` (va
 
 - `npm test` — engine, server helpers and static rules tests (87+)
 - `npm run test:rules` — Firestore Emulator rule suite (`tests/firestore.rules.emu.mjs`, requires Java + Firebase CLI)
-- `npm run test:all` — lint + unit tests + emulator rule suite
+- `npm run test:billing` — Firestore Emulator billing webhook & lifecycle suite (`tests/billing.flow.emu.ts`)
+- `npm run test:all` — lint + unit tests + emulator rule suite + billing flow suite
+
+## Commercial billing
+
+THREADGLASS enforces plan entitlements server-side (Foundation / Professional / Enterprise) and exposes owner-only billing flows:
+
+- `GET /api/v1/billing/plans` — public catalog with monthly/annual quotes.
+- `GET /api/v1/billing/summary?tenantId=...` — effective plan, entitlements, usage evaluation, payment method, invoices and billing events.
+- `POST /api/v1/billing/checkout` — start Stripe Checkout (14-day trial) or change an active subscription.
+- `POST /api/v1/billing/portal` — Stripe Customer Portal for payment methods, invoices and cancellation.
+- `POST /api/v1/billing/subscription/change|cancel|resume` — plan changes, period-end or immediate cancellation, and resume.
+- `POST /api/v1/billing/usage` — client usage metering with warning/exceeded event transitions.
+- `POST /api/v1/billing/webhook` — HMAC-verified Stripe webhook with event idempotency (`stripeEvents`) handling checkout, subscription, invoice, payment method, refund and dispute events.
+- `POST /api/v1/tenants/:tenantId/plan` — platform-admin plan override (comp/manual provisioning).
+
+Stripe keys are optional: without `STRIPE_SECRET_KEY` the platform still enforces entitlements and admin-provisioned plans while checkout/portal answer `503 billing_not_configured`. Configure `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` and optionally `STRIPE_PRICE_*`; point the Stripe webhook to `https://<host>/api/v1/billing/webhook` for checkout/subscription/invoice/payment_method/customer/charge/refund/dispute events.
+
+Firestore stores billing state in server-only collections: `tenants/{id}/billing/state`, `tenants/{id}/billing/usage`, `tenants/{id}/invoices`, `tenants/{id}/billingEvents`, plus top-level `billingCustomers`, `billingSubscriptions`, `stripeEvents` (clients have no direct access; all reads flow through the authenticated API).
+
+## Runtime credentials
+
+Set one of `FIREBASE_SERVICE_ACCOUNT_JSON`, `GOOGLE_CREDENTIALS_JSON` or `GOOGLE_APPLICATION_CREDENTIALS` in production so Firebase Admin can access Firestore. Without credentials, the app still serves the landing page and demo workspace, but cloud workspace persistence, shared rate limits, billing webhooks and the shared email queue answer `503 storage_unavailable`. Use a project-scoped service account with `roles/datastore.user` and `roles/firebase.sdkAdminServiceAgent` (or `roles/firebaseauth.viewer`) where IAM allows; `GOOGLE_CREDENTIALS_JSON` also accepts an authorized-user ADC JSON when service-account key creation is unavailable, but a service account is preferred.

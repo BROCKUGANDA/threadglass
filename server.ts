@@ -1,11 +1,12 @@
 import 'dotenv/config';
 import express, { Request, Response, NextFunction } from 'express';
 import fs from 'fs';
+import os from 'node:os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createHash } from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { applicationDefault, cert, getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { FieldValue, getFirestore, type Firestore } from 'firebase-admin/firestore';
 import type { RateLimitDecision } from './server/httpSecurity.ts';
@@ -16,6 +17,36 @@ import {
   getPlanEntitlements,
   isTenantPlan,
 } from './src/engine/plans.ts';
+import {
+  BILLING_CATALOG,
+  BILLING_PLAN_ORDER,
+  DEFAULT_TENANT_BILLING_STATE,
+  computeQuote,
+  evaluatePlanUsage,
+  getEffectivePlan,
+  getPlanPrice,
+  type TenantBillingState,
+} from './src/engine/billing.ts';
+import {
+  StripeApiError,
+  appendBillingEvent,
+  cancelStripeSubscription,
+  changeSubscriptionPlan,
+  createCheckoutSession,
+  createPortalSession,
+  ensureStripeCustomer,
+  getTenantBillingState,
+  getUsageSnapshot,
+  isStripeConfigured,
+  listTenantBillingEvents,
+  listTenantInvoices,
+  parseStripeEvent,
+  processStripeEvent,
+  readStripeConfig,
+  resumeStripeSubscription,
+  saveUsageSnapshot,
+  updateTenantBillingState,
+} from './server/billing.ts';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 import { configureSharedEmailQueue, emailNotifier } from './server/emailNotifier.ts';
 import {
@@ -60,10 +91,49 @@ const isValidProject =
   Boolean(firebaseConfig?.projectId) &&
   firebaseConfig.projectId !== 'remixed-project-id';
 
+function loadServiceAccountCredential(): ReturnType<typeof cert> | null {
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed.client_email !== 'string' || typeof parsed.private_key !== 'string') {
+      console.warn('[tg-startup-warning] FIREBASE_SERVICE_ACCOUNT_JSON is missing client_email/private_key.');
+      return null;
+    }
+    return cert(parsed as Parameters<typeof cert>[0]);
+  } catch {
+    console.warn('[tg-startup-warning] FIREBASE_SERVICE_ACCOUNT_JSON could not be parsed.');
+    return null;
+  }
+}
+
+function prepareRuntimeGoogleCredentials(): void {
+  const raw = process.env.GOOGLE_CREDENTIALS_JSON?.trim();
+  if (!raw || process.env.GOOGLE_APPLICATION_CREDENTIALS) return;
+  try {
+    const parsed = JSON.parse(raw) as { type?: unknown };
+    if (parsed.type !== 'authorized_user' && parsed.type !== 'service_account') {
+      console.warn('[tg-startup-warning] GOOGLE_CREDENTIALS_JSON has unsupported credential type.');
+      return;
+    }
+    const filePath = path.join(os.tmpdir(), `threadglass-google-${process.pid}.json`);
+    fs.writeFileSync(filePath, raw, { mode: 0o600 });
+    process.env.GOOGLE_APPLICATION_CREDENTIALS = filePath;
+  } catch {
+    console.warn('[tg-startup-warning] GOOGLE_CREDENTIALS_JSON could not be parsed.');
+  }
+}
+
+prepareRuntimeGoogleCredentials();
+const serviceAccountCredential = loadServiceAccountCredential();
+
 const adminApp = isValidProject
   ? getApps().length > 0
     ? getApp()
-    : initializeApp({ projectId: firebaseConfig.projectId })
+    : initializeApp({
+        projectId: firebaseConfig.projectId,
+        credential: serviceAccountCredential ?? applicationDefault(),
+      })
   : null;
 
 // Anonymous access is convenient for the local synthetic demo, but production
@@ -108,7 +178,9 @@ function getAdminFirestore() {
   // Firestore Admin needs credentials; without them google-auth throws an
   // unhandled rejection. Skip client init in local/unconfigured environments.
   const hasCredentials = Boolean(
-    process.env.GOOGLE_APPLICATION_CREDENTIALS ||
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+      process.env.GOOGLE_CREDENTIALS_JSON ||
+      process.env.GOOGLE_APPLICATION_CREDENTIALS ||
       process.env.FIRESTORE_EMULATOR_HOST ||
       process.env.FIREBASE_CONFIG ||
       process.env.K_SERVICE ||
@@ -160,6 +232,61 @@ async function getTenantRecord(tenantId: string): Promise<Record<string, unknown
   return snap.exists ? (snap.data() as Record<string, unknown>) : null;
 }
 
+async function getTenantBillingContext(tenantId: string): Promise<{
+  record: Record<string, unknown>;
+  storedPlan: ReturnType<typeof normalizeStoredPlan>;
+  effectivePlan: ReturnType<typeof normalizeStoredPlan>;
+  billing: TenantBillingState;
+} | null> {
+  const db = getAdminFirestore();
+  if (!db) return null;
+  const snap = await db.collection('tenants').doc(tenantId).get();
+  if (!snap.exists) return null;
+  const record = snap.data() as Record<string, unknown>;
+  const billing = await getTenantBillingState(db, tenantId);
+  const storedPlan = normalizeStoredPlan(record.plan);
+  return {
+    record,
+    storedPlan,
+    effectivePlan: getEffectivePlan(storedPlan, billing),
+    billing,
+  };
+}
+
+function normalizeStoredPlan(value: unknown): 'foundation' | 'professional' | 'enterprise' {
+  return isTenantPlan(value) ? value : DEFAULT_NEW_TENANT_PLAN;
+}
+
+async function loadTenantUsageSnapshot(
+  db: Firestore,
+  tenantId: string,
+  ownerId: string | null,
+): Promise<{ identities: number; rules: number; members: number; tenants: number; aiQueries: number }> {
+  const [stored, membersSnap, rulesSnap, ownedSnap] = await Promise.all([
+    getUsageSnapshot(db, tenantId),
+    db.collection('tenants').doc(tenantId).collection('members').get(),
+    db.collection('tenants').doc(tenantId).collection('pathspecRules').get(),
+    ownerId
+      ? db.collection('tenants').where('ownerId', '==', ownerId).limit(100).get()
+      : Promise.resolve({ size: 1 }),
+  ]);
+  return {
+    identities: stored.identities,
+    rules: Math.max(rulesSnap.size, stored.rules),
+    members: membersSnap.size,
+    tenants: ownedSnap.size,
+    aiQueries: stored.aiQueries,
+  };
+}
+
+function stripeRouteError(res: Response, error: unknown): Response {
+  if (error instanceof StripeApiError) {
+    const status = error.status === 400 || error.status === 422 ? error.status : error.status === 404 ? 404 : 503;
+    return res.status(status).json({ error: error.message, code: error.code });
+  }
+  throw error;
+}
+
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
@@ -173,6 +300,7 @@ function getGeminiClient(): GoogleGenAI | null {
 // routes additionally key by Firebase uid to prevent cross-user DoS.
 const API_GENERAL_PER_MIN = parsePositiveIntEnv('API_RATE_LIMIT_PER_MIN', 240, { min: 1, max: 10_000 });
 const apiRateLimiter = createSharedRateLimiter('api', API_GENERAL_PER_MIN, 60_000, 10_000);
+const billingWebhookRateLimiter = createSharedRateLimiter('billing-webhook', 240, 60_000, 1000);
 const pathspecRateLimiter = createSharedRateLimiter('pathspec', 30, 60_000, 5_000);
 const importRateLimiter = createSharedRateLimiter('import', 20, 60_000, 5_000);
 const analystRateLimiter = createSharedRateLimiter('analyst', 25, 60_000, 5_000);
@@ -733,6 +861,52 @@ async function startServer() {
     next();
   });
 
+  // Stripe webhooks are authenticated by HMAC signature, not browser origin,
+  // and need the raw request body for signature verification.
+  app.post(
+    '/api/v1/billing/webhook',
+    express.raw({ type: 'application/json', limit: '512kb' }),
+    asyncHandler(async (req: Request, res: Response) => {
+      if (
+        !(await enforceRateLimit(
+          res,
+          billingWebhookRateLimiter,
+          `billing-webhook:${req.ip || 'local'}`,
+          'Too many billing webhook requests.',
+        ))
+      ) {
+        return;
+      }
+      const stripeConfig = readStripeConfig(process.env);
+      let event;
+      try {
+        const rawBody = Buffer.isBuffer(req.body)
+          ? req.body
+          : Buffer.from(typeof req.body === 'string' ? req.body : '');
+        event = parseStripeEvent(
+          rawBody,
+          typeof req.headers['stripe-signature'] === 'string' ? req.headers['stripe-signature'] : undefined,
+          stripeConfig.webhookSecret,
+        );
+      } catch (error) {
+        if (error instanceof StripeApiError) {
+          return res.status(error.status).json({ error: error.message, code: error.code });
+        }
+        throw error;
+      }
+      const db = getAdminFirestore();
+      if (!db) {
+        return res.status(503).json({
+          error: 'Workspace storage is not configured.',
+          code: 'storage_unavailable',
+          retryable: true,
+        });
+      }
+      const result = await processStripeEvent(db, event);
+      return res.json({ received: true, duplicate: result.duplicate, outcome: result.outcome });
+    }),
+  );
+
   // API CSRF/origin guard + broad per-IP rate limit run BEFORE body parsing so
   // malformed or oversized JSON cannot bypass the guards through an error path.
   app.use('/api', async (req: Request, res: Response, next: NextFunction) => {
@@ -1120,15 +1294,15 @@ async function startServer() {
       }
     }
     if (caller.authenticated && !isDemoTenant) {
-      const tenantRecord = await getTenantRecord(tenantId);
-      const entitlements = getPlanEntitlements(tenantRecord?.plan);
+      const billingContext = await getTenantBillingContext(tenantId);
+      const entitlements = getPlanEntitlements(billingContext?.effectivePlan ?? 'foundation');
       if (!entitlements.aiAnalyst) {
         return res.status(403).json({
           error: `AI Security Analyst is available on Professional and Enterprise plans. This workspace is on ${entitlements.label}.`,
           code: 'plan_feature_unavailable',
         });
       }
-      if (tenantRecord?.aiEnabled === false) {
+      if (billingContext?.record.aiEnabled === false) {
         return res.status(403).json({
           error: 'AI features are disabled for this workspace.',
           code: 'tenant_ai_disabled',
@@ -1666,8 +1840,32 @@ Analyst question: ${safeQuery}`;
   const PlanUpdateSchema = z.object({
     plan: z.enum(['foundation', 'professional', 'enterprise']),
   });
+  const BillingCheckoutSchema = z.object({
+    tenantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+    plan: z.enum(['professional', 'enterprise']),
+    interval: z.enum(['month', 'year']).default('month'),
+    email: z.string().trim().email().max(254).optional(),
+  });
+  const BillingTenantActionSchema = z.object({
+    tenantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+    immediately: z.boolean().optional(),
+  });
+  const BillingChangePlanSchema = z.object({
+    tenantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+    plan: z.enum(['professional', 'enterprise']),
+    interval: z.enum(['month', 'year']).default('month'),
+  });
+  const BillingUsageSchema = z.object({
+    tenantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+    identities: z.number().int().min(0).max(1_000_000).optional(),
+    rules: z.number().int().min(0).max(100_000).optional(),
+    members: z.number().int().min(0).max(100_000).optional(),
+    tenants: z.number().int().min(0).max(10_000).optional(),
+    aiQueries: z.number().int().min(0).max(10_000_000).optional(),
+  });
   const tenantApiRateLimiter = createSharedRateLimiter('tenant-api', 120, 60_000, 2000);
   const inviteApiRateLimiter = createSharedRateLimiter('invite-api', 30, 60_000, 2000);
+  const billingApiRateLimiter = createSharedRateLimiter('billing-api', 60, 60_000, 2000);
 
   app.get(
     '/api/v1/me/tenants',
@@ -1778,7 +1976,28 @@ Analyst question: ${safeQuery}`;
         { uid: caller.uid, activeTenantId: tenantId, updatedAt: FieldValue.serverTimestamp() },
         { merge: true },
       );
+      const initialBilling: TenantBillingState = {
+        ...DEFAULT_TENANT_BILLING_STATE,
+        plan,
+        provider: plan === 'foundation' && !caller.platformAdmin ? 'none' : 'manual',
+        status: plan === 'foundation' && !caller.platformAdmin ? 'none' : 'active',
+        updatedAt: new Date().toISOString(),
+      };
+      batch.set(db.collection('tenants').doc(tenantId).collection('billing').doc('state'), {
+        ...initialBilling,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAtServer: FieldValue.serverTimestamp(),
+        updatedAtIso: initialBilling.updatedAt,
+      });
       await batch.commit();
+      await appendBillingEvent(db, {
+        tenantId,
+        type: plan === 'foundation' ? 'billing.sync' : 'plan.comp_override',
+        source: caller.platformAdmin ? 'admin' : 'app',
+        actorUid: caller.uid,
+        summary: `Workspace provisioned on ${getPlanEntitlements(plan).label} plan.`,
+        data: { plan, workspaceName: parsed.data.name },
+      });
       return res.status(201).json({
         tenant: tenantToApiRecord(tenantId, {
           name: parsed.data.name,
@@ -1811,6 +2030,27 @@ Analyst question: ${safeQuery}`;
       const snap = await ref.get();
       if (!snap.exists) return res.status(404).json({ error: 'Tenant not found' });
       await ref.update({ plan: parsed.data.plan, updatedAt: FieldValue.serverTimestamp() });
+      const billing = await getTenantBillingState(db, tenantId);
+      await db.collection('tenants').doc(tenantId).collection('billing').doc('state').set(
+        {
+          ...billing,
+          plan: parsed.data.plan,
+          provider: billing.provider === 'none' ? 'manual' : billing.provider,
+          status: billing.status === 'none' ? 'active' : billing.status,
+          updatedAt: new Date().toISOString(),
+          updatedAtIso: new Date().toISOString(),
+          updatedAtServer: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+      await appendBillingEvent(db, {
+        tenantId,
+        type: 'plan.comp_override',
+        source: 'admin',
+        actorUid: caller.uid,
+        summary: `Platform admin set workspace plan to ${getPlanEntitlements(parsed.data.plan).label}.`,
+        data: { from: snap.data()?.plan, to: parsed.data.plan },
+      });
       return res.json({ tenantId, plan: parsed.data.plan });
     }),
   );
@@ -1835,7 +2075,8 @@ Analyst question: ${safeQuery}`;
       }
       const tenant = await getTenantRecord(tenantId);
       if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
-      const entitlements = getPlanEntitlements(tenant.plan);
+      const billingContext = await getTenantBillingContext(tenantId);
+      const entitlements = getPlanEntitlements(billingContext?.effectivePlan ?? normalizeStoredPlan(tenant.plan));
       const [membersSnap, invitesSnap] = await Promise.all([
         db.collection('tenants').doc(tenantId).collection('members').get(),
         db.collection('invites').where('tenantId', '==', tenantId).where('status', '==', 'pending').get(),
@@ -2072,6 +2313,467 @@ Analyst question: ${safeQuery}`;
         return { auditHash, evidenceHash };
       });
       return res.status(201).json({ auditLogId: logId, evidenceId: evId, ...result });
+    }),
+  );
+
+  // --- Commercial billing & subscription lifecycle -------------------------
+  app.get(
+    '/api/v1/billing/plans',
+    asyncHandler(async (_req: Request, res: Response) => {
+      const config = readStripeConfig(process.env);
+      const plans = BILLING_PLAN_ORDER.map((plan) => {
+        const definition = BILLING_CATALOG[plan];
+        const monthlyPrice = getPlanPrice(plan, 'month');
+        const annualPrice = getPlanPrice(plan, 'year');
+        return {
+          ...definition,
+          monthlyQuote: computeQuote(plan, 'month'),
+          annualQuote: computeQuote(plan, 'year'),
+          envPriceConfigured: {
+            month: Boolean(monthlyPrice && process.env[monthlyPrice.envKey]),
+            year: Boolean(annualPrice && process.env[annualPrice.envKey]),
+          },
+        };
+      });
+      return res.json({
+        currency: 'usd',
+        plans,
+        provider: {
+          configured: isStripeConfigured(config),
+          webhookConfigured: Boolean(config.webhookSecret),
+        },
+      });
+    }),
+  );
+
+  app.get(
+    '/api/v1/billing/summary',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, billingApiRateLimiter, `billing:${req.ip || 'local'}`, 'Too many billing requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const db = getAdminFirestore();
+      if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable', retryable: true });
+      const tenantId = typeof req.query.tenantId === 'string' ? req.query.tenantId : '';
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId)) return res.status(400).json({ error: 'Invalid tenant id' });
+      const membership = await getTenantMembership(caller.uid, tenantId);
+      if (!caller.platformAdmin && membership?.status !== 'active') {
+        return res.status(403).json({ error: 'Active tenant membership is required.', code: 'tenant_membership_required' });
+      }
+      const context = await getTenantBillingContext(tenantId);
+      if (!context) return res.status(404).json({ error: 'Tenant not found' });
+      const canManageBilling = caller.platformAdmin || membership?.role === 'owner';
+      const ownerId = typeof context.record.ownerId === 'string' ? context.record.ownerId : null;
+      const [usage, invoices, events] = await Promise.all([
+        loadTenantUsageSnapshot(db, tenantId, ownerId),
+        canManageBilling ? listTenantInvoices(db, tenantId) : Promise.resolve([]),
+        canManageBilling ? listTenantBillingEvents(db, tenantId) : Promise.resolve([]),
+      ]);
+      const evaluation = evaluatePlanUsage(context.effectivePlan, usage);
+      const config = readStripeConfig(process.env);
+      return res.json({
+        tenantId,
+        tenantName: typeof context.record.name === 'string' ? context.record.name : tenantId,
+        storedPlan: context.storedPlan,
+        plan: context.effectivePlan,
+        entitlements: getPlanEntitlements(context.effectivePlan),
+        billing: context.billing,
+        usage,
+        evaluation,
+        canManageBilling,
+        stripe: {
+          configured: isStripeConfigured(config),
+          webhookConfigured: Boolean(config.webhookSecret),
+        },
+        invoices,
+        events,
+      });
+    }),
+  );
+
+  app.post(
+    '/api/v1/billing/usage',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, billingApiRateLimiter, `billing:${req.ip || 'local'}`, 'Too many billing requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const parsed = BillingUsageSchema.safeParse(req.body ?? {});
+      if (!parsed.success) return res.status(400).json({ error: 'Invalid usage report', details: parsed.error.issues });
+      const db = getAdminFirestore();
+      if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
+      const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
+      if (!caller.platformAdmin && membership?.status !== 'active') {
+        return res.status(403).json({ error: 'Active tenant membership is required.', code: 'tenant_membership_required' });
+      }
+      const context = await getTenantBillingContext(parsed.data.tenantId);
+      if (!context) return res.status(404).json({ error: 'Tenant not found' });
+      const ownerId = typeof context.record.ownerId === 'string' ? context.record.ownerId : null;
+      const previousStored = await getUsageSnapshot(db, parsed.data.tenantId);
+      const previousUsage = await loadTenantUsageSnapshot(db, parsed.data.tenantId, ownerId);
+      const previousEvaluation = evaluatePlanUsage(context.effectivePlan, previousUsage);
+      await saveUsageSnapshot(db, parsed.data.tenantId, {
+        identities: parsed.data.identities,
+        rules: parsed.data.rules,
+        members: parsed.data.members,
+        tenants: parsed.data.tenants,
+        aiQueries: parsed.data.aiQueries,
+      });
+      const usage = await loadTenantUsageSnapshot(db, parsed.data.tenantId, ownerId);
+      const evaluation = evaluatePlanUsage(context.effectivePlan, usage);
+      if (evaluation.overallState !== previousEvaluation.overallState) {
+        const eventType = evaluation.overallState === 'exceeded'
+          ? 'usage.limit_exceeded'
+          : evaluation.overallState === 'warning'
+            ? 'usage.limit_warning'
+            : 'usage.reported';
+        await appendBillingEvent(db, {
+          tenantId: parsed.data.tenantId,
+          type: eventType,
+          source: 'app',
+          actorUid: caller.uid,
+          summary: `Plan usage is ${evaluation.overallState} for ${getPlanEntitlements(context.effectivePlan).label}.`,
+          data: { plan: context.effectivePlan, usage, previousState: previousEvaluation.overallState, state: evaluation.overallState },
+        });
+      }
+      return res.json({
+        tenantId: parsed.data.tenantId,
+        usage,
+        evaluation,
+        previousStored: {
+          identities: previousStored.identities,
+          aiQueries: previousStored.aiQueries,
+        },
+      });
+    }),
+  );
+
+  app.post(
+    '/api/v1/billing/checkout',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, billingApiRateLimiter, `billing:${req.ip || 'local'}`, 'Too many billing requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const parsed = BillingCheckoutSchema.safeParse(req.body ?? {});
+      if (!parsed.success) return res.status(400).json({ error: 'Invalid checkout request', details: parsed.error.issues });
+      const db = getAdminFirestore();
+      if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
+      const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
+      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
+        return res.status(403).json({ error: 'Workspace owner membership is required to manage billing.', code: 'billing_admin_required' });
+      }
+      const context = await getTenantBillingContext(parsed.data.tenantId);
+      if (!context) return res.status(404).json({ error: 'Tenant not found' });
+      const config = readStripeConfig(process.env);
+      if (!isStripeConfigured(config)) {
+        return res.status(503).json({
+          error: 'Stripe billing is not configured on this deployment. Contact AI AZIMARA to enable self-serve billing or provision a plan.',
+          code: 'billing_not_configured',
+          retryable: true,
+        });
+      }
+      try {
+        const activeSubscription =
+          context.billing.stripeSubscriptionId &&
+          ['active', 'trialing', 'past_due'].includes(context.billing.status);
+        if (activeSubscription) {
+          await changeSubscriptionPlan(config, process.env, {
+            subscriptionId: context.billing.stripeSubscriptionId!,
+            tenantId: parsed.data.tenantId,
+            plan: parsed.data.plan,
+            interval: parsed.data.interval,
+          });
+          await updateTenantBillingState(db, parsed.data.tenantId, {
+            provider: 'stripe',
+            plan: parsed.data.plan,
+            interval: parsed.data.interval,
+            cancelAtPeriodEnd: false,
+          });
+          await appendBillingEvent(db, {
+            tenantId: parsed.data.tenantId,
+            type: 'subscription.change_requested',
+            source: 'app',
+            actorUid: caller.uid,
+            summary: `Plan change requested: ${context.effectivePlan} → ${parsed.data.plan} (${parsed.data.interval}).`,
+            data: { from: context.effectivePlan, to: parsed.data.plan, interval: parsed.data.interval },
+          });
+          return res.json({ mode: 'updated', subscriptionId: context.billing.stripeSubscriptionId });
+        }
+        const customerId = await ensureStripeCustomer(db, config, {
+          tenantId: parsed.data.tenantId,
+          tenantName: typeof context.record.name === 'string' ? context.record.name : parsed.data.tenantId,
+          email: caller.email || parsed.data.email || undefined,
+          existingCustomerId: context.billing.stripeCustomerId,
+        });
+        await updateTenantBillingState(db, parsed.data.tenantId, {
+          provider: 'stripe',
+          stripeCustomerId: customerId,
+          billingEmail: caller.email || parsed.data.email || context.billing.billingEmail,
+        });
+        const session = await createCheckoutSession(config, process.env, {
+          tenantId: parsed.data.tenantId,
+          tenantSlug: typeof context.record.slug === 'string' ? context.record.slug : parsed.data.tenantId,
+          tenantName: typeof context.record.name === 'string' ? context.record.name : parsed.data.tenantId,
+          plan: parsed.data.plan,
+          interval: parsed.data.interval,
+          customerId,
+          email: caller.email || parsed.data.email,
+        });
+        await appendBillingEvent(db, {
+          tenantId: parsed.data.tenantId,
+          type: 'checkout.session.created',
+          source: 'app',
+          actorUid: caller.uid,
+          summary: `Checkout session created for ${parsed.data.plan} (${parsed.data.interval}).`,
+          data: { plan: parsed.data.plan, interval: parsed.data.interval, sessionId: session.id },
+        });
+        return res.json({ mode: 'checkout', sessionId: session.id, url: session.url });
+      } catch (error) {
+        return stripeRouteError(res, error);
+      }
+    }),
+  );
+
+  app.post(
+    '/api/v1/billing/portal',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, billingApiRateLimiter, `billing:${req.ip || 'local'}`, 'Too many billing requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const parsed = z.object({ tenantId: BillingTenantActionSchema.shape.tenantId }).safeParse(req.body ?? {});
+      if (!parsed.success) return res.status(400).json({ error: 'Invalid billing portal request', details: parsed.error.issues });
+      const db = getAdminFirestore();
+      if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
+      const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
+      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
+        return res.status(403).json({ error: 'Workspace owner membership is required to manage billing.', code: 'billing_admin_required' });
+      }
+      const context = await getTenantBillingContext(parsed.data.tenantId);
+      if (!context) return res.status(404).json({ error: 'Tenant not found' });
+      const config = readStripeConfig(process.env);
+      if (!isStripeConfigured(config)) {
+        return res.status(503).json({ error: 'Stripe billing is not configured on this deployment.', code: 'billing_not_configured', retryable: true });
+      }
+      if (!context.billing.stripeCustomerId) {
+        return res.status(409).json({ error: 'No Stripe customer exists for this workspace yet. Start a plan checkout first.', code: 'billing_customer_missing' });
+      }
+      try {
+        const slug = typeof context.record.slug === 'string' ? context.record.slug : parsed.data.tenantId;
+        const session = await createPortalSession(config, {
+          customerId: context.billing.stripeCustomerId,
+          returnUrl: `${config.appUrl}/?tenant=${encodeURIComponent(slug)}&billing=portal`,
+        });
+        await appendBillingEvent(db, {
+          tenantId: parsed.data.tenantId,
+          type: 'portal.session.created',
+          source: 'app',
+          actorUid: caller.uid,
+          summary: 'Billing portal session opened.',
+          data: {},
+        });
+        return res.json({ url: session.url });
+      } catch (error) {
+        return stripeRouteError(res, error);
+      }
+    }),
+  );
+
+  app.post(
+    '/api/v1/billing/subscription/change',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, billingApiRateLimiter, `billing:${req.ip || 'local'}`, 'Too many billing requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const parsed = BillingChangePlanSchema.safeParse(req.body ?? {});
+      if (!parsed.success) return res.status(400).json({ error: 'Invalid plan change request', details: parsed.error.issues });
+      const db = getAdminFirestore();
+      if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
+      const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
+      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
+        return res.status(403).json({ error: 'Workspace owner membership is required to manage billing.', code: 'billing_admin_required' });
+      }
+      const context = await getTenantBillingContext(parsed.data.tenantId);
+      if (!context) return res.status(404).json({ error: 'Tenant not found' });
+      const config = readStripeConfig(process.env);
+      if (!context.billing.stripeSubscriptionId || !isStripeConfigured(config)) {
+        return res.status(409).json({ error: 'No active Stripe subscription. Use checkout to start a paid plan.', code: 'subscription_missing' });
+      }
+      try {
+        await changeSubscriptionPlan(config, process.env, {
+          subscriptionId: context.billing.stripeSubscriptionId,
+          tenantId: parsed.data.tenantId,
+          plan: parsed.data.plan,
+          interval: parsed.data.interval,
+        });
+        await updateTenantBillingState(db, parsed.data.tenantId, {
+          plan: parsed.data.plan,
+          interval: parsed.data.interval,
+          cancelAtPeriodEnd: false,
+        });
+        await appendBillingEvent(db, {
+          tenantId: parsed.data.tenantId,
+          type: 'subscription.change_requested',
+          source: 'app',
+          actorUid: caller.uid,
+          summary: `Subscription plan change requested: ${context.effectivePlan} → ${parsed.data.plan} (${parsed.data.interval}).`,
+          data: { from: context.effectivePlan, to: parsed.data.plan, interval: parsed.data.interval },
+        });
+        return res.json({ changed: true, subscriptionId: context.billing.stripeSubscriptionId, pendingWebhookSync: true });
+      } catch (error) {
+        return stripeRouteError(res, error);
+      }
+    }),
+  );
+
+  app.post(
+    '/api/v1/billing/subscription/cancel',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, billingApiRateLimiter, `billing:${req.ip || 'local'}`, 'Too many billing requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const parsed = BillingTenantActionSchema.safeParse(req.body ?? {});
+      if (!parsed.success) return res.status(400).json({ error: 'Invalid cancellation request', details: parsed.error.issues });
+      const db = getAdminFirestore();
+      if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
+      const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
+      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
+        return res.status(403).json({ error: 'Workspace owner membership is required to manage billing.', code: 'billing_admin_required' });
+      }
+      const context = await getTenantBillingContext(parsed.data.tenantId);
+      if (!context) return res.status(404).json({ error: 'Tenant not found' });
+      const config = readStripeConfig(process.env);
+      const immediately = parsed.data.immediately === true;
+      const hasStripeSubscription = Boolean(
+        context.billing.stripeSubscriptionId && isStripeConfigured(config),
+      );
+      try {
+        if (hasStripeSubscription && context.billing.stripeSubscriptionId) {
+          await cancelStripeSubscription(config, context.billing.stripeSubscriptionId, immediately);
+        } else if (context.effectivePlan === 'foundation' && !context.billing.stripeSubscriptionId) {
+          return res.status(409).json({ error: 'No active paid subscription to cancel.', code: 'subscription_missing' });
+        }
+        const nowIso = new Date().toISOString();
+        const effectiveImmediate = immediately || !hasStripeSubscription;
+        if (effectiveImmediate) {
+          await updateTenantBillingState(db, parsed.data.tenantId, {
+            status: 'canceled',
+            plan: 'foundation',
+            interval: null,
+            cancelAtPeriodEnd: false,
+            canceledAt: nowIso,
+          });
+          await db.collection('tenants').doc(parsed.data.tenantId).set(
+            { plan: 'foundation', updatedAt: FieldValue.serverTimestamp() },
+            { merge: true },
+          );
+          await appendBillingEvent(db, {
+            tenantId: parsed.data.tenantId,
+            type: 'subscription.canceled',
+            source: 'app',
+            actorUid: caller.uid,
+            summary: 'Subscription canceled immediately; workspace reverted to Foundation.',
+            data: { from: context.effectivePlan, to: 'foundation' },
+          });
+          await appendBillingEvent(db, {
+            tenantId: parsed.data.tenantId,
+            type: 'plan.downgraded',
+            source: 'app',
+            actorUid: caller.uid,
+            summary: `Plan downgraded from ${context.effectivePlan} to Foundation.`,
+            data: { from: context.effectivePlan, to: 'foundation' },
+          });
+        } else {
+          await updateTenantBillingState(db, parsed.data.tenantId, { cancelAtPeriodEnd: true });
+          await appendBillingEvent(db, {
+            tenantId: parsed.data.tenantId,
+            type: 'subscription.cancel_scheduled',
+            source: 'app',
+            actorUid: caller.uid,
+            summary: `Subscription cancellation scheduled for period end (${context.billing.currentPeriodEnd ?? 'end of billing period'}).`,
+            data: { currentPeriodEnd: context.billing.currentPeriodEnd },
+          });
+        }
+        return res.json({ canceled: true, immediately: effectiveImmediate, cancelAtPeriodEnd: !effectiveImmediate });
+      } catch (error) {
+        return stripeRouteError(res, error);
+      }
+    }),
+  );
+
+  app.post(
+    '/api/v1/billing/subscription/resume',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, billingApiRateLimiter, `billing:${req.ip || 'local'}`, 'Too many billing requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const parsed = z.object({ tenantId: BillingTenantActionSchema.shape.tenantId }).safeParse(req.body ?? {});
+      if (!parsed.success) return res.status(400).json({ error: 'Invalid resume request', details: parsed.error.issues });
+      const db = getAdminFirestore();
+      if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
+      const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
+      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
+        return res.status(403).json({ error: 'Workspace owner membership is required to manage billing.', code: 'billing_admin_required' });
+      }
+      const context = await getTenantBillingContext(parsed.data.tenantId);
+      if (!context) return res.status(404).json({ error: 'Tenant not found' });
+      const config = readStripeConfig(process.env);
+      if (!context.billing.stripeSubscriptionId || !isStripeConfigured(config)) {
+        if (context.billing.cancelAtPeriodEnd && context.billing.provider !== 'stripe') {
+          await updateTenantBillingState(db, parsed.data.tenantId, { cancelAtPeriodEnd: false });
+          return res.json({ resumed: true });
+        }
+        return res.status(409).json({ error: 'No resumable Stripe subscription found.', code: 'subscription_missing' });
+      }
+      try {
+        await resumeStripeSubscription(config, context.billing.stripeSubscriptionId);
+        await updateTenantBillingState(db, parsed.data.tenantId, { cancelAtPeriodEnd: false });
+        await appendBillingEvent(db, {
+          tenantId: parsed.data.tenantId,
+          type: 'subscription.resumed',
+          source: 'app',
+          actorUid: caller.uid,
+          summary: 'Subscription renewal resumed.',
+          data: { plan: context.effectivePlan, interval: context.billing.interval },
+        });
+        return res.json({ resumed: true });
+      } catch (error) {
+        return stripeRouteError(res, error);
+      }
+    }),
+  );
+
+  app.get(
+    '/api/v1/billing/invoices',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, billingApiRateLimiter, `billing:${req.ip || 'local'}`, 'Too many billing requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const db = getAdminFirestore();
+      if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
+      const tenantId = typeof req.query.tenantId === 'string' ? req.query.tenantId : '';
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId)) return res.status(400).json({ error: 'Invalid tenant id' });
+      const membership = await getTenantMembership(caller.uid, tenantId);
+      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
+        return res.status(403).json({ error: 'Workspace owner membership is required to view invoices.', code: 'billing_admin_required' });
+      }
+      return res.json({ invoices: await listTenantInvoices(db, tenantId) });
+    }),
+  );
+
+  app.get(
+    '/api/v1/billing/events',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, billingApiRateLimiter, `billing:${req.ip || 'local'}`, 'Too many billing requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const db = getAdminFirestore();
+      if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
+      const tenantId = typeof req.query.tenantId === 'string' ? req.query.tenantId : '';
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId)) return res.status(400).json({ error: 'Invalid tenant id' });
+      const membership = await getTenantMembership(caller.uid, tenantId);
+      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
+        return res.status(403).json({ error: 'Workspace owner membership is required to view billing events.', code: 'billing_admin_required' });
+      }
+      return res.json({ events: await listTenantBillingEvents(db, tenantId) });
     }),
   );
 

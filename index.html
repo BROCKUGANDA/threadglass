@@ -63,7 +63,18 @@
             "operatingSystem": "Web",
             "isPartOf": { "@id": "https://aiazimara.com/#organization" },
             "publisher": { "@id": "https://aiazimara.com/#organization" },
-            "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD", "description": "Interactive synthetic demonstration workspace." }
+            "offers": {
+              "@type": "AggregateOffer",
+              "priceCurrency": "USD",
+              "lowPrice": "0",
+              "highPrice": "2499",
+              "offerCount": 3,
+              "offers": [
+                { "@type": "Offer", "name": "Foundation", "price": "0", "priceCurrency": "USD", "description": "Free plan: 1,000 identities, 25 PathSpec invariants, 5 members." },
+                { "@type": "Offer", "name": "Professional", "price": "499", "priceCurrency": "USD", "description": "14-day trial; includes Counterfactual Lab and AI Security Analyst." },
+                { "@type": "Offer", "name": "Enterprise", "price": "2499", "priceCurrency": "USD", "description": "14-day trial; multi-workspace governance, RBAC separation of duties and evidence vault." }
+              ]
+            }
           },
           {
             "@type": "Organization",

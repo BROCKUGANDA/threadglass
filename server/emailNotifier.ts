@@ -13,6 +13,7 @@ export type EmailEventType =
   | 'integration_import'
   | 'ai_analyst_failure'
   | 'admin_action'
+  | 'billing_event'
   | 'notifier_retry';
 
 export type EmailEventStatus = 'pending' | 'sent' | 'failed';

@@ -41,3 +41,11 @@ THREADGLASS models transitive trust across human users, privileged roles, AI age
 ## Contact
 
 Partnership, evaluation and commercial enquiries: https://aiazimara.com/contact/
+
+## Plans and commercial billing
+
+- **Foundation** — $0. Up to 1,000 identities/resources, 25 PathSpec invariants, 5 members, 1 workspace. Visibility and inventory; AI Analyst unavailable.
+- **Professional** — $499/month or $4,990/year (14-day trial). Up to 5,000 identities/resources, 250 PathSpec invariants, 25 members, 3 workspaces; Counterfactual Exposure Lab and AI Security Analyst enabled.
+- **Enterprise** — $2,499/month or $24,990/year (14-day trial). Up to 50,000 identities/resources, 1,000 PathSpec invariants, 250 members, 25 workspaces; multi-workspace governance, RBAC separation of duties, retention controls and evidence vault.
+
+Billing is owner-managed in the workspace Billing & Plan page: Stripe Checkout, Customer Portal, plan upgrades/downgrades, cancel-at-period-end, resume, invoices and an immutable billing event ledger. Plan entitlements are enforced server-side. Trial checkout, cancellation and payment failures are handled through signed Stripe webhooks.

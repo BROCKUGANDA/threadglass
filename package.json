@@ -15,7 +15,8 @@
     "lint": "tsc --noEmit",
     "test": "tsx --test src/engine/*.test.ts server/*.test.ts firestore.rules.test.ts",
     "test:rules": "firebase emulators:exec --project demo-threadglass --only firestore \"node tests/firestore.rules.emu.mjs\"",
-    "test:all": "npm run lint && npm test && npm run test:rules"
+    "test:all": "npm run lint && npm test && npm run test:rules && npm run test:billing",
+    "test:billing": "firebase emulators:exec --project demo-threadglass --only firestore \"npx tsx tests/billing.flow.emu.ts\""
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

@@ -6,6 +6,7 @@ import {
   Box,
   CheckCircle2,
   Compass,
+  CreditCard,
   FileBarChart2,
   FileCode2,
   GitBranch,
@@ -49,6 +50,7 @@ import { RemediationStudioView } from './views/RemediationStudioView';
 import { EvidenceVaultView } from './views/EvidenceVaultView';
 import { IntegrationsView } from './views/IntegrationsView';
 import { ReportsView } from './views/ReportsView';
+import { BillingView } from './views/BillingView';
 import { AdministrationView } from './views/AdministrationView';
 import { Telemetry3DDashboardView } from './views/Telemetry3DDashboardView';
 import { ConfigurationWizardView } from './views/ConfigurationWizardView';
@@ -102,6 +104,7 @@ const NAV_ITEMS: Array<{
   { id: 'evidence', label: 'Evidence Vault', Icon: Lock },
   { id: 'integrations', label: 'Integrations', Icon: Plug },
   { id: 'reports', label: 'Reports', Icon: FileBarChart2 },
+  { id: 'billing', label: 'Billing & Plan', Icon: CreditCard },
   { id: 'admin', label: 'Administration', Icon: Settings },
 ];
 
@@ -345,6 +348,8 @@ const WorkspaceShell: React.FC = () => {
         return <IntegrationsView />;
       case 'reports':
         return <ReportsView />;
+      case 'billing':
+        return <BillingView />;
       case 'admin':
         return <AdministrationView />;
     }

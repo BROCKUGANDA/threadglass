@@ -109,6 +109,7 @@ export type WorkspacePermission =
   | 'approve_remediation'
   | 'manage_integrations'
   | 'manage_members'
+  | 'manage_billing'
   | 'export_reports';
 
 const ROLE_PERMISSIONS: Record<TenantRole, WorkspacePermission[]> = {
@@ -120,6 +121,7 @@ const ROLE_PERMISSIONS: Record<TenantRole, WorkspacePermission[]> = {
     'approve_remediation',
     'manage_integrations',
     'manage_members',
+    'manage_billing',
     'export_reports',
   ],
   ciso: [
