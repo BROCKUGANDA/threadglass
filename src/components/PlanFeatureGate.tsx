@@ -50,7 +50,7 @@ export const PlanFeatureGate: React.FC<PlanFeatureGateProps> = ({ feature, plan,
           Your workspace is on <span className="text-[#E9E7DF] font-semibold">{current.label}</span>.
         </div>
         <div>
-          {requiredPlan.label} unlocks {copy.title.toLowerCase()}, AI Security Analyst, Counterfactual Exposure Lab,
+          {requiredPlan.label} unlocks this module plus AI Security Analyst, Counterfactual Exposure Lab,
           Remediation Studio, Evidence Vault and higher workspace limits:
           up to {requiredPlan.maxIdentities.toLocaleString()} identities, {requiredPlan.maxPathSpecRules} PathSpec
           invariants, {requiredPlan.maxMembers} members and {requiredPlan.maxTenants} workspaces.
