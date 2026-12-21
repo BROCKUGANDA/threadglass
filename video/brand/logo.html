@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>THREADGLASS — Brand Mark</title>
+<style>
+  @font-face { font-family: 'Plus Jakarta Sans'; src: url('../threadglass-film/assets/fonts/PlusJakartaSans-Variable.woff2') format('woff2'); font-weight: 500 800; font-style: normal; }
+  @font-face { font-family: 'IBM Plex Mono'; src: url('../threadglass-film/assets/fonts/IBMPlexMono-SemiBold.woff2') format('woff2'); font-weight: 600; font-style: normal; }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:2048px;height:512px;overflow:hidden;background:transparent}
+  .logo{display:flex;align-items:center;gap:62px;width:2048px;height:512px;padding-left:86px}
+  .logo svg{width:292px;height:292px;flex-shrink:0}
+  .word{font-family:'Plus Jakarta Sans',sans-serif;font-weight:800;font-size:184px;letter-spacing:.065em;line-height:1;color:#E9E7DF;white-space:nowrap;padding-top:8px}
+  html.ink .word{color:#0B1012}
+</style>
+</head>
+<body>
+  <script>
+    if (new URLSearchParams(location.search).get('ink') === 'dark') document.documentElement.classList.add('ink');
+  </script>
+  <div class="logo">
+    <svg viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="THREADGLASS mark">
+      <circle cx="256" cy="256" r="218" stroke="#293638" stroke-width="11" stroke-dasharray="26 32" stroke-linecap="round"/>
+      <circle cx="256" cy="256" r="154" stroke="#E99A65" stroke-opacity=".35" stroke-width="7"/>
+      <circle cx="256" cy="256" r="112" stroke="#86C7CF" stroke-opacity=".3" stroke-width="6" stroke-dasharray="3 16" stroke-linecap="round"/>
+      <path d="M64 256C142 130 370 130 448 256C370 382 142 382 64 256Z" stroke="#E99A65" stroke-width="24" stroke-linecap="round"/>
+      <path d="M256 64C382 142 382 370 256 448C130 370 130 142 256 64Z" stroke="#86C7CF" stroke-width="22" stroke-linecap="round"/>
+      <line x1="118" y1="118" x2="394" y2="394" stroke="#E99A65" stroke-opacity=".48" stroke-width="12" stroke-linecap="round"/>
+      <circle cx="256" cy="256" r="43" fill="#BCE4D3"/>
+      <circle cx="256" cy="256" r="68" stroke="#BCE4D3" stroke-opacity=".45" stroke-width="8"/>
+      <circle cx="64" cy="256" r="15" fill="#E99A65"/>
+      <circle cx="448" cy="256" r="15" fill="#E99A65"/>
+      <circle cx="256" cy="64" r="15" fill="#86C7CF"/>
+      <circle cx="256" cy="448" r="15" fill="#86C7CF"/>
+    </svg>
+    <div class="word">THREADGLASS</div>
+  </div>
+</body>
+</html>

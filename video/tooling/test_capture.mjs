@@ -1,0 +1,14 @@
+﻿import { launchApp, injectCursor, clickText, startRec, encodeRec, probe, sleep, moveTo } from './capture_lib.mjs';
+const { browser, page } = await launchApp();
+await injectCursor(page);
+const rec = await startRec(page, '../raw-footage/test-landing');
+await sleep(1500);
+await moveTo(page, 1180, 930, 900);
+await sleep(300);
+await clickText(page, 'Simulate Fix: Sever Legacy ETL AssumeRole', { move: 700, after: 1800 });
+await moveTo(page, 900, 700, 700);
+await sleep(900);
+const out = await rec.stop();
+encodeRec(out, '../raw-footage/test-landing.mp4');
+console.log('dur', out.dur, 'frames', out.frames.length, JSON.stringify(probe('../raw-footage/test-landing.mp4')));
+await browser.close();

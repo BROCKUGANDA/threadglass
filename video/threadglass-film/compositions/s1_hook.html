@@ -1,0 +1,136 @@
+<template>
+  <style>
+    #root { position: absolute; inset: 0; }
+    .s1-shot { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; overflow: hidden; z-index: 1; }
+    #s1-cam-b { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; transform-origin: 0 0; }
+    #s1-cam-b video { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; object-fit: cover; display: block; }
+    .trace-ribbon { position: absolute; left: 62px; top: 836px; width: 1796px; height: 116px; z-index: 40; display: flex; align-items: center; gap: 14px; padding: 0 20px 0 22px; border-radius: 10px; border: 1px solid rgba(233,154,101,.48); background: rgba(9,14,16,.955); box-shadow: 0 22px 50px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.04); }
+    .trace-label { width: 136px; flex-shrink: 0; }
+    .trace-label .k { font-family: var(--mono); font-size: 11px; font-weight: 600; letter-spacing: .15em; color: var(--copper); text-transform: uppercase; line-height: 1; }
+    .trace-label .v { font-family: var(--display); font-size: 19px; font-weight: 700; letter-spacing: -.02em; line-height: 1.15; margin-top: 7px; color: var(--ink); }
+    .trace-chain { flex: 1; display: flex; align-items: center; justify-content: space-between; gap: 5px; min-width: 0; }
+    .trace-chain .chain-node { padding: 10px 11px 11px 11px; gap: 5px; }
+    .trace-chain .chain-node .role { font-size: 10px; letter-spacing: .12em; }
+    .trace-chain .chain-node .name { font-size: 17.5px; letter-spacing: -.015em; }
+    .trace-chain .chain-arrow { font-size: 11px; gap: 1px; }
+    .trace-chain .chain-arrow i { font-size: 14px; line-height: 1; }
+    .trace-hit { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border-radius: 10px; pointer-events: none; }
+    #s1-node-maya { opacity: 1; }
+    #s1-arrow-1, #s1-node-nexus, #s1-arrow-2, #s1-node-mcp, #s1-arrow-3, #s1-node-svc, #s1-arrow-4, #s1-node-prod { opacity: 0; }
+    #s1-node-prod .name { color: var(--coral); }
+    #s1-callout { left: 1368px; top: 68px; width: 458px; z-index: 45; }
+    #s1-callout .big { font-size: 46px; margin-top: 8px; }
+    #s1-callout .sub { font-size: 18px; margin-top: 7px; }
+    #s1-outline { left: 972px; top: 392px; width: 640px; height: 362px; z-index: 35; }
+    #s1-mark { position: absolute; left: 70px; top: 32px; z-index: 45; display: flex; align-items: center; gap: 13px; opacity: 0; }
+    #s1-mark .bar { width: 34px; height: 2px; background: var(--copper); }
+    #s1-mark .txt { font-family: var(--mono); font-size: 14px; font-weight: 600; letter-spacing: .17em; color: var(--ink); text-transform: uppercase; }
+    #s1-mark .txt span { color: var(--copper); }
+  </style>
+
+  <div id="root" class="scene" data-composition-id="s1" data-width="1920" data-height="1080">
+    <div class="stage">
+      <div class="s1-shot" id="s1-shot-a">
+        <div class="camera" id="s1-cam-a" data-layout-allow-overflow>
+          <video id="s1-hero-video" class="clip" data-start="0" data-duration="6.5" data-track-index="1" src="assets/footage/s1_landing_hero.mp4" muted playsinline preload="auto"></video>
+        </div>
+      </div>
+      <div class="s1-shot" id="s1-shot-b">
+        <div id="s1-cam-b" data-layout-allow-overflow>
+          <video id="s1-proof-video" data-hf-media-start-basis="local" class="clip" data-start="6.5" data-duration="9.5" data-track-index="2" data-media-start="0" src="assets/footage/s1_landing_proof.mp4" muted playsinline preload="auto"></video>
+        </div>
+      </div>
+
+      <div class="layer">
+        <div id="s1-mark"><span class="bar"></span><span class="txt"><span>01</span> · ONE THREAD</span></div>
+        <div id="s1-outline" class="outline-box mint"></div>
+        <div id="s1-callout" class="anno plate mint">
+          <div class="kicker mint">SIMULATED FIX · EXECUTABLE PROOF</div>
+          <div class="big">Invariant flips to <span class="mint">PASS</span></div>
+          <div class="sub">Legacy ETL AssumeRole severed · legitimate staging access preserved</div>
+        </div>
+      </div>
+
+      <div class="trace-ribbon" id="s1-ribbon">
+        <div class="trace-label">
+          <div class="k">TRACE / 001</div>
+          <div class="v">4 hops to<br />production</div>
+        </div>
+        <div class="trace-chain">
+          <div class="chain-node start" id="s1-node-maya"><span class="role">HUMAN</span><span class="name">Maya Chen (BI Analyst)</span></div>
+          <div class="chain-arrow" id="s1-arrow-1"><b>INVOKES</b><i>→</i></div>
+          <div class="chain-node mid" id="s1-node-nexus"><span class="role">AI AGENT</span><span class="name">Nexus Reporting Agent</span></div>
+          <div class="chain-arrow" id="s1-arrow-2"><b>CONNECTS_TO</b><i>→</i></div>
+          <div class="chain-node mid" id="s1-node-mcp"><span class="role">MCP SERVER</span><span class="name">MCP Warehouse Bridge</span></div>
+          <div class="chain-arrow" id="s1-arrow-3"><b>ASSUMES_ROLE</b><i>→</i></div>
+          <div class="chain-node mid" id="s1-node-svc"><span class="role">SERVICE · UNOWNED</span><span class="name">svc-etl-legacy-sync</span></div>
+          <div class="chain-arrow" id="s1-arrow-4"><b>WRITES</b><i>→</i></div>
+          <div class="chain-node hot" id="s1-node-prod"><span class="role">DATABASE · CRITICAL</span><span class="name">Production Customer Records</span></div>
+        </div>
+        <div class="trace-hit" id="s1-hit"></div>
+      </div>
+
+      <div class="band" id="s1-band">
+        <div class="band-left">
+          <div class="band-kicker">01 <span>/ 08</span> · THE THREAD</div>
+          <div class="band-title">One identity. One thread.</div>
+        </div>
+        <div class="band-mid" id="s1-caps">
+          <div class="cap" data-in="0.35" data-out="4.64">Maya Chen is a BI analyst. She has one <em>AI agent</em>.</div>
+          <div class="cap" data-in="4.66" data-out="10.52">Follow the trust, and that agent can reach <b>production customer records</b> through a legacy service account.</div>
+          <div class="cap" data-in="10.54" data-out="14.62">Threadglass shows you the whole thread — <em>before an attacker does</em>.</div>
+        </div>
+        <div class="band-right">
+          <div class="band-time">00:00 <span>/ 03:00</span></div>
+          <div class="band-track"><div class="band-fill" id="s1-prog"></div></div>
+          <div class="band-brand">THREADGLASS · HOW IT WORKS</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const tl = gsap.timeline({ paused: true });
+      TG.cam(tl, '#s1-cam-a', [
+        { t: 0, s: 1.015, x: -14, y: -3 },
+        { t: 6.4, s: 1.065, x: -62, y: -14, dur: 6.4, ease: 'none' }
+      ]);
+      TG.cam(tl, '#s1-cam-b', [
+        { t: 0, s: 1.04, x: -38, y: 0 },
+        { t: 7.9, s: 1.1, x: -96, y: 0, dur: 1.3, ease: 'power2.out' }
+      ]);
+
+      // Opening mark arrives on the first frames, never a blank frame.
+      tl.fromTo('#s1-mark', { opacity: 0, x: -12 }, { opacity: 1, x: 0, duration: 0.32, ease: 'power3.out' }, 0.04);
+
+      // Chain reveal, timed to the narration.
+      tl.fromTo('#s1-node-maya', { opacity: 0.001, x: -10 }, { opacity: 1, x: 0, duration: 0.22, ease: 'power2.out' }, 0);
+      TG.in(tl, '#s1-arrow-1', 0.52, { y: 0, dur: 0.18, blur: 0 });
+      TG.in(tl, '#s1-node-nexus', 0.86, { y: 6, dur: 0.24 });
+      TG.in(tl, '#s1-arrow-2', 3.18, { y: 0, dur: 0.18, blur: 0 });
+      TG.in(tl, '#s1-node-mcp', 3.52, { y: 6, dur: 0.24 });
+      TG.in(tl, '#s1-arrow-3', 4.42, { y: 0, dur: 0.18, blur: 0 });
+      TG.in(tl, '#s1-node-svc', 4.76, { y: 6, dur: 0.24 });
+      TG.in(tl, '#s1-arrow-4', 5.56, { y: 0, dur: 0.18, blur: 0 });
+      TG.in(tl, '#s1-node-prod', 5.9, { y: 6, dur: 0.26 });
+
+      // Whole-thread emphasis when the line lands.
+      tl.fromTo('#s1-hit', { boxShadow: '0 0 0 0 rgba(240,113,103,0)', border: '1px solid rgba(240,113,103,0)' }, { boxShadow: '0 0 0 2px rgba(240,113,103,.45), 0 0 42px rgba(240,113,103,.22)', border: '1px solid rgba(240,113,103,.55)', duration: 0.45, ease: 'power2.out', immediateRender: false }, 6.1);
+      tl.to('#s1-hit', { boxShadow: '0 0 0 0 rgba(240,113,103,0)', border: '1px solid rgba(240,113,103,0)', duration: 0.9, ease: 'power2.inOut' }, 10.45);
+
+      // Proof shot: the fix click lands around 8.8s of the scene.
+      TG.in(tl, '#s1-outline', 8.86, { y: 0, dur: 0.36, blur: 0 });
+      TG.in(tl, '#s1-callout', 9.05, { y: 16, dur: 0.36 });
+      TG.out(tl, '#s1-callout', 15.42, { dur: 0.24 });
+      TG.out(tl, '#s1-outline', 15.42, { dur: 0.24, y: 0 });
+
+      // Cut at 6.5s: dim the mark's first-shot measure in favour of the proof shot.
+      tl.to('#s1-mark .txt', { color: '#E9E7DF', duration: 0.25 }, 6.5);
+
+      TG.band(tl, 's1', { start: 0, dur: 16 });
+      window.__timelines['s1'] = tl;
+    })();
+  </script>
+</template>
+

@@ -1,0 +1,14 @@
+﻿import pw from '../tooling/node_modules/playwright-core/index.js';
+const { chromium } = pw;
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const exe = 'C:/Users/HP/AppData/Local/ms-playwright/chromium-1260/chrome-win64/chrome.exe';
+const browser = await chromium.launch({ executablePath: exe, headless: true, args: ['--force-device-scale-factor=1', '--allow-file-access-from-files'] });
+const page = await browser.newPage({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1 });
+const url = pathToFileURL(path.resolve('thumbnail.html')).href;
+await page.goto(url, { waitUntil: 'load' });
+await page.evaluate(() => document.fonts.ready);
+await page.waitForTimeout(700);
+await page.screenshot({ path: '../threadglass-thumbnail-1920x1080.png' });
+console.log('fonts', await page.evaluate(() => Array.from(document.fonts).map(f => f.family + ':' + f.status).join(', ')));
+await browser.close();

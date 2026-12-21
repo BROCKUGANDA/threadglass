@@ -1,0 +1,360 @@
+{
+  "Command Overview": {
+    "headings": [
+      "41 Multi-Hop Exposure Findings Active Across 4 Critical Assets",
+      "Operations Quick Actions",
+      "Priority Indirect Exposure Paths",
+      "PathSpec Invariant Status",
+      "Identity Universe Breakdown",
+      "Recent Cryptographic Audit Activity"
+    ],
+    "buttons": [
+      "Capabilities Suite",
+      "3D Telemetry Hub",
+      "Setup Wizard",
+      "Open Thread Map",
+      "Simulate Blast Radius",
+      "Ask AI Analyst",
+      "Start 7-Stage Guided Tour",
+      "Open Onboarding Hub",
+      "Run PathSpec Suite",
+      "Capture Snapshot",
+      "Build Report",
+      "Reset Mitigations",
+      "Total Identities Mapped 34 8 unowned · 8 stale/orphaned",
+      "AI Agents & MCP Bridges 10 14 target cloud & SaaS assets",
+      "Open Exposure Findings 41 Mean path risk 77/100",
+      "PathSpec Invariants 3/5 PASS 2 invariant(s) currently failing",
+      "Inspect Connectors",
+      "View all paths",
+      "Critical Risk 93/100 Direct Critical Access from svc-etl-legacy-sync to Production Customer Records svc-etl-legacy-sync → prod-customer-ledger",
+      "Critical Risk 91/100 Indirect AI Agent Delegation Reaches Production Customer Records mcp-warehouse-bridge → svc-etl-legacy-sync → prod-customer-ledger",
+      "Critical Risk 89/100 Indirect AI Agent Delegation Reaches Production Customer Records nexus-reporting-agent → mcp-warehouse-bridge → svc-etl-legacy-sync → prod-customer-ledger",
+      "Critical Risk 88/100 Indirect Multi-Hop Access from Noah Sterling (Departed SRE) to AWS IAM Control Plane noah-former-sre → tok-terraform-state → prod-iam-control-plane",
+      "Open Studio",
+      "Prevent AI Reporting Agent access to Production Customer Records nexus-reporting-agent → prod-customer-ledger FAIL"
+    ]
+  },
+  "Onboarding Hub": {
+    "headings": [
+      "Day-1 Launchpad & Role-Tailored Walkthrough",
+      "Choose Your Role Profile",
+      "10-Step Launch Checklist",
+      "First 5 Minutes Interactive Missions"
+    ],
+    "buttons": [
+      "Start 7-Stage Guided Tour",
+      "Trace Flagship 4-Hop Chain",
+      "Setup Wizard",
+      "Resume Next →",
+      "Security Engineer Multi-hop identity-to-asset blast radius",
+      "CISO / Executive Crown-asset exposure score & reduction deltas",
+      "GRC & Compliance Lead Hash-chained evidence verification",
+      "Platform Infrastructure SRE Connector coverage & auth health monitoring",
+      "AI Governance Lead AI agent delegation & spawned sub-agents",
+      "All",
+      "Setup",
+      "Discovery",
+      "Governance",
+      "Automation",
+      "Open Wizard",
+      "Check Connectors",
+      "Open 3D Hub",
+      "Open Thread Map",
+      "Run PathSpec"
+    ]
+  },
+  "Capabilities Suite": {
+    "headings": [
+      "Threat Hunting, Compliance Readiness, Policy-as-Code & SOAR Automation",
+      "12 Live Security & Hygiene Diagnostics",
+      "Full Platform Capability Directory (60 Modules)"
+    ],
+    "buttons": [
+      "Onboarding Hub",
+      "Capture Snapshot",
+      "Capabilities & Scanners",
+      "Threat Hunts & Ownership",
+      "Compliance Frameworks",
+      "Policy-as-Code Exports",
+      "Alerts, Watchlist & SOAR",
+      "Time-Machine Diffs",
+      "High 4 Non-Human Shadow Admin Identities 4 non-human workload/service/token nodes hold full admin rights.",
+      "Critical 3 Unowned AI Agents & MCP Bridges 3 autonomous agents or MCP servers lack a registered human owner.",
+      "Critical 8 Departed / Stale Account Credential Drift 8 stale or orphaned identities still carry active edges.",
+      "High 2 Cross-Environment Privilege Bleed (Non-Prod -> Prod) 2 active trust edges cross from staging/dev directly into production across 4 crown assets.",
+      "High 7 Unowned Elevated Accounts 7 elevated/admin principals have no accountable steward.",
+      "Medium 1 Circular Role & Delegation Loops 1 mutually trusting delegation cycle(s) detected in active graph.",
+      "High 3 Expired Permissions Still Traversable 3 permission grant(s) passed expiration timestamps yet remain active.",
+      "Medium 3 External Vendor Access Footprint 3 third-party vendor/contractor identities mapped in graph.",
+      "Low 0 High Fan-Out MCP Protocol Servers 0 MCP servers fan out to >= 2 downstream roles or data stores.",
+      "Medium 2 Write-Capable OAuth Applications 2 connected OAuth apps hold write/admin/export scopes.",
+      "Medium 1 Degraded Connector Telemetry Coverage 1 connector(s) report degraded/incomplete auth coverage.",
+      "Critical 20 Multi-Finding Chokepoint Bridges 20 bridge edges appear in 2+ separate critical exposure findings.",
+      "Identity Hygiene Launch → Shadow Admin Privilege Scanner Identifies non-human accounts holding administrative rights.",
+      "Identity Hygiene Launch → Departed & Stale Account Detector Flags expired tokens and orphaned identities with live edges.",
+      "Identity Hygiene Launch → Bulk Identity Owner Assignment Assign engineering stewards to unowned accounts in real time.",
+      "Identity Hygiene Launch → Unowned Account Hygiene Filter Isolates all identities missing accountability metadata."
+    ]
+  },
+  "3D Telemetry Hub": {
+    "headings": [
+      "Interactive Service Topology & Live Performance Observatory",
+      "Mesh Throughput Telemetry Window",
+      "Production Customer Records",
+      "All Mapped Core Hubs & Perimeter Connectors (13)"
+    ],
+    "buttons": [
+      "Pause Stream",
+      "Setup Wizard",
+      "Hide Controls",
+      "Orbital View",
+      "Crown Core",
+      "Top Telemetry",
+      "Refocus Selected",
+      "Reset Orbit",
+      "Pause Live",
+      "Throughput",
+      "P95 Latency",
+      "Error Rate",
+      "Inject Latency Spike",
+      "Simulate Cut edge-flagship-4-ledger",
+      "Inspect in Thread Map",
+      "Ask AI Analyst",
+      "CRITICAL CORE Production Customer Records Crown Database 68ms 420 rps",
+      "CRITICAL CORE Nexus Reporting Agent Autonomous AI Agent 77ms 465 rps",
+      "CRITICAL CORE MCP Warehouse Bridge MCP Protocol Server 86ms 510 rps",
+      "CRITICAL CORE AWS IAM Control Plane Privileged Control Plane 95ms 555 rps",
+      "CRITICAL CORE svc-etl-legacy-sync Unowned Service Account 104ms 600 rps",
+      "NOMINAL INGRESS Okta Workforce & B2B Directory Identity Providers 18ms 128 rps",
+      "NOMINAL MESH AWS IAM & EKS OIDC Federation Cloud Platforms 23ms 130 rps",
+      "NOMINAL INGRESS GitHub Enterprise Cloud Development Platforms 28ms 126 rps"
+    ]
+  },
+  "Setup Wizard": {
+    "headings": [
+      "Configure Workspace, Telemetry Mesh & PathSpec Guardrails",
+      "1. Organization Workspace & Data Residency"
+    ],
+    "buttons": [
+      "1 Tenant & Identity Workspace scope, domain & residency",
+      "2 Telemetry Sources IdP, Cloud, AI Agent & MCP connectors",
+      "3 Guardrail Policies Hop bounds, PathSpec & governance",
+      "4 Verify & Provision Review manifest & commit workspace",
+      "Update Active",
+      "Create New Tenant",
+      "Foundation Up to 10k identities · PathSpec CI CLI",
+      "Professional 100k identities · Counterfactual Lab + SIEM",
+      "Enterprise Unlimited AI agents · Separation of Duties + Gemini",
+      "Previous Step",
+      "Continue to Step 2"
+    ]
+  },
+  "Identity Universe": {
+    "headings": [],
+    "buttons": [
+      "Export CSV"
+    ]
+  },
+  "Thread Map": {
+    "headings": [],
+    "buttons": [
+      "Neighborhood",
+      "Clear Highlight",
+      "Isolate Traced Chain",
+      "Inspect Nexus Reporting Agent"
+    ]
+  },
+  "Exposure Paths": {
+    "headings": [
+      "Discovered Multi-Hop Attack Paths (41)",
+      "Direct Critical Access from svc-etl-legacy-sync to Production Customer Records"
+    ],
+    "buttons": [
+      "Critical 93/100 Direct Critical Access from svc-etl-legacy-sync to Production Customer Records expired active_grant · Owner: Unassigned (SecOps Triage)",
+      "Critical 91/100 Indirect AI Agent Delegation Reaches Production Customer Records expired active_grant · Owner: Data Engineering",
+      "Critical 89/100 Indirect AI Agent Delegation Reaches Production Customer Records expired active_grant · Owner: Revenue Operations",
+      "Critical 88/100 Indirect Multi-Hop Access from Noah Sterling (Departed SRE) to AWS IAM Control Plane expired active_grant · Owner: Unassigned (SecOps Triage)",
+      "Critical 87/100 Indirect Multi-Hop Access from Maya Chen (BI Analyst) to Production Customer Records expired active_grant · Owner: Revenue Operations",
+      "Critical 83/100 Indirect AI Agent Delegation Reaches Production Treasury KMS Vault excessive agent_delegation · Owner: Data Engineering",
+      "Critical 83/100 Direct Critical Access from Terraform Cloud API Token to AWS IAM Control Plane excessive agent_delegation · Owner: Cloud Infrastructure",
+      "High 81/100 Indirect AI Agent Delegation Reaches Production Treasury KMS Vault excessive agent_delegation · Owner: Revenue Operations",
+      "High 80/100 Direct Critical Access from Marcus Vance (CISO) to AWS IAM Control Plane indirect access · Owner: Security Leadership",
+      "High 80/100 Direct Critical Access from Elena Rostova (Staff SecEng) to AWS IAM Control Plane indirect access · Owner: Identity Security",
+      "High 80/100 Indirect AI Agent Delegation Reaches AWS IAM Control Plane excessive agent_delegation · Owner: Unassigned (SecOps Triage)",
+      "High 80/100 Direct Critical Access from GitHub Actions Prod Runner to AWS IAM Control Plane excessive agent_delegation · Owner: Cloud Infrastructure",
+      "High 80/100 Direct Critical Access from KMS Secret Rotator to Production Treasury KMS Vault excessive agent_delegation · Owner: Identity Security",
+      "High 79/100 Indirect Multi-Hop Access from Maya Chen (BI Analyst) to Production Treasury KMS Vault indirect access · Owner: Revenue Operations",
+      "High 79/100 Indirect AI Agent Delegation Reaches Northstar Core Monorepo excessive agent_delegation · Owner: Unassigned (SecOps Triage)",
+      "High 79/100 Direct Critical Access from svc-etl-legacy-sync to Production Treasury KMS Vault excessive agent_delegation · Owner: Unassigned (SecOps Triage)",
+      "High 78/100 Indirect Multi-Hop Access from Elena Rostova (Staff SecEng) to Production Treasury KMS Vault indirect access · Owner: Identity Security",
+      "High 78/100 Indirect Multi-Hop Access from Liam Carter (Contractor) to AWS IAM Control Plane external trust · Owner: Unassigned (SecOps Triage)",
+      "High 78/100 Indirect AI Agent Delegation Reaches AWS IAM Control Plane excessive agent_delegation · Owner: Developer Productivity",
+      "High 78/100 Indirect AI Agent Delegation Reaches Executive Slack Archive expired active_grant · Owner: Unassigned (SecOps Triage)",
+      "High 78/100 Direct Critical Access from Legacy Slack Archiver App to Executive Slack Archive expired active_grant · Owner: Unassigned (SecOps Triage)",
+      "High 77/100 Indirect Multi-Hop Access from Devon Brooks (Platform SRE) to AWS IAM Control Plane indirect access · Owner: Cloud Infrastructure",
+      "High 77/100 Indirect Non-Human Delegation from Legacy Build Bot PAT Reaches AWS IAM Control Plane excessive agent_delegation · Owner: Unassigned (SecOps Triage)",
+      "High 76/100 Indirect AI Agent Delegation Reaches Northstar Core Monorepo excessive agent_delegation · Owner: Developer Productivity"
+    ]
+  },
+  "Counterfactual Lab": {
+    "headings": [
+      "Scenario Parameters",
+      "Counterfactual Mitigations"
+    ],
+    "buttons": [
+      "Save Snapshot Scenario",
+      "Prompt Injection Compromise: Nexus Reporting Agent nexus-reporting-agent · 5 hops",
+      "Contractor Workstation Credential Phish liam-contractor-ui · 6 hops",
+      "Orphaned Support Agent Webhook Hijack shadow-support-agent · 4 hops",
+      "Play Propagation",
+      "Promote Fix to Remediation Studio"
+    ]
+  },
+  "PathSpec Studio": {
+    "headings": [
+      "PathSpec Rule Library (5)"
+    ],
+    "buttons": [
+      "New Rule",
+      "CI JSON Output",
+      "Run All Suite",
+      "FAIL Critical Prevent AI Reporting Agent access to Production Customer Records nexus-reporting-agent → prod-customer-ledger",
+      "PASS Critical Block Contractor Escalation to AWS IAM Control Plane liam-contractor-ui → prod-iam-control-plane",
+      "FAIL High Block Unapproved MCP Server Access to Core Monorepo mcp-repo-indexer → github-core-monorepo",
+      "PASS Critical Isolate External Tax Partner from Treasury KMS Vault ext-vendor-meridian → prod-treasury-vault",
+      "PASS Medium Preserve Legitimate Reporting Agent Access to Staging Analytics Mart nexus-reporting-agent → staging-analytics-mart",
+      "YAML Policy Editor",
+      "Structured Builder",
+      "Save & Evaluate",
+      "Re-run Rule",
+      "Draft Fix for edge-flagship-3-bridge",
+      "Explain Verdict"
+    ]
+  },
+  "Findings": {
+    "headings": [
+      "Deterministic Graph Exposure Findings (41)",
+      "Direct Critical Access from svc-etl-legacy-sync to Production Customer Records"
+    ],
+    "buttons": [
+      "Critical 93/100 Direct Critical Access from svc-etl-legacy-sync to Production Customer Records expired active_grant · Owner: Unassigned (SecOps Triage)",
+      "Critical 91/100 Indirect AI Agent Delegation Reaches Production Customer Records expired active_grant · Owner: Data Engineering",
+      "Critical 89/100 Indirect AI Agent Delegation Reaches Production Customer Records expired active_grant · Owner: Revenue Operations",
+      "Critical 88/100 Indirect Multi-Hop Access from Noah Sterling (Departed SRE) to AWS IAM Control Plane expired active_grant · Owner: Unassigned (SecOps Triage)",
+      "Critical 87/100 Indirect Multi-Hop Access from Maya Chen (BI Analyst) to Production Customer Records expired active_grant · Owner: Revenue Operations",
+      "Critical 83/100 Indirect AI Agent Delegation Reaches Production Treasury KMS Vault excessive agent_delegation · Owner: Data Engineering",
+      "Critical 83/100 Direct Critical Access from Terraform Cloud API Token to AWS IAM Control Plane excessive agent_delegation · Owner: Cloud Infrastructure",
+      "High 81/100 Indirect AI Agent Delegation Reaches Production Treasury KMS Vault excessive agent_delegation · Owner: Revenue Operations",
+      "High 80/100 Direct Critical Access from Marcus Vance (CISO) to AWS IAM Control Plane indirect access · Owner: Security Leadership",
+      "High 80/100 Direct Critical Access from Elena Rostova (Staff SecEng) to AWS IAM Control Plane indirect access · Owner: Identity Security",
+      "High 80/100 Indirect AI Agent Delegation Reaches AWS IAM Control Plane excessive agent_delegation · Owner: Unassigned (SecOps Triage)",
+      "High 80/100 Direct Critical Access from GitHub Actions Prod Runner to AWS IAM Control Plane excessive agent_delegation · Owner: Cloud Infrastructure",
+      "High 80/100 Direct Critical Access from KMS Secret Rotator to Production Treasury KMS Vault excessive agent_delegation · Owner: Identity Security",
+      "High 79/100 Indirect Multi-Hop Access from Maya Chen (BI Analyst) to Production Treasury KMS Vault indirect access · Owner: Revenue Operations",
+      "High 79/100 Indirect AI Agent Delegation Reaches Northstar Core Monorepo excessive agent_delegation · Owner: Unassigned (SecOps Triage)",
+      "High 79/100 Direct Critical Access from svc-etl-legacy-sync to Production Treasury KMS Vault excessive agent_delegation · Owner: Unassigned (SecOps Triage)",
+      "High 78/100 Indirect Multi-Hop Access from Elena Rostova (Staff SecEng) to Production Treasury KMS Vault indirect access · Owner: Identity Security",
+      "High 78/100 Indirect Multi-Hop Access from Liam Carter (Contractor) to AWS IAM Control Plane external trust · Owner: Unassigned (SecOps Triage)",
+      "High 78/100 Indirect AI Agent Delegation Reaches AWS IAM Control Plane excessive agent_delegation · Owner: Developer Productivity",
+      "High 78/100 Indirect AI Agent Delegation Reaches Executive Slack Archive expired active_grant · Owner: Unassigned (SecOps Triage)",
+      "High 78/100 Direct Critical Access from Legacy Slack Archiver App to Executive Slack Archive expired active_grant · Owner: Unassigned (SecOps Triage)",
+      "High 77/100 Indirect Multi-Hop Access from Devon Brooks (Platform SRE) to AWS IAM Control Plane indirect access · Owner: Cloud Infrastructure",
+      "High 77/100 Indirect Non-Human Delegation from Legacy Build Bot PAT Reaches AWS IAM Control Plane excessive agent_delegation · Owner: Unassigned (SecOps Triage)",
+      "High 76/100 Indirect AI Agent Delegation Reaches Northstar Core Monorepo excessive agent_delegation · Owner: Developer Productivity"
+    ]
+  },
+  "Remediation Studio": {
+    "headings": [
+      "Remediation Queue (2)",
+      "Sever MCP Warehouse Bridge ASSUMES_ROLE to svc-etl-legacy-sync"
+    ],
+    "buttons": [
+      "PROPOSED -84 risk Sever MCP Warehouse Bridge ASSUMES_ROLE to svc-etl-legacy-sync Edge: edge-flagship-3-bridge · Proposed by elena-rostova-eng",
+      "SIMULATED -79 risk Revoke Unowned Legacy Build Bot PAT & Quarantine Self-Hosted MCP Edge: edge-contractor-3-pat · Proposed by devon-brooks-devops",
+      "Switch to Marcus Vance (CISO)",
+      "1. Simulate & Verify Preservation",
+      "2. Approve (CISO/Owner)",
+      "3. Apply to Simulation & Re-Verify",
+      "Rollback Simulation"
+    ]
+  },
+  "Evidence Vault": {
+    "headings": [],
+    "buttons": [
+      "Re-Verify Chain",
+      "Export CSV",
+      "Export Vault JSON",
+      "Evidence Records (5)",
+      "Append-Only Audit Log (3)",
+      "ev-005 · observation · Snowflake tg-7d3c2865fa03eb6063750… Legitimate reporting query grant: BI Read-Replica Proxy holds SELECT-only privileges on Staging Analytics Mart. Related: edge-legit-2 · Confidence: confirmed · Redaction: clean",
+      "ev-004 · observation · GitHub Enterprise tg-599c0ffbc8a4c7551b21f… Unowned classic PAT with admin:org_hook reachable from unapproved MCP Repo Indexer. Related: edge-contractor-3-pat · Confidence: confirmed · Redaction: redacted",
+      "ev-003 · pathspec_run · PathSpec Engine tg-7e311e08b655284d034e8… Baseline PathSpec run FAILED: Nexus Reporting Agent reaches Production Customer Records in 3 hops via MCP Warehouse Bridge. Related: deny-reporting-agent-prod-ledger · Confidence: confirmed · Redaction: clean",
+      "ev-002 · observation · AWS IAM / RDS tg-da3e7dfc5a944db7ca93d… Expired credential (rotation deadline 2026-05-01) attached to unowned svc-etl-legacy-sync still holds rds:ReadWrite(*) on prod-customer-ledger. Related: edge-flagship-4-ledger · Confidence: confirmed · Redaction: redacted",
+      "ev-001 · observation · AWS IAM tg-488ecca56fa1b7c9fd853… Trust policy on svc-etl-legacy-sync permits sts:AssumeRole from MCP Warehouse Bridge workload principal. Related: edge-flagship-3-bridge · Confidence: confirmed · Redaction: clean"
+    ]
+  },
+  "Integrations": {
+    "headings": [
+      "Identity & Telemetry Connectors (7 Categories)",
+      "Okta Workforce & B2B Directory",
+      "AWS IAM & EKS OIDC Federation",
+      "GitHub Enterprise Cloud",
+      "Anthropic MCP Registry & Gateway",
+      "AI Agent Runtime Mesh",
+      "Snowflake Data Cloud",
+      "Slack Enterprise Grid",
+      "Datadog Cloud SIEM"
+    ],
+    "buttons": [
+      "Refresh Snapshot",
+      "Refresh Snapshot",
+      "Refresh Snapshot",
+      "Refresh Snapshot",
+      "Refresh Snapshot",
+      "Refresh Snapshot",
+      "Re-authenticate & Repair Sync",
+      "Refresh Snapshot",
+      "View Projected Graph in Thread Map →",
+      "Project Snapshot to Graph"
+    ]
+  },
+  "Reports": {
+    "headings": [
+      "Executive Risk Summary"
+    ],
+    "buttons": [
+      "Executive Risk Summary",
+      "Identity Exposure Report",
+      "AI Agent & MCP Access Report",
+      "Attack-Path Findings Report",
+      "PathSpec Invariant Compliance",
+      "Remediation Verification Report",
+      "Audit Activity Log Report",
+      "Light Print Preview",
+      "CSV",
+      "JSON",
+      "Print"
+    ]
+  },
+  "Administration": {
+    "headings": [],
+    "buttons": [
+      "NORTHSTAR INDUSTRIES northstar-demo · ENTERPRISE",
+      "Create",
+      "Sign in with Google",
+      "Elena Rostova (Staff SecEng) Staff Security Engineer ENGINEER",
+      "Marcus Vance (CISO) Chief Information Security Officer CISO",
+      "Claire Moreau (Compliance) GRC & Audit Lead AUDITOR",
+      "Devon Brooks (Platform SRE) Platform Infrastructure SRE ENGINEER",
+      "Read-Only Observer Read-Only Stakeholder OBSERVER",
+      "ENABLED",
+      "Copper Ember",
+      "Electric Cyan",
+      "Signal Emerald",
+      "Comfortable Spacing",
+      "Compact SOC Density",
+      "Reset Local State"
+    ]
+  }
+}

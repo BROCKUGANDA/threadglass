@@ -1,0 +1,181 @@
+<template>
+  <style>
+    #root { position: absolute; inset: 0; }
+    #s8-anno-telemetry { left: 64px; top: 832px; width: 1010px; height: 118px; z-index: 40; padding: 14px 24px; }
+    #s8-anno-telemetry .big { font-size: 40px; margin-top: 6px; letter-spacing: -.035em; }
+    #s8-anno-telemetry .sub { font-size: 17px; margin-top: 4px; }
+
+    #s8-anno-ci { left: 64px; top: 824px; width: 1340px; height: 128px; z-index: 45; padding: 13px 24px 12px 24px; border-color: rgba(134,199,207,.7); }
+    #s8-anno-ci .kicker { font-size: 13px; }
+    .ci-row { display: flex; align-items: center; gap: 14px; margin-top: 9px; height: 46px; }
+    .ci-row .prompt { font-family: var(--mono); font-size: 28px; font-weight: 600; color: var(--copper); }
+    .ci-row .cmd { font-family: var(--mono); font-size: 28px; font-weight: 500; color: var(--ink); white-space: nowrap; }
+    .ci-row .pill-status { font-size: 19px; padding: 7px 12px; margin-left: 6px; opacity: 0; }
+    #s8-anno-ci .sub { font-size: 16px; margin-top: 4px; }
+
+    /* End card */
+    .endcard { position: absolute; inset: 0; z-index: 80; background: radial-gradient(1200px 760px at 22% 42%, #132529 0%, #0B1012 56%, #070B0D 100%); overflow: hidden; opacity: 0; }
+    .endcard-grid { position: absolute; inset: 0; opacity: .55; background-image: linear-gradient(rgba(41,54,56,.32) 1px, transparent 1px), linear-gradient(90deg, rgba(41,54,56,.32) 1px, transparent 1px); background-size: 64px 64px; mask-image: radial-gradient(ellipse 76% 72% at 42% 48%, #000 18%, transparent 80%); }
+    #s8-rings { position: absolute; left: 90px; top: 8px; width: 940px; height: 940px; opacity: .92; transform-origin: 50% 50%; }
+    .endcard-kicker { position: absolute; left: 106px; top: 108px; display: flex; align-items: center; gap: 16px; font-family: var(--mono); font-size: 16px; font-weight: 600; letter-spacing: .18em; text-transform: uppercase; color: var(--copper); }
+    .endcard-kicker .bar { display: inline-block; width: 44px; height: 2px; background: var(--copper); }
+    .endcard-kicker .dim { color: var(--faint); font-weight: 500; }
+    #s8-lines { position: absolute; left: 104px; top: 188px; width: 1760px; height: 460px; }
+    .endcard-line { position: absolute; left: 0; font-family: var(--display); font-weight: 700; letter-spacing: -.05em; font-size: 104px; line-height: 1.0; color: var(--ink); white-space: nowrap; opacity: 0; }
+    #s8-line-1 { top: 0; }
+    #s8-line-2 { top: 126px; }
+    #s8-line-3 { top: 252px; }
+    .endcard-line .copper { color: var(--copper); } .endcard-line .cyan { color: var(--cyan); } .endcard-line .mint { color: var(--mint); }
+    .endcard-line .num { font-family: var(--mono); font-size: 22px; font-weight: 600; color: var(--faint); letter-spacing: .08em; display: inline-block; vertical-align: middle; margin-right: 26px; transform: translateY(-12px); }
+
+    #s8-brand { position: absolute; left: 104px; top: 296px; width: 1720px; height: 420px; opacity: 0; }
+    #s8-brand-rule { position: absolute; left: 0; top: 0; width: 150px; height: 4px; background: var(--copper); transform-origin: 0 50%; transform: scaleX(0); }
+    #s8-brand-lock { position: absolute; left: 0; top: 58px; display: flex; align-items: center; gap: 30px; }
+    #s8-brand-mark { width: 132px; height: 132px; flex-shrink: 0; transform-origin: 50% 50%; opacity: 0; }
+    #s8-brand-word { font-family: var(--display); font-weight: 700; font-size: 122px; letter-spacing: .075em; line-height: 1; color: var(--ink); white-space: nowrap; opacity: 0; }
+    #s8-brand-tag { position: absolute; left: 4px; top: 226px; font-family: var(--body); font-size: 37px; font-weight: 500; letter-spacing: -.01em; color: var(--muted); white-space: nowrap; opacity: 0; }
+    #s8-brand-tag b { color: var(--ink); font-weight: 700; }
+    #s8-brand-meta { position: absolute; left: 4px; top: 308px; display: flex; align-items: center; gap: 16px; font-family: var(--mono); font-size: 15px; font-weight: 500; letter-spacing: .1em; text-transform: uppercase; color: var(--faint); white-space: nowrap; opacity: 0; }
+    #s8-brand-meta .sep { width: 5px; height: 5px; border-radius: 50%; background: var(--copper); opacity: .8; }
+    #s8-brand-meta b { color: var(--muted); font-weight: 500; }
+    .endcard-foot { position: absolute; right: 60px; bottom: 128px; text-align: right; font-family: var(--mono); font-size: 13px; line-height: 1.75; letter-spacing: .11em; text-transform: uppercase; color: var(--faint); opacity: 0; }
+  </style>
+
+  <div id="root" class="scene" data-composition-id="s8" data-width="1920" data-height="1080">
+    <div class="stage">
+      <div class="camera" id="s8-camera" data-layout-allow-overflow>
+        <video id="s8-telemetry-video" class="clip" data-start="0" data-duration="4.8" data-track-index="1" data-media-start="0.2" data-playback-rate="1.1" src="assets/footage/s8_telemetry.mp4" muted playsinline preload="auto"></video>
+        <video id="s8-integrations-video" data-hf-media-start-basis="local" class="clip" data-start="4.8" data-duration="4.2" data-track-index="2" data-media-start="0" data-playback-rate="1.25" src="assets/footage/s8_integrations.mp4" muted playsinline preload="auto"></video>
+      </div>
+
+      <div class="layer">
+        <div id="s8-anno-telemetry" class="anno plate cyan">
+          <div class="kicker cyan">3D TELEMETRY HUB · THE SAME GRAPH IN MOTION</div>
+          <div class="big">3,437 RPS · 108 ms p95 · <span class="gold">7 / 13 healthy</span></div>
+          <div class="sub">Simulated latency, throughput, and fault injection tied to real mitigation state</div>
+        </div>
+
+        <div id="s8-anno-ci" class="anno plate" data-layout-allow-occlusion>
+          <div class="kicker cyan">OPERATE · PATHSPEC CI GATE · EVERY CHANGE RE-TESTED</div>
+          <div class="ci-row">
+            <span class="prompt">$</span>
+            <span class="cmd" id="s8-cmd">npx tsx src/cli/threadglass.ts test</span>
+            <span class="pill-status fail" id="s8-ci-result">3 passed · 2 failed · exit 1</span>
+          </div>
+          <div class="sub">Merge only when reachability invariants flip green — keep every fixed exposure from coming back</div>
+        </div>
+      </div>
+
+      <!-- End card -->
+      <div class="endcard" id="s8-endcard">
+        <div class="endcard-grid" data-layout-ignore></div>
+        <svg id="s8-rings" data-layout-ignore data-layout-allow-overflow viewBox="0 0 940 940" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <circle cx="470" cy="470" r="430" stroke="#293638" stroke-width="1.4" stroke-dasharray="5 9"/>
+          <circle cx="470" cy="470" r="336" stroke="#E99A65" stroke-opacity=".5" stroke-width="1.5"/>
+          <circle cx="470" cy="470" r="242" stroke="#86C7CF" stroke-opacity=".5" stroke-width="1.5" stroke-dasharray="2 8"/>
+          <path d="M40 470 C190 250 750 250 900 470 C750 690 190 690 40 470 Z" stroke="#E99A65" stroke-opacity=".85" stroke-width="2"/>
+          <path d="M470 40 C700 190 700 750 470 900 C240 750 240 190 470 40 Z" stroke="#86C7CF" stroke-opacity=".85" stroke-width="2"/>
+          <line x1="176" y1="176" x2="764" y2="764" stroke="#E99A65" stroke-opacity=".32" stroke-width="1.4"/>
+          <line x1="764" y1="176" x2="176" y2="764" stroke="#86C7CF" stroke-opacity=".28" stroke-width="1.4"/>
+          <circle cx="470" cy="470" r="15" fill="#BCE4D3"/>
+          <circle cx="470" cy="470" r="34" stroke="#BCE4D3" stroke-opacity=".55" stroke-width="1.5"/>
+          <circle cx="40" cy="470" r="7" fill="#E99A65"/>
+          <circle cx="900" cy="470" r="7" fill="#E99A65"/>
+          <circle cx="470" cy="40" r="7" fill="#86C7CF"/>
+          <circle cx="470" cy="900" r="7" fill="#86C7CF"/>
+          <circle cx="900" cy="470" r="20" stroke="#E99A65" stroke-opacity=".55" stroke-width="1.5"/>
+        </svg>
+
+        <div class="endcard-kicker" id="s8-end-kicker" data-layout-allow-overlap><span class="bar"></span><span>HOW IT WORKS</span><span class="dim">/ END TO END</span></div>
+        <div id="s8-lines" data-layout-allow-overlap>
+          <div class="endcard-line" id="s8-line-1"><span class="num">01</span>Map <span class="cyan">the path.</span></div>
+          <div class="endcard-line" id="s8-line-2"><span class="num">02</span>Simulate <span class="copper">the blast radius.</span></div>
+          <div class="endcard-line" id="s8-line-3"><span class="num">03</span>Prove <span class="mint">the fix.</span></div>
+        </div>
+
+        <div id="s8-brand">
+          <div id="s8-brand-rule"></div>
+          <div id="s8-brand-lock">
+            <svg id="s8-brand-mark" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <circle cx="18" cy="18" r="14.5" stroke="#293638" stroke-width="1" stroke-dasharray="2 2"/>
+              <path d="M5 18C10.5 9.5 25.5 9.5 31 18C25.5 26.5 10.5 26.5 5 18Z" stroke="#E99A65" stroke-width="1.6" stroke-linecap="round"/>
+              <path d="M18 5C26.5 10.5 26.5 25.5 18 31C9.5 25.5 9.5 10.5 18 5Z" stroke="#86C7CF" stroke-width="1.5" stroke-linecap="round"/>
+              <line x1="8.5" y1="8.5" x2="27.5" y2="27.5" stroke="#E99A65" stroke-opacity=".45" stroke-width="1"/>
+              <circle cx="18" cy="18" r="2.75" fill="#BCE4D3"/>
+            </svg>
+            <div id="s8-brand-word">THREADGLASS</div>
+          </div>
+          <div id="s8-brand-tag">See where a single compromised identity can travel — <b>and prove the fix.</b></div>
+          <div id="s8-brand-meta"><span>Identity Attack-Path Intelligence</span><span class="sep"></span><span>Counterfactual Exposure Simulation</span><span class="sep"></span><span>Executable PathSpec Assurance</span></div>
+        </div>
+        <div class="endcard-foot" id="s8-end-foot">Synthetic Northstar demo dataset<br />Counterfactual simulation — live IAM is never mutated · Narration: AI voice</div>
+      </div>
+
+      <div class="band" id="s8-band">
+        <div class="band-left">
+          <div class="band-kicker">08 <span>/ 08</span> · THE LOOP</div>
+          <div class="band-title">Operate + close</div>
+        </div>
+        <div class="band-mid" id="s8-caps">
+          <div class="cap" data-in="0.30" data-out="4.02">Connect telemetry, and watch the same graph in <em>3D</em>.</div>
+          <div class="cap" data-in="4.04" data-out="8.85">Then rerun PathSpec in <b>CI</b>, and keep every exposure from coming back.</div>
+          <div class="cap" data-in="8.87" data-out="10.22"><em>Map the path.</em></div>
+          <div class="cap" data-in="10.24" data-out="11.92"><em>Simulate the blast radius.</em></div>
+          <div class="cap" data-in="11.94" data-out="13.42"><em>Prove the fix.</em></div>
+          <div class="cap" data-in="13.44" data-out="16.86"><b>Threadglass.</b> Identity attack-path intelligence, end to end.</div>
+        </div>
+        <div class="band-right">
+          <div class="band-time">02:42 <span>/ 03:00</span></div>
+          <div class="band-track"><div class="band-fill" id="s8-prog"></div></div>
+          <div class="band-brand">THREADGLASS · HOW IT WORKS</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const tl = gsap.timeline({ paused: true });
+      TG.cam(tl, '#s8-camera', [
+        { t: 0, s: 1.0, x: 0, y: 0 },
+        { t: 4.7, s: 1.035, x: -34, y: -12, dur: 4.7, ease: 'none' },
+        { t: 4.801, s: 1.03, x: 0, y: -4, dur: 0.001 }
+      ]);
+
+      TG.in(tl, '#s8-anno-telemetry', 0.75, { y: 16, dur: 0.34 });
+      TG.out(tl, '#s8-anno-telemetry', 4.5, { dur: 0.22 });
+
+      // CI gate plate
+      TG.in(tl, '#s8-anno-ci', 5.0, { y: 16, dur: 0.34 });
+      tl.fromTo('#s8-cmd', { clipPath: 'inset(0 100% 0 0)' }, { clipPath: 'inset(0 0% 0 0)', duration: 1.3, ease: 'none', immediateRender: false }, 5.35);
+      tl.fromTo('#s8-ci-result', { opacity: 0, scale: 0.92, transformOrigin: '50% 50%' }, { opacity: 1, scale: 1, duration: 0.28, ease: 'back.out(1.6)', immediateRender: false }, 6.75);
+
+      // End card cut at 9.0s.
+      tl.set('#s8-endcard', { opacity: 1 }, 9.0);
+      tl.set('#s8-anno-ci', { opacity: 0 }, 9.0);
+      tl.fromTo('#s8-rings', { rotation: -7 }, { rotation: 9, duration: 8.8, ease: 'none', immediateRender: false }, 9.0);
+      TG.in(tl, '#s8-end-kicker', 9.02, { y: 12, dur: 0.32 });
+      tl.fromTo('#s8-line-1', { opacity: 0, y: 34, filter: 'blur(10px)' }, { opacity: 1, y: 0, filter: 'blur(0px)', duration: 0.42, ease: 'power3.out', immediateRender: false }, 8.96);
+      tl.fromTo('#s8-line-2', { opacity: 0, y: 34, filter: 'blur(10px)' }, { opacity: 1, y: 0, filter: 'blur(0px)', duration: 0.42, ease: 'power3.out', immediateRender: false }, 10.18);
+      tl.fromTo('#s8-line-3', { opacity: 0, y: 34, filter: 'blur(10px)' }, { opacity: 1, y: 0, filter: 'blur(0px)', duration: 0.42, ease: 'power3.out', immediateRender: false }, 11.92);
+
+      // Lines leave, brand lands.
+      tl.to('#s8-line-1', { opacity: 0, y: -26, filter: 'blur(8px)', duration: 0.28, ease: 'power2.in' }, 13.24);
+      tl.to('#s8-line-2', { opacity: 0, y: -26, filter: 'blur(8px)', duration: 0.28, ease: 'power2.in' }, 13.28);
+      tl.to('#s8-line-3', { opacity: 0, y: -26, filter: 'blur(8px)', duration: 0.28, ease: 'power2.in' }, 13.32);
+      tl.to('#s8-end-kicker', { opacity: 0, y: -10, duration: 0.24, ease: 'power2.in' }, 13.22);
+
+      tl.set('#s8-brand', { opacity: 1 }, 13.44);
+      tl.fromTo('#s8-brand-rule', { scaleX: 0 }, { scaleX: 1, duration: 0.42, ease: 'power3.out', immediateRender: false }, 13.48);
+      tl.fromTo('#s8-brand-mark', { opacity: 0, scale: 0.62, rotation: -24 }, { opacity: 1, scale: 1, rotation: 0, duration: 0.5, ease: 'back.out(1.3)', transformOrigin: '50% 50%', immediateRender: false }, 13.52);
+      tl.fromTo('#s8-brand-word', { opacity: 0, x: -26, filter: 'blur(10px)' }, { opacity: 1, x: 0, filter: 'blur(0px)', duration: 0.48, ease: 'power3.out', immediateRender: false }, 13.58);
+      TG.in(tl, '#s8-brand-tag', 13.95, { y: 14, dur: 0.38 });
+      TG.in(tl, '#s8-brand-meta', 14.3, { y: 10, dur: 0.36 });
+      tl.fromTo('#s8-end-foot', { opacity: 0 }, { opacity: 1, duration: 0.45, ease: 'power2.out', immediateRender: false }, 14.15);
+
+      TG.band(tl, 's8', { start: 162.2, dur: 17.8 });
+      window.__timelines['s8'] = tl;
+    })();
+  </script>
+</template>
+

@@ -1,0 +1,180 @@
+1
+00:00:00,350 --> 00:00:04,640
+Maya Chen is a BI analyst. She has one AI agent.
+
+2
+00:00:04,660 --> 00:00:10,520
+Follow the trust, and that agent can reach production customer records through a legacy service account.
+
+3
+00:00:10,540 --> 00:00:14,620
+Threadglass shows you the whole thread — before an attacker does.
+
+4
+00:00:16,350 --> 00:00:22,720
+Open the workspace, and Command Overview answers one question: how exposed are we right now?
+
+5
+00:00:22,740 --> 00:00:26,090
+The posture is forty-four out of one hundred.
+
+6
+00:00:26,110 --> 00:00:30,590
+Forty-one exposure findings across forty-eight graph nodes and sixty-two typed edges.
+
+7
+00:00:30,610 --> 00:00:33,200
+Three of five PathSpec invariants pass.
+
+8
+00:00:33,220 --> 00:00:35,900
+And one connector has partial coverage.
+
+9
+00:00:37,350 --> 00:00:40,350
+Under the hood, connectors feed one identity graph:
+
+10
+00:00:40,370 --> 00:00:45,500
+Humans, AI agents, MCP servers, OAuth grants, API tokens, and service accounts.
+
+11
+00:00:45,520 --> 00:00:51,500
+Identity Universe surfaces who owns what, which grants are stale, and where agents lack an owner.
+
+12
+00:00:51,520 --> 00:00:53,480
+Thread Map traces the trust.
+
+13
+00:00:53,500 --> 00:00:58,120
+Here is Maya's chain: four hops, risk eighty-seven out of one hundred.
+
+14
+00:00:58,140 --> 00:01:01,550
+Every edge carries its type, confidence, and evidence.
+
+15
+00:01:03,550 --> 00:01:08,920
+Exposure Paths turns the graph into ranked findings, each scored across eight risk factors.
+
+16
+00:01:08,940 --> 00:01:10,620
+Now test the what-if.
+
+17
+00:01:10,640 --> 00:01:16,700
+In the Counterfactual Lab, play the compromise hop by hop: three reachable resources, two critical.
+
+18
+00:01:16,720 --> 00:01:18,760
+Then sever one bridge edge.
+
+19
+00:01:18,780 --> 00:01:24,580
+Reachable critical assets drop from two to zero — and the legitimate staging path stays green.
+
+20
+00:01:27,350 --> 00:01:28,800
+Findings are symptoms.
+
+21
+00:01:28,820 --> 00:01:32,860
+PathSpec turns the fix into an executable security regression test.
+
+22
+00:01:32,880 --> 00:01:38,220
+YAML declares what must never be reachable, and what legitimate access must survive.
+
+23
+00:01:38,240 --> 00:01:41,540
+Run the suite: three pass, two fail.
+
+24
+00:01:41,560 --> 00:01:45,620
+Apply the mitigation: the targeted invariant flips to pass,
+
+25
+00:01:45,640 --> 00:01:49,980
+while the unrelated failure keeps the suite exit code honest: one.
+
+26
+00:01:52,350 --> 00:01:56,280
+Remediation Studio walks the full lifecycle:
+
+27
+00:01:56,300 --> 00:01:59,650
+discover, analyze, propose, simulate, review, approve, apply, verify.
+
+28
+00:01:59,670 --> 00:02:05,220
+A simulated diff tests the fix, and checks that legitimate access is preserved.
+
+29
+00:02:05,240 --> 00:02:08,660
+The engineer who proposed it cannot approve it.
+
+30
+00:02:08,680 --> 00:02:12,350
+A CISO signs off, applies the change to the counterfactual snapshot,
+
+31
+00:02:12,370 --> 00:02:14,440
+and re-verifies.
+
+32
+00:02:14,460 --> 00:02:16,800
+Production IAM is never touched.
+
+33
+00:02:18,350 --> 00:02:22,520
+Every run, simulation, and approval links into a hash-chained evidence vault,
+
+34
+00:02:22,540 --> 00:02:25,330
+so tampering breaks verification.
+
+35
+00:02:25,350 --> 00:02:30,520
+Export the story as executive reports in print, CSV, and JSON.
+
+36
+00:02:30,540 --> 00:02:32,500
+Need to know why?
+
+37
+00:02:32,520 --> 00:02:36,450
+The AI analyst answers only through read-only graph tools,
+
+38
+00:02:36,470 --> 00:02:38,280
+separating confirmed evidence,
+
+39
+00:02:38,300 --> 00:02:40,400
+inferred links, and missing information.
+
+40
+00:02:42,500 --> 00:02:46,220
+Connect telemetry, and watch the same graph in 3D.
+
+41
+00:02:46,240 --> 00:02:51,050
+Then rerun PathSpec in CI, and keep every exposure from coming back.
+
+42
+00:02:51,070 --> 00:02:52,420
+Map the path.
+
+43
+00:02:52,440 --> 00:02:54,120
+Simulate the blast radius.
+
+44
+00:02:54,140 --> 00:02:55,620
+Prove the fix.
+
+45
+00:02:55,640 --> 00:02:59,060
+Threadglass. Identity attack-path intelligence, end to end.
+

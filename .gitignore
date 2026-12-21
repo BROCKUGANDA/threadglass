@@ -8,3 +8,11 @@ coverage/
 !.env.example
 
 .aistudio/
+
+# Video production raw artifacts and local tooling dependencies
+video/raw-footage/
+video/shots/
+video/tmp/
+video/tooling/node_modules/
+video/check*.json
+video/check*.err

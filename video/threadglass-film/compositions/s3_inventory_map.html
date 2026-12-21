@@ -1,0 +1,105 @@
+<template>
+  <style>
+    #root { position: absolute; inset: 0; }
+    #s3-anno-types { left: 64px; top: 836px; width: 930px; height: 116px; z-index: 40; padding: 14px 24px; }
+    #s3-anno-types .big { font-size: 40px; margin-top: 6px; letter-spacing: -.035em; }
+    #s3-anno-types .sub { font-size: 17px; margin-top: 4px; }
+    #s3-anno-hygiene { left: 64px; top: 836px; width: 940px; height: 116px; z-index: 40; padding: 14px 24px; }
+    #s3-anno-hygiene .big { font-size: 41px; margin-top: 6px; letter-spacing: -.035em; }
+    #s3-anno-hygiene .big .gold { color: var(--gold); }
+    #s3-anno-hygiene .sub { font-size: 17px; margin-top: 4px; }
+    #s3-anno-trace { left: 64px; top: 836px; width: 900px; height: 116px; z-index: 40; padding: 14px 24px; }
+    #s3-anno-trace .big { font-size: 41px; margin-top: 6px; letter-spacing: -.035em; }
+    #s3-anno-trace .sub { font-size: 17px; margin-top: 4px; }
+    #s3-anno-agent { left: 64px; top: 832px; width: 980px; height: 122px; z-index: 40; padding: 14px 24px; }
+    #s3-anno-agent .big { font-size: 40px; margin-top: 6px; letter-spacing: -.035em; }
+    #s3-anno-agent .sub { font-size: 17px; margin-top: 4px; }
+    #s3-anno-lateral { left: 64px; top: 832px; width: 1090px; height: 122px; z-index: 40; padding: 14px 24px; }
+    #s3-anno-lateral .big { font-size: 40px; margin-top: 6px; letter-spacing: -.035em; }
+    #s3-anno-lateral .big .arrow { color: var(--copper); padding: 0 5px; }
+    #s3-anno-lateral .sub { font-size: 17px; margin-top: 4px; letter-spacing: .005em; }
+  </style>
+
+  <div id="root" class="scene" data-composition-id="s3" data-width="1920" data-height="1080">
+    <div class="stage">
+      <div class="camera" id="s3-camera" data-layout-allow-overflow>
+        <video id="s3-identity-video" class="clip" data-start="0" data-duration="12.1" data-track-index="1" data-media-start="0" data-playback-rate="1.0" src="assets/footage/s3_identity.mp4" muted playsinline preload="auto"></video>
+        <video id="s3-threadmap-video" data-hf-media-start-basis="local" class="clip" data-start="12.1" data-duration="14.1" data-track-index="2" data-media-start="0" data-playback-rate="1.72" src="assets/footage/s3_threadmap.mp4" muted playsinline preload="auto"></video>
+      </div>
+      <div class="layer">
+        <div id="s3-anno-types" class="anno plate cyan">
+          <div class="kicker cyan">IDENTITY UNIVERSE · 34 MAPPED · ONE GRAPH</div>
+          <div class="big">Every identity type, <span class="cyan">one trust model</span></div>
+          <div class="sub">Humans · AI agents · MCP servers · OAuth apps · API tokens · service accounts</div>
+        </div>
+        <div id="s3-anno-hygiene" class="anno plate">
+          <div class="kicker">HYGIENE SIGNALS · PER IDENTITY</div>
+          <div class="big"><span class="gold">8 unowned</span> · <span class="gold">8 stale or orphaned</span></div>
+          <div class="sub">Owners, stale grants, and autonomous agents without accountable stewards</div>
+        </div>
+        <div id="s3-anno-trace" class="anno plate">
+          <div class="kicker">PATH TRACER · MAYA CHEN → PRODUCTION CUSTOMER RECORDS</div>
+          <div class="big">4 hops · <span class="coral">risk 87 / 100</span></div>
+          <div class="sub">Active attack chain lit; legitimate access and inferred links kept distinct</div>
+        </div>
+        <div id="s3-anno-agent" class="anno plate cyan">
+          <div class="kicker cyan">INSPECTING · NEXUS REPORTING AGENT</div>
+          <div class="big">Node risk <span class="copper">61 / 100</span> · Owner: Revenue Operations</div>
+          <div class="sub">Observed permissions: <span class="mono">mcp.connect:warehouse</span> · <span class="mono">analytics.query</span></div>
+        </div>
+        <div id="s3-anno-lateral" class="anno plate coral">
+          <div class="kicker coral">FOLLOW THE EVIDENCE · EACH HOP INSPECTED</div>
+          <div class="big">MCP bridge <span class="arrow">→</span> legacy service <span class="arrow">→</span> customer ledger</div>
+          <div class="sub mono">mcp-warehouse-bridge → svc-etl-legacy-sync → prod-customer-ledger</div>
+        </div>
+      </div>
+
+      <div class="band" id="s3-band">
+        <div class="band-left">
+          <div class="band-kicker">03 <span>/ 08</span> · THE GRAPH</div>
+          <div class="band-title">Inventory + Thread Map</div>
+        </div>
+        <div class="band-mid" id="s3-caps">
+          <div class="cap" data-in="0.35" data-out="3.35">Under the hood, connectors feed <em>one identity graph</em>:</div>
+          <div class="cap" data-in="3.37" data-out="8.50">Humans, AI agents, MCP servers, OAuth grants, API tokens, and service accounts.</div>
+          <div class="cap" data-in="8.52" data-out="14.50">Identity Universe surfaces who owns what, which grants are stale, and where agents lack an owner.</div>
+          <div class="cap" data-in="14.52" data-out="16.48"><em>Thread Map</em> traces the trust.</div>
+          <div class="cap" data-in="16.50" data-out="21.12">Here is Maya's chain: <b>four hops</b>, risk <b>eighty-seven out of one hundred</b>.</div>
+          <div class="cap" data-in="21.14" data-out="24.55">Every edge carries its type, confidence, and evidence.</div>
+        </div>
+        <div class="band-right">
+          <div class="band-time">00:37 <span>/ 03:00</span></div>
+          <div class="band-track"><div class="band-fill" id="s3-prog"></div></div>
+          <div class="band-brand">THREADGLASS · HOW IT WORKS</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const tl = gsap.timeline({ paused: true });
+      TG.cam(tl, '#s3-camera', [
+        { t: 0, s: 1.18, x: -300, y: 0 },
+        { t: 12.1, s: 1.22, x: -333, y: -70, dur: 0.001 },
+        { t: 17.2, s: 1.32, x: -518, y: -94, dur: 1.0, ease: 'power2.inOut' }
+      ]);
+
+      TG.in(tl, '#s3-anno-types', 0.9, { y: 16, dur: 0.36 });
+      TG.out(tl, '#s3-anno-types', 5.75, { dur: 0.22 });
+      TG.in(tl, '#s3-anno-hygiene', 6.1, { y: 16, dur: 0.34 });
+      TG.out(tl, '#s3-anno-hygiene', 11.65, { dur: 0.22 });
+
+      TG.in(tl, '#s3-anno-trace', 13.0, { y: 16, dur: 0.34 });
+      TG.out(tl, '#s3-anno-trace', 17.0, { dur: 0.2 });
+      TG.in(tl, '#s3-anno-agent', 17.55, { y: 16, dur: 0.34 });
+      TG.out(tl, '#s3-anno-agent', 21.85, { dur: 0.2 });
+      TG.in(tl, '#s3-anno-lateral', 22.15, { y: 16, dur: 0.34 });
+      TG.out(tl, '#s3-anno-lateral', 25.9, { dur: 0.22 });
+
+      TG.band(tl, 's3', { start: 37, dur: 26.2 });
+      window.__timelines['s3'] = tl;
+    })();
+  </script>
+</template>
+

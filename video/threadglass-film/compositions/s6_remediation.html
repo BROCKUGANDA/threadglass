@@ -1,0 +1,95 @@
+<template>
+  <style>
+    #root { position: absolute; inset: 0; }
+    .s6-plate { left: 660px; top: 858px; width: 1120px; height: 100px; z-index: 40; padding: 10px 22px 11px 22px; }
+    .s6-plate .kicker { font-size: 13px; }
+    .s6-plate .big { font-size: 34px; margin-top: 5px; letter-spacing: -.032em; }
+    .s6-plate .sub { font-size: 15.5px; margin-top: 3px; line-height: 1.3; }
+    #s6-anno-1 { border-color: rgba(233,154,101,.62); }
+    #s6-anno-2 { border-color: rgba(134,199,207,.7); }
+    #s6-anno-3 { border-color: rgba(232,191,115,.72); }
+    #s6-anno-4 { border-color: rgba(188,228,211,.72); }
+    #s6-anno-5 { border-color: rgba(188,228,211,.78); }
+  </style>
+
+  <div id="root" class="scene" data-composition-id="s6" data-width="1920" data-height="1080">
+    <div class="stage">
+      <div class="camera" id="s6-camera" data-layout-allow-overflow>
+        <video id="s6-video" class="clip" data-start="0" data-duration="26" data-track-index="1" data-media-start="0" data-playback-rate="0.939" src="assets/footage/s6_remediation.mp4" muted playsinline preload="auto"></video>
+      </div>
+      <div class="layer">
+        <div id="s6-anno-1" class="anno plate s6-plate">
+          <div class="kicker">SAFE SIMULATION-FIRST REMEDIATION · EIGHT STAGES</div>
+          <div class="big">Discover → Analyze → Propose → Simulate → Review → Approve → Apply → Verify</div>
+          <div class="sub">Every change runs against a counterfactual snapshot with a rollback recovery plan</div>
+        </div>
+        <div id="s6-anno-2" class="anno plate cyan s6-plate">
+          <div class="kicker cyan">SIMULATED DIFF · LEGITIMATE ACCESS CHECKED</div>
+          <div class="big">1 prohibited path → 0 · staging access <span class="mint">preserved</span></div>
+          <div class="sub">Current: <span class="mono">sts:AssumeRole(etl-legacy-admin)</span> → Proposed: route queries via BI Read-Replica Proxy</div>
+        </div>
+        <div id="s6-anno-3" class="anno plate s6-plate">
+          <div class="kicker" style="color: var(--gold)">SEPARATION OF DUTIES · PROPOSER ≠ APPROVER</div>
+          <div class="big">The proposing engineer <span class="gold">cannot approve</span></div>
+          <div class="sub">Elena Rostova (Staff SecEng) proposed this change — approval requires a CISO or Organization Owner</div>
+        </div>
+        <div id="s6-anno-4" class="anno plate mint s6-plate">
+          <div class="kicker mint">CISO APPROVAL · APPLIED TO COUNTERFACTUAL SNAPSHOT</div>
+          <div class="big">Marcus Vance (CISO) signs off → <span class="mint">re-verify</span></div>
+          <div class="sub">Target PathSpec Invariant PASS · Preservation: Staging Analytics Mart PASS</div>
+        </div>
+        <div id="s6-anno-5" class="anno plate mint s6-plate">
+          <div class="kicker mint">VERIFIED · ROLLBACK CONTRACT ATTACHED</div>
+          <div class="big">Target <span class="mint">PASS</span> · Preservation <span class="mint">PASS</span> · rollback ready</div>
+          <div class="sub">Before paths 1 → simulated after paths 0 · Production IAM is never touched</div>
+        </div>
+      </div>
+
+      <div class="band" id="s6-band">
+        <div class="band-left">
+          <div class="band-kicker">06 <span>/ 08</span> · THE REMEDIATION</div>
+          <div class="band-title">Remediation Studio</div>
+        </div>
+        <div class="band-mid" id="s6-caps">
+          <div class="cap" data-in="0.35" data-out="4.28">Remediation Studio walks the full lifecycle:</div>
+          <div class="cap" data-in="4.30" data-out="7.65"><em>discover, analyze, propose, simulate, review, approve, apply, verify</em>.</div>
+          <div class="cap" data-in="7.67" data-out="13.22">A simulated diff tests the fix, and checks that <b>legitimate access is preserved</b>.</div>
+          <div class="cap" data-in="13.24" data-out="16.66">The engineer who proposed it <em>cannot approve it</em>.</div>
+          <div class="cap" data-in="16.68" data-out="20.35">A CISO signs off, applies the change to the counterfactual snapshot,</div>
+          <div class="cap" data-in="20.37" data-out="22.44">and re-verifies.</div>
+          <div class="cap" data-in="22.46" data-out="24.80"><b>Production IAM is never touched.</b></div>
+        </div>
+        <div class="band-right">
+          <div class="band-time">01:52 <span>/ 03:00</span></div>
+          <div class="band-track"><div class="band-fill" id="s6-prog"></div></div>
+          <div class="band-brand">THREADGLASS · HOW IT WORKS</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const tl = gsap.timeline({ paused: true });
+      TG.cam(tl, '#s6-camera', [
+        { t: 0, s: 1.02, x: -8, y: -4 },
+        { t: 21.0, s: 1.04, x: 0, y: -6, dur: 1.2, ease: 'power2.inOut' }
+      ]);
+
+      TG.in(tl, '#s6-anno-1', 0.8, { y: 14, dur: 0.34 });
+      TG.out(tl, '#s6-anno-1', 6.55, { dur: 0.2 });
+      TG.in(tl, '#s6-anno-2', 7.05, { y: 14, dur: 0.34 });
+      TG.out(tl, '#s6-anno-2', 13.05, { dur: 0.2 });
+      TG.in(tl, '#s6-anno-3', 13.38, { y: 14, dur: 0.34 });
+      TG.out(tl, '#s6-anno-3', 16.42, { dur: 0.2 });
+      TG.in(tl, '#s6-anno-4', 16.85, { y: 14, dur: 0.34 });
+      TG.out(tl, '#s6-anno-4', 20.45, { dur: 0.2 });
+      TG.in(tl, '#s6-anno-5', 20.95, { y: 14, dur: 0.34 });
+      TG.out(tl, '#s6-anno-5', 25.55, { dur: 0.22 });
+
+      TG.band(tl, 's6', { start: 112, dur: 26 });
+      window.__timelines['s6'] = tl;
+    })();
+  </script>
+</template>
+

@@ -1,0 +1,93 @@
+<template>
+  <style>
+    #root { position: absolute; inset: 0; }
+    #s2-anno-posture { left: 64px; top: 838px; width: 760px; height: 112px; z-index: 40; display: flex; align-items: center; gap: 22px; padding: 14px 24px; }
+    #s2-anno-posture .num { font-family: var(--display); font-size: 62px; font-weight: 700; letter-spacing: -.045em; line-height: .9; color: var(--gold); white-space: nowrap; }
+    #s2-anno-posture .num small { font-size: 27px; color: var(--muted); font-weight: 600; letter-spacing: -.02em; }
+    #s2-anno-posture .meta .big { font-size: 26px; margin-top: 5px; letter-spacing: -.02em; }
+    #s2-anno-kpi { left: 64px; top: 842px; width: 830px; height: 108px; z-index: 40; padding: 14px 24px; }
+    #s2-anno-kpi .big { font-size: 42px; margin-top: 5px; letter-spacing: -.03em; }
+    #s2-anno-kpi .big i { font-style: normal; color: var(--faint); font-weight: 500; }
+    #s2-anno-kpi .sub { font-size: 17px; margin-top: 2px; }
+    #s2-anno-proof { left: 64px; top: 834px; width: 900px; height: 116px; z-index: 40; padding: 14px 24px; display: flex; align-items: center; gap: 22px; }
+    #s2-anno-proof .fraction { font-family: var(--display); font-size: 58px; font-weight: 700; letter-spacing: -.045em; line-height: .95; color: var(--mint); white-space: nowrap; }
+    #s2-anno-proof .fraction small { font-size: 25px; color: var(--muted); }
+    #s2-anno-proof .meta .big { font-size: 25px; margin-top: 5px; letter-spacing: -.02em; }
+    #s2-anno-proof .meta .sub { font-size: 17px; margin-top: 3px; }
+    #s2-anno-proof .meta .sub b { color: var(--gold); font-weight: 700; }
+  </style>
+
+  <div id="root" class="scene" data-composition-id="s2" data-width="1920" data-height="1080">
+    <div class="stage">
+      <div class="camera" id="s2-camera" data-layout-allow-overflow>
+        <video id="s2-video" class="clip" data-start="0" data-duration="21" data-track-index="1" data-media-start="0.6" data-playback-rate="0.914" src="assets/footage/s2_overview.mp4" muted playsinline preload="auto"></video>
+      </div>
+      <div class="layer">
+        <div id="s2-anno-posture" class="anno plate">
+          <div class="num">44<small> / 100</small></div>
+          <div class="meta">
+            <div class="kicker">COMPOSITE POSTURE · ELEVATED RISK</div>
+            <div class="big">How exposed are we right now?</div>
+            <div class="sub">Exposure Control at 0 / 100 is the biggest lever</div>
+          </div>
+        </div>
+        <div id="s2-anno-kpi" class="anno plate cyan">
+          <div class="kicker cyan">EXPOSURE INVENTORY · 48 NODES · 62 EDGES</div>
+          <div class="big">41 findings <i>·</i> 34 identities <i>·</i> 10 AI &amp; MCP</div>
+          <div class="sub">Mean path risk 77 / 100 · 8 unowned and 8 stale or orphaned identities</div>
+        </div>
+        <div id="s2-anno-proof" class="anno plate mint">
+          <div class="fraction">3<small> / 5</small></div>
+          <div class="meta">
+            <div class="kicker mint">LIVE PATHSPEC GUARDRAILS</div>
+            <div class="big">3 invariants pass. 2 fail.</div>
+            <div class="sub">Telemetry coverage 90% · <b>Slack Enterprise Grid at 61% is flagged as partial</b></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="band" id="s2-band">
+        <div class="band-left">
+          <div class="band-kicker">02 <span>/ 08</span> · THE POSTURE</div>
+          <div class="band-title">Command Overview</div>
+        </div>
+        <div class="band-mid" id="s2-caps">
+          <div class="cap" data-in="0.35" data-out="6.72">Open the workspace, and Command Overview answers one question: <em>how exposed are we right now?</em></div>
+          <div class="cap" data-in="6.74" data-out="10.09">The posture is <b>forty-four out of one hundred</b>.</div>
+          <div class="cap" data-in="10.11" data-out="14.59">Forty-one exposure findings across forty-eight graph nodes and sixty-two typed edges.</div>
+          <div class="cap" data-in="14.61" data-out="17.20"><em>Three of five</em> PathSpec invariants pass.</div>
+          <div class="cap" data-in="17.22" data-out="19.90">And one connector has <em>partial coverage</em>.</div>
+        </div>
+        <div class="band-right">
+          <div class="band-time">00:16 <span>/ 03:00</span></div>
+          <div class="band-track"><div class="band-fill" id="s2-prog"></div></div>
+          <div class="band-brand">THREADGLASS · HOW IT WORKS</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const tl = gsap.timeline({ paused: true });
+      TG.cam(tl, '#s2-camera', [
+        { t: 0, s: 1.0, x: 0, y: 0 },
+        { t: 5.6, s: 1.05, x: 0, y: -6, dur: 1.15, ease: 'power2.inOut' },
+        { t: 8.0, s: 1.38, x: 0, y: -81, dur: 1.1, ease: 'power2.inOut' },
+        { t: 11.15, s: 1.28, x: -384, y: -254, dur: 1.2, ease: 'power2.inOut' },
+        { t: 15.25, s: 2.0, x: -1800, y: -820, dur: 1.35, ease: 'power2.inOut' }
+      ]);
+
+      TG.in(tl, '#s2-anno-posture', 6.95, { y: 16, dur: 0.36 });
+      TG.out(tl, '#s2-anno-posture', 10.18, { dur: 0.22 });
+      TG.in(tl, '#s2-anno-kpi', 10.75, { y: 16, dur: 0.34 });
+      TG.out(tl, '#s2-anno-kpi', 14.25, { dur: 0.22 });
+      TG.in(tl, '#s2-anno-proof', 15.15, { y: 16, dur: 0.36 });
+      TG.out(tl, '#s2-anno-proof', 20.45, { dur: 0.24 });
+
+      TG.band(tl, 's2', { start: 16, dur: 21 });
+      window.__timelines['s2'] = tl;
+    })();
+  </script>
+</template>
+

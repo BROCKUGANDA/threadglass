@@ -1,0 +1,93 @@
+<template>
+  <style>
+    #root { position: absolute; inset: 0; }
+    #s4-anno-risk { left: 64px; top: 836px; width: 890px; height: 116px; z-index: 40; padding: 14px 24px; }
+    #s4-anno-risk .big { font-size: 40px; margin-top: 6px; letter-spacing: -.035em; }
+    #s4-anno-risk .sub { font-size: 17px; margin-top: 4px; }
+    .s4-cf-plate { left: 672px; top: 860px; width: 1100px; height: 102px; z-index: 40; padding: 11px 22px 12px 22px; }
+    .s4-cf-plate .kicker { font-size: 13px; }
+    .s4-cf-plate .big { font-size: 35px; margin-top: 5px; letter-spacing: -.032em; }
+    .s4-cf-plate .sub { font-size: 15.5px; margin-top: 3px; line-height: 1.3; }
+    #s4-anno-baseline { border-color: rgba(233,154,101,.62); }
+    #s4-anno-mitigated { border-color: rgba(188,228,211,.7); }
+    #s4-anno-replay { border-color: rgba(134,199,207,.7); }
+  </style>
+
+  <div id="root" class="scene" data-composition-id="s4" data-width="1920" data-height="1080">
+    <div class="stage">
+      <div class="camera" id="s4-camera" data-layout-allow-overflow>
+        <video id="s4-exposure-video" class="clip" data-start="0" data-duration="5.8" data-track-index="1" data-media-start="0.5" data-playback-rate="1.0" src="assets/footage/s4_exposure.mp4" muted playsinline preload="auto"></video>
+        <video id="s4-counterfactual-video" data-hf-media-start-basis="local" class="clip" data-start="5.8" data-duration="18" data-track-index="2" data-media-start="0.4" data-playback-rate="1.15" src="assets/footage/s4_counterfactual.mp4" muted playsinline preload="auto"></video>
+      </div>
+      <div class="layer">
+        <div id="s4-anno-risk" class="anno plate cyan">
+          <div class="kicker cyan">EXPOSURE PATHS · 8-FACTOR DETERMINISTIC RISK</div>
+          <div class="big">Scored. Explained. <span class="cyan">Ranked.</span></div>
+          <div class="sub">Privilege severity · resource sensitivity · hop proximity · trust boundary · controls</div>
+        </div>
+
+        <div id="s4-anno-baseline" class="anno plate s4-cf-plate">
+          <div class="kicker">COUNTERFACTUAL · PLAY THE COMPROMISE HOP BY HOP</div>
+          <div class="big">3 reachable resources · <span class="coral">2 critical</span></div>
+          <div class="sub">Nexus Reporting Agent → MCP Warehouse Bridge → svc-etl-legacy-sync → Production Customer Records</div>
+        </div>
+
+        <div id="s4-anno-mitigated" class="anno plate s4-cf-plate">
+          <div class="kicker mint">SEVER ONE BRIDGE EDGE · edge-flagship-3-bridge</div>
+          <div class="big">Critical assets <span class="coral">2</span> → <span class="mint">0</span> · staging access <span class="mint">PASS</span></div>
+          <div class="sub">Live PathSpec Guardrails: Prod Ledger Isolation PASS · Staging Mart Preserved PASS</div>
+        </div>
+
+        <div id="s4-anno-replay" class="anno plate s4-cf-plate">
+          <div class="kicker cyan">MITIGATED GRAPH · REPLAYING THE BLAST RADIUS</div>
+          <div class="big">5 nodes · 2 hops · <span class="mint">only staging remains</span></div>
+          <div class="sub">Legitimate reporting access survives; Production Customer Records is no longer reachable</div>
+        </div>
+      </div>
+
+      <div class="band" id="s4-band">
+        <div class="band-left">
+          <div class="band-kicker">04 <span>/ 08</span> · THE WHAT-IF</div>
+          <div class="band-title">Counterfactual Lab</div>
+        </div>
+        <div class="band-mid" id="s4-caps">
+          <div class="cap" data-in="0.35" data-out="5.72">Exposure Paths turns the graph into ranked findings, each scored across <em>eight risk factors</em>.</div>
+          <div class="cap" data-in="5.74" data-out="7.42">Now test <em>the what-if</em>.</div>
+          <div class="cap" data-in="7.44" data-out="13.50">In the Counterfactual Lab, play the compromise hop by hop: <b>three reachable resources, two critical</b>.</div>
+          <div class="cap" data-in="13.52" data-out="15.56">Then sever <em>one bridge edge</em>.</div>
+          <div class="cap" data-in="15.58" data-out="21.38">Reachable critical assets drop from <span class="copper">two</span> to <b>zero</b> — and the legitimate staging path stays green.</div>
+        </div>
+        <div class="band-right">
+          <div class="band-time">01:03 <span>/ 03:00</span></div>
+          <div class="band-track"><div class="band-fill" id="s4-prog"></div></div>
+          <div class="band-brand">THREADGLASS · HOW IT WORKS</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const tl = gsap.timeline({ paused: true });
+      TG.cam(tl, '#s4-camera', [
+        { t: 0, s: 1.18, x: -314, y: -50 },
+        { t: 2.15, s: 1.5, x: -945, y: -300, dur: 1.05, ease: 'power2.inOut' },
+        { t: 5.801, s: 1.04, x: 0, y: -6, dur: 0.001 }
+      ]);
+
+      TG.in(tl, '#s4-anno-risk', 0.75, { y: 16, dur: 0.36 });
+      TG.out(tl, '#s4-anno-risk', 5.35, { dur: 0.22 });
+
+      TG.in(tl, '#s4-anno-baseline', 7.65, { y: 14, dur: 0.34 });
+      TG.out(tl, '#s4-anno-baseline', 13.85, { dur: 0.2 });
+      TG.in(tl, '#s4-anno-mitigated', 14.55, { y: 14, dur: 0.34 });
+      TG.out(tl, '#s4-anno-mitigated', 20.3, { dur: 0.2 });
+      TG.in(tl, '#s4-anno-replay', 20.62, { y: 14, dur: 0.34 });
+      TG.out(tl, '#s4-anno-replay', 23.55, { dur: 0.22 });
+
+      TG.band(tl, 's4', { start: 63.2, dur: 23.8 });
+      window.__timelines['s4'] = tl;
+    })();
+  </script>
+</template>
+

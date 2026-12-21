@@ -1,0 +1,168 @@
+<template>
+  <style>
+    #root { position: absolute; inset: 0; }
+    #s5-anno-1 { left: 64px; top: 834px; width: 940px; height: 118px; z-index: 40; padding: 14px 24px; }
+    #s5-anno-2 { left: 64px; top: 834px; width: 980px; height: 118px; z-index: 40; padding: 14px 24px; }
+    #s5-anno-3 { left: 64px; top: 832px; width: 1010px; height: 120px; z-index: 40; padding: 14px 24px; }
+    #s5-anno-1 .big, #s5-anno-2 .big, #s5-anno-3 .big { font-size: 40px; margin-top: 6px; letter-spacing: -.035em; }
+    #s5-anno-1 .sub, #s5-anno-2 .sub, #s5-anno-3 .sub { font-size: 17px; margin-top: 4px; }
+
+    /* Terminal world */
+    #s5-terminal { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; z-index: 60; opacity: 0; background: radial-gradient(1100px 720px at 18% 24%, #102024 0%, #0A1012 55%, #070B0D 100%); overflow: hidden; }
+    #s5-terminal .tgrid { position: absolute; inset: 0; opacity: .55; background-image: linear-gradient(rgba(41,54,56,.25) 1px, transparent 1px), linear-gradient(90deg, rgba(41,54,56,.25) 1px, transparent 1px); background-size: 64px 64px; mask-image: radial-gradient(ellipse 80% 76% at 45% 44%, #000 18%, transparent 80%); }
+    .t-kicker { position: absolute; left: 104px; top: 82px; display: flex; align-items: center; gap: 16px; font-family: var(--mono); font-size: 16px; font-weight: 600; letter-spacing: .16em; text-transform: uppercase; color: var(--copper); }
+    .t-kicker .bar { width: 42px; height: 2px; background: var(--copper); }
+    .t-kicker .dim { color: var(--faint); font-weight: 500; letter-spacing: .1em; }
+    .t-panel { position: absolute; left: 104px; top: 136px; width: 1712px; height: 772px; border-radius: 10px; border: 1px solid #2B3B3E; background: rgba(7,12,14,.92); box-shadow: 0 30px 80px rgba(0,0,0,.5); overflow: hidden; }
+    .t-panel:before { content: ""; position: absolute; left: 0; top: 0; width: 4px; height: 100%; background: linear-gradient(180deg, var(--copper), rgba(233,154,101,.15)); }
+    .t-cmd { position: absolute; left: 54px; top: 46px; right: 46px; height: 62px; display: flex; align-items: center; font-family: var(--mono); font-size: 31px; font-weight: 500; white-space: nowrap; }
+    .t-cmd .prompt { color: var(--copper); margin-right: 18px; font-weight: 600; }
+    .t-cmd .main { color: var(--ink); }
+    .t-cmd .flag { color: var(--cyan); }
+    .t-cmd .arg { color: var(--mint); }
+    .t-divider { position: absolute; left: 54px; right: 54px; top: 126px; height: 1px; background: #243437; }
+    .t-meta { position: absolute; left: 56px; top: 146px; font-family: var(--mono); font-size: 16px; letter-spacing: .06em; color: var(--faint); }
+    .t-row { position: absolute; left: 54px; right: 54px; display: flex; align-items: center; justify-content: space-between; padding: 0 24px; border-radius: 8px; border: 1px solid #253538; background: rgba(17,25,27,.82); }
+    .t-row .rule { display: flex; flex-direction: column; gap: 6px; }
+    .t-row .rule .id { font-family: var(--mono); font-size: 30px; font-weight: 500; color: var(--ink); letter-spacing: -.01em; }
+    .t-row .rule .note { font-family: var(--body); font-size: 17px; color: var(--muted); }
+    .t-pill { font-family: var(--mono); font-size: 23px; font-weight: 600; letter-spacing: .03em; padding: 10px 18px; border-radius: 6px; white-space: nowrap; }
+    .t-pill.pass { color: var(--mint); border: 1px solid rgba(188,228,211,.6); background: rgba(188,228,211,.08); }
+    .t-pill.fail { color: var(--coral); border: 1px solid rgba(240,113,103,.6); background: rgba(240,113,103,.08); }
+    .t-pill.gold { color: var(--gold); border: 1px solid rgba(232,191,115,.6); background: rgba(232,191,115,.07); }
+    #t-row-target { top: 196px; height: 108px; border-color: rgba(188,228,211,.4); }
+    #t-row-other { top: 322px; height: 108px; border-color: rgba(240,113,103,.36); }
+    #t-row-suite { top: 448px; height: 104px; }
+    #t-row-suite .rule .id { font-size: 31px; }
+    .t-exit { position: absolute; left: 54px; right: 54px; top: 580px; height: 144px; display: flex; align-items: center; justify-content: space-between; padding: 0 28px; border-radius: 8px; border: 1px solid rgba(232,191,115,.55); background: linear-gradient(90deg, rgba(232,191,115,.12), rgba(232,191,115,.025)); }
+    .t-exit .left .k { font-family: var(--mono); font-size: 16px; font-weight: 600; letter-spacing: .15em; color: var(--gold); text-transform: uppercase; }
+    .t-exit .left .m { font-family: var(--body); font-size: 21px; color: var(--ink); margin-top: 8px; }
+    .t-exit .code { font-family: var(--display); font-size: 92px; font-weight: 700; letter-spacing: -.05em; line-height: 1; color: var(--gold); white-space: nowrap; }
+    .t-exit .code small { font-family: var(--mono); font-size: 17px; font-weight: 600; letter-spacing: .16em; color: var(--gold); vertical-align: middle; margin-right: 16px; }
+  </style>
+
+  <div id="root" class="scene" data-composition-id="s5" data-width="1920" data-height="1080">
+    <div class="stage">
+      <div class="camera" id="s5-camera" data-layout-allow-overflow>
+        <video id="s5-baseline-video" class="clip" data-start="0" data-duration="11.7" data-track-index="1" data-media-start="0" data-playback-rate="1.0" src="assets/footage/s5_pathspec_baseline.mp4" muted playsinline preload="auto"></video>
+        <video id="s5-after-video" data-hf-media-start-basis="local" class="clip" data-start="17.75" data-duration="7.25" data-track-index="2" data-media-start="0" data-playback-rate="0.883" src="assets/footage/s5_pathspec_after.mp4" muted playsinline preload="auto"></video>
+      </div>
+
+      <div class="layer">
+        <div id="s5-anno-1" class="anno plate cyan">
+          <div class="kicker cyan">PATHSPEC STUDIO · SECURITY REGRESSION TESTS FOR ACCESS</div>
+          <div class="big">Reachability, made <span class="cyan">executable</span></div>
+          <div class="sub">5 invariants · PASS / FAIL / INCONCLUSIVE / ERROR · CI exit codes 0, 1, 2</div>
+        </div>
+        <div id="s5-anno-2" class="anno plate">
+          <div class="kicker">YAML POLICY · deny-reporting-agent-prod-ledger</div>
+          <div class="big">Never reachable. <span class="mint">Legitimate path preserved.</span></div>
+          <div class="sub">Prod Customer Records blocked at 3 hops · Staging Analytics Mart stays PASS</div>
+        </div>
+        <div id="s5-anno-3" class="anno plate mint">
+          <div class="kicker mint">AFTER MITIGATION · SUITE RE-RUN IN STUDIO</div>
+          <div class="big">4 / 5 <span class="mint">PASS</span> · exit code <span class="gold">1</span></div>
+          <div class="sub">Target invariant PASS · staging preservation PASS · one unrelated failure remains</div>
+        </div>
+      </div>
+
+      <!-- Terminal world, takes over 11.7–17.75 -->
+      <div id="s5-terminal">
+        <div class="tgrid"></div>
+        <div class="t-kicker" data-layout-allow-overlap><span class="bar"></span><span>PATHSPEC CLI</span><span class="dim">/ COUNTERFACTUAL DIFF / CI GATE</span></div>
+        <div class="t-panel">
+          <div class="t-cmd"><span class="prompt">$</span><span id="s5-cmd" class="main">npx tsx src/cli/threadglass.ts diff <span class="flag">--mitigate</span> <span class="arg">edge-flagship-3-bridge</span></span></div>
+          <div class="t-divider"></div>
+          <div class="t-meta">tenant: northstar-demo · schema: threadglass.pathspec.v1 · baseline 3 passed / 2 failed</div>
+
+          <div class="t-row" id="t-row-target">
+            <div class="rule">
+              <span class="id">deny-reporting-agent-prod-ledger</span>
+              <span class="note">Targeted invariant · Prevention of AI Reporting Agent access to Production Customer Records</span>
+            </div>
+            <span class="t-pill pass">FAIL → PASS</span>
+          </div>
+
+          <div class="t-row" id="t-row-other">
+            <div class="rule">
+              <span class="id">deny-unapproved-mcp-core-repo</span>
+              <span class="note">Unrelated invariant · Unapproved MCP Repo Indexer still reaches Core Monorepo</span>
+            </div>
+            <span class="t-pill fail">FAIL · unchanged</span>
+          </div>
+
+          <div class="t-row" id="t-row-suite">
+            <div class="rule">
+              <span class="id">Suite result&nbsp;&nbsp; 3 passed / 2 failed&nbsp;&nbsp;→&nbsp;&nbsp;4 passed / 1 failed</span>
+              <span class="note">Legitimate-access preservation check: Staging Analytics Mart PASS</span>
+            </div>
+            <span class="t-pill gold">exit 1</span>
+          </div>
+
+          <div class="t-exit" id="t-exit">
+            <div class="left">
+              <div class="k">CI GATE · HONEST BY DESIGN</div>
+              <div class="m">The targeted risk is closed — and the remaining failure is never hidden.</div>
+            </div>
+            <div class="code"><small>EXIT CODE</small>1</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="band" id="s5-band">
+        <div class="band-left">
+          <div class="band-kicker">05 <span>/ 08</span> · THE GUARANTEE</div>
+          <div class="band-title">PathSpec Studio + CLI</div>
+        </div>
+        <div class="band-mid" id="s5-caps">
+          <div class="cap" data-in="0.35" data-out="1.80">Findings are symptoms.</div>
+          <div class="cap" data-in="1.82" data-out="5.86">PathSpec turns the fix into an <em>executable security regression test</em>.</div>
+          <div class="cap" data-in="5.88" data-out="11.22">YAML declares what must never be reachable, and what legitimate access must survive.</div>
+          <div class="cap" data-in="11.24" data-out="14.54">Run the suite: <span class="copper">three pass</span>, <span class="coral">two fail</span>.</div>
+          <div class="cap" data-in="14.56" data-out="18.62">Apply the mitigation: the targeted invariant flips to <b>pass</b>,</div>
+          <div class="cap" data-in="18.64" data-out="22.98">while the unrelated failure keeps the suite exit code honest: <em>one</em>.</div>
+        </div>
+        <div class="band-right">
+          <div class="band-time">01:27 <span>/ 03:00</span></div>
+          <div class="band-track"><div class="band-fill" id="s5-prog"></div></div>
+          <div class="band-brand">THREADGLASS · HOW IT WORKS</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const tl = gsap.timeline({ paused: true });
+      TG.cam(tl, '#s5-camera', [
+        { t: 0, s: 1.25, x: -390, y: -41 },
+        { t: 2.75, s: 1.35, x: -606, y: -81, dur: 1.0, ease: 'power2.inOut' },
+        { t: 6.25, s: 1.30, x: -496, y: -136, dur: 1.0, ease: 'power2.inOut' },
+        { t: 17.751, s: 1.25, x: -390, y: -41, dur: 0.001 },
+        { t: 20.7, s: 1.31, x: -465, y: -118, dur: 1.2, ease: 'power2.inOut' }
+      ]);
+
+      TG.in(tl, '#s5-anno-1', 1.95, { y: 16, dur: 0.34 });
+      TG.out(tl, '#s5-anno-1', 5.55, { dur: 0.22 });
+      TG.in(tl, '#s5-anno-2', 6.1, { y: 16, dur: 0.34 });
+      TG.out(tl, '#s5-anno-2', 11.25, { dur: 0.22 });
+
+      // Terminal takeover.
+      tl.set('#s5-terminal', { opacity: 1 }, 11.69);
+      tl.set('#s5-terminal', { opacity: 0 }, 17.76);
+      tl.fromTo('#s5-cmd', { clipPath: 'inset(0 100% 0 0)' }, { clipPath: 'inset(0 0% 0 0)', duration: 1.25, ease: 'none', immediateRender: false }, 12.62);
+      TG.in(tl, '#t-row-target', 14.35, { y: 14, dur: 0.3 });
+      TG.in(tl, '#t-row-other', 15.35, { y: 14, dur: 0.3 });
+      TG.in(tl, '#t-row-suite', 16.05, { y: 14, dur: 0.3 });
+      TG.in(tl, '#t-exit', 16.55, { y: 14, dur: 0.3 });
+
+      // After-mitigation studio result.
+      TG.in(tl, '#s5-anno-3', 18.1, { y: 16, dur: 0.34 });
+      TG.out(tl, '#s5-anno-3', 24.55, { dur: 0.22 });
+
+      TG.band(tl, 's5', { start: 87, dur: 25 });
+      window.__timelines['s5'] = tl;
+    })();
+  </script>
+</template>
+

@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>THREADGLASS — Video Thumbnail</title>
+<style>
+  @font-face { font-family: 'Manrope'; src: url('../threadglass-film/assets/fonts/Manrope-Variable.woff2') format('woff2'); font-weight: 400 800; font-style: normal; }
+  @font-face { font-family: 'Plus Jakarta Sans'; src: url('../threadglass-film/assets/fonts/PlusJakartaSans-Variable.woff2') format('woff2'); font-weight: 500 800; font-style: normal; }
+  @font-face { font-family: 'IBM Plex Mono'; src: url('../threadglass-film/assets/fonts/IBMPlexMono-Regular.woff2') format('woff2'); font-weight: 400; font-style: normal; }
+  @font-face { font-family: 'IBM Plex Mono'; src: url('../threadglass-film/assets/fonts/IBMPlexMono-Medium.woff2') format('woff2'); font-weight: 500; font-style: normal; }
+  @font-face { font-family: 'IBM Plex Mono'; src: url('../threadglass-film/assets/fonts/IBMPlexMono-SemiBold.woff2') format('woff2'); font-weight: 600; font-style: normal; }
+  :root{
+    --ink:#0B1012; --panel:#11191B; --line:#293638; --paper:#E9E7DF; --muted:#A3B1AC; --faint:#6F817D;
+    --copper:#E99A65; --cyan:#86C7CF; --mint:#BCE4D3; --coral:#F07167; --gold:#E8BF73;
+    --display:'Plus Jakarta Sans', sans-serif; --body:'Manrope', sans-serif; --mono:'IBM Plex Mono', monospace;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:1920px;height:1080px;overflow:hidden;background:var(--ink)}
+  .thumb{position:relative;width:1920px;height:1080px;overflow:hidden;background:radial-gradient(1150px 860px at 78% 52%, #142a2e 0%, #0d1719 44%, #090e10 78%);color:var(--paper);font-family:var(--body)}
+  .grid{position:absolute;inset:0;background-image:linear-gradient(rgba(41,54,56,.34) 1px,transparent 1px),linear-gradient(90deg,rgba(41,54,56,.34) 1px,transparent 1px);background-size:72px 72px;mask-image:radial-gradient(ellipse 86% 82% at 56% 48%,#000 22%,transparent 90%);opacity:.75}
+  .glow-coral{position:absolute;right:-140px;bottom:-220px;width:980px;height:980px;border-radius:50%;background:radial-gradient(circle,rgba(240,113,103,.24) 0%,rgba(240,113,103,.07) 36%,transparent 68%);filter:blur(6px)}
+  .glow-copper{position:absolute;left:-260px;top:-320px;width:1050px;height:1050px;border-radius:50%;background:radial-gradient(circle,rgba(233,154,101,.13) 0%,rgba(233,154,101,.03) 42%,transparent 70%)}
+  .noise{position:absolute;inset:0;opacity:.055;pointer-events:none;background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.82' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>")}
+  .topbar{position:absolute;left:84px;top:56px;right:84px;height:78px;display:flex;align-items:center;justify-content:space-between;z-index:20}
+  .brand{display:flex;align-items:center;gap:22px}
+  .brand svg{width:66px;height:66px}
+  .brand .word{font-family:var(--display);font-weight:800;font-size:42px;letter-spacing:.075em;line-height:1;color:var(--paper)}
+  .top-right{display:flex;align-items:center;gap:18px}
+  .top-kicker{font-family:var(--mono);font-size:19px;font-weight:600;letter-spacing:.17em;text-transform:uppercase;color:var(--muted)}
+  .top-kicker b{color:var(--copper);font-weight:600}
+  .pill{display:inline-flex;align-items:center;gap:12px;padding:12px 20px;border-radius:8px;font-family:var(--display);font-weight:800;font-size:24px;letter-spacing:.01em;color:var(--ink);background:var(--copper);white-space:nowrap;box-shadow:0 10px 30px rgba(233,154,101,.2)}
+  .pill svg{width:20px;height:20px}
+  .left{position:absolute;left:86px;top:196px;width:960px;z-index:20}
+  .kicker-row{display:flex;align-items:center;gap:18px;margin-bottom:26px}
+  .kicker-row .bar{width:52px;height:4px;background:var(--copper);border-radius:2px}
+  .kicker-row .txt{font-family:var(--mono);font-size:23px;font-weight:600;letter-spacing:.17em;text-transform:uppercase;color:var(--copper)}
+  h1{font-family:var(--display);font-weight:800;letter-spacing:-.055em;line-height:.96;color:var(--paper);text-transform:uppercase}
+  h1 .l1{display:block;font-size:118px;white-space:nowrap}
+  h1 .l2{display:block;font-size:118px;color:var(--copper);white-space:nowrap;margin-top:4px}
+  h1 .l3{display:block;font-size:93px;white-space:nowrap;margin-top:6px;letter-spacing:-.052em}
+  h1 .l3 em{font-style:normal;color:var(--coral)}
+  .sub{margin-top:34px;width:850px;font-family:var(--body);font-size:29px;line-height:1.38;font-weight:500;color:#C8D0CC}
+  .sub b{color:var(--paper);font-weight:700}
+  .chips{display:flex;align-items:center;gap:12px;margin-top:34px}
+  .chip{display:inline-flex;align-items:center;gap:10px;padding:11px 17px;border-radius:6px;border:1px solid rgba(134,199,207,.5);background:rgba(9,14,16,.78);font-family:var(--mono);font-size:20px;font-weight:600;letter-spacing:.09em;color:var(--cyan);text-transform:uppercase;white-space:nowrap}
+  .chip i{font-style:normal;color:var(--faint);font-weight:500;margin-left:2px}
+  .chip.copper{border-color:rgba(233,154,101,.6);color:var(--copper)}
+  .chip.mint{border-color:rgba(188,228,211,.55);color:var(--mint)}
+  .features{display:flex;align-items:center;gap:14px;margin-top:26px;font-family:var(--mono);font-size:19px;letter-spacing:.06em;color:var(--faint);text-transform:uppercase}
+  .features b{color:var(--muted);font-weight:500}
+  .features .dot{width:5px;height:5px;border-radius:50%;background:var(--copper);opacity:.8}
+
+  /* right-side chain world */
+  .chain-world{position:absolute;left:960px;top:0;width:960px;height:1080px;z-index:10}
+  .orbit{position:absolute;left:-160px;top:-80px;width:1280px;height:1240px;opacity:.9}
+  .risk-card{position:absolute;left:545px;top:178px;width:360px;height:112px;border-radius:12px;border:1px solid rgba(240,113,103,.55);background:rgba(9,14,16,.9);box-shadow:0 18px 45px rgba(0,0,0,.45);padding:14px 20px 12px 20px;z-index:6}
+  .risk-card .k{font-family:var(--mono);font-size:15px;font-weight:600;letter-spacing:.15em;color:var(--coral);text-transform:uppercase}
+  .risk-card .v{display:flex;align-items:baseline;gap:10px;margin-top:6px}
+  .risk-card .num{font-family:var(--display);font-weight:800;font-size:54px;letter-spacing:-.04em;line-height:.95;color:var(--coral)}
+  .risk-card .of{font-family:var(--mono);font-size:20px;font-weight:500;color:var(--muted)}
+  .risk-card .tag{margin-left:auto;font-family:var(--mono);font-size:14px;font-weight:600;letter-spacing:.08em;color:var(--coral);border:1px solid rgba(240,113,103,.45);border-radius:4px;padding:5px 8px;background:rgba(240,113,103,.09);white-space:nowrap}
+
+  .chain-svg{position:absolute;left:0;top:0;width:960px;height:1080px;z-index:2;overflow:visible}
+  .node{position:absolute;height:104px;border-radius:13px;background:rgba(10,15,17,.965);border:1.6px solid var(--line);box-shadow:0 18px 40px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.04);padding:14px 20px 13px 20px;z-index:5}
+  .node .role{font-family:var(--mono);font-size:16px;font-weight:600;letter-spacing:.13em;text-transform:uppercase;line-height:1;color:var(--muted);display:flex;align-items:center;gap:8px}
+  .node .role .dot{width:8px;height:8px;border-radius:50%;background:currentColor;display:inline-block}
+  .node .name{font-family:var(--display);font-weight:800;font-size:29px;letter-spacing:-.025em;line-height:1.1;margin-top:8px;color:var(--paper);white-space:nowrap}
+  .node .name small{font-family:var(--body);font-weight:600;font-size:19px;color:var(--muted);letter-spacing:0;margin-left:9px}
+  .node.cyan{border-color:rgba(134,199,207,.76)} .node.cyan .role{color:var(--cyan)}
+  .node.copper{border-color:rgba(233,154,101,.8);background:linear-gradient(180deg,rgba(233,154,101,.08),rgba(10,15,17,.97) 58%)} .node.copper .role{color:var(--copper)}
+  .node.coral{border-color:rgba(240,113,103,.95);background:linear-gradient(180deg,rgba(240,113,103,.15),rgba(10,15,17,.98) 64%);box-shadow:0 20px 50px rgba(0,0,0,.55), 0 0 44px rgba(240,113,103,.18), inset 0 1px 0 rgba(255,255,255,.05)} .node.coral .role{color:var(--coral)} .node.coral .name{color:#FFE3DE}
+  #n1{left:80px;top:164px;width:430px}
+  #n2{left:166px;top:316px;width:430px}
+  #n3{left:252px;top:468px;width:430px}
+  #n4{left:338px;top:620px;width:430px}
+  #n5{left:414px;top:772px;width:500px}
+  #n5 .lock{position:absolute;right:18px;top:18px;width:34px;height:34px;color:var(--coral);opacity:.95}
+  .rel{position:absolute;z-index:7;font-family:var(--mono);font-size:17px;font-weight:600;letter-spacing:.12em;color:var(--copper);text-transform:uppercase;display:flex;align-items:center;gap:8px;white-space:nowrap;text-shadow:0 2px 8px rgba(0,0,0,.8)}
+  .rel i{font-style:normal;font-size:19px;color:var(--copper)}
+  #r2{right:614px;top:280px}
+  #r3{right:528px;top:432px}
+  #r4{right:442px;top:584px}
+  #r5{right:356px;top:736px;color:var(--coral)} #r5 i{color:var(--coral)}
+  .foot-tag{position:absolute;left:84px;bottom:46px;z-index:20;display:flex;align-items:center;gap:14px;font-family:var(--mono);font-size:17px;letter-spacing:.12em;color:var(--faint);text-transform:uppercase}
+  .foot-tag b{color:var(--muted);font-weight:500}
+  .foot-tag .sq{width:9px;height:9px;background:var(--copper);border-radius:2px}
+  .edge{position:absolute;left:0;right:0;bottom:0;height:6px;background:linear-gradient(90deg,var(--copper) 0%,var(--copper) 34%,rgba(41,54,56,.7) 34%,rgba(41,54,56,.7) 66%,var(--cyan) 66%,var(--cyan) 100%);z-index:30}
+</style>
+</head>
+<body>
+<div class="thumb" id="thumb">
+  <div class="glow-copper"></div>
+  <div class="glow-coral"></div>
+  <div class="grid"></div>
+  <div class="noise"></div>
+
+  <div class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <circle cx="18" cy="18" r="15.2" stroke="#293638" stroke-width="1.2" stroke-dasharray="2 2.4"/>
+        <path d="M4.6 18C10.3 9.2 25.7 9.2 31.4 18C25.7 26.8 10.3 26.8 4.6 18Z" stroke="#E99A65" stroke-width="1.9" stroke-linecap="round"/>
+        <path d="M18 4.6C26.8 10.3 26.8 25.7 18 31.4C9.2 25.7 9.2 10.3 18 4.6Z" stroke="#86C7CF" stroke-width="1.8" stroke-linecap="round"/>
+        <line x1="8.2" y1="8.2" x2="27.8" y2="27.8" stroke="#E99A65" stroke-opacity=".5" stroke-width="1.2"/>
+        <circle cx="18" cy="18" r="3.3" fill="#BCE4D3"/>
+      </svg>
+      <span class="word">THREADGLASS</span>
+    </div>
+    <div class="top-right">
+      <span class="top-kicker"><b>HOW IT WORKS</b> &nbsp;/&nbsp; END TO END</span>
+      <span class="pill"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.8v14.4L19.5 12 7 4.8z"/></svg>3-MIN EXPLAINER</span>
+    </div>
+  </div>
+
+  <div class="left">
+    <div class="kicker-row"><span class="bar"></span><span class="txt">Identity Attack-Path Intelligence</span></div>
+    <h1>
+      <span class="l1">One identity.</span>
+      <span class="l2">Four hops.</span>
+      <span class="l3"><em>Production data.</em></span>
+    </h1>
+    <div class="sub">See how THREADGLASS maps the trust, <b>simulates the blast radius</b>, and <b>proves the fix</b> before an attacker follows the thread.</div>
+    <div class="chips">
+      <span class="chip">Map <i>→</i></span>
+      <span class="chip copper">Simulate <i>→</i></span>
+      <span class="chip mint">Prove the fix</span>
+    </div>
+    <div class="features">
+      <b>Thread Map</b><span class="dot"></span><b>Counterfactual Lab</b><span class="dot"></span><b>PathSpec</b><span class="dot"></span><b>Evidence Vault</b>
+    </div>
+  </div>
+
+  <div class="chain-world">
+    <svg class="orbit" viewBox="0 0 1280 1240" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <circle cx="640" cy="620" r="560" stroke="#293638" stroke-opacity=".65" stroke-width="1.6" stroke-dasharray="6 11"/>
+      <circle cx="640" cy="620" r="450" stroke="#86C7CF" stroke-opacity=".27" stroke-width="1.6"/>
+      <circle cx="640" cy="620" r="342" stroke="#E99A65" stroke-opacity=".28" stroke-width="1.6" stroke-dasharray="3 10"/>
+      <path d="M100 620 C330 270 950 270 1180 620 C950 970 330 970 100 620 Z" stroke="#E99A65" stroke-opacity=".46" stroke-width="2.2"/>
+      <path d="M640 100 C1000 320 1000 920 640 1140 C280 920 280 320 640 100 Z" stroke="#86C7CF" stroke-opacity=".42" stroke-width="2.2"/>
+      <line x1="246" y1="226" x2="1034" y2="1014" stroke="#E99A65" stroke-opacity=".2" stroke-width="1.6"/>
+      <line x1="1034" y1="226" x2="246" y2="1014" stroke="#86C7CF" stroke-opacity=".18" stroke-width="1.6"/>
+      <circle cx="640" cy="620" r="15" fill="#BCE4D3" fill-opacity=".9"/>
+      <circle cx="640" cy="620" r="46" stroke="#BCE4D3" stroke-opacity=".28" stroke-width="1.8"/>
+      <circle cx="100" cy="620" r="8" fill="#E99A65"/>
+      <circle cx="640" cy="100" r="8" fill="#86C7CF"/>
+      <circle cx="640" cy="1140" r="8" fill="#86C7CF"/>
+    </svg>
+
+    <svg class="chain-svg" viewBox="0 0 960 1080" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arrCopper" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#E99A65"/></marker>
+        <marker id="arrCoral" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#F07167"/></marker>
+      </defs>
+      <!-- short thread links from the bottom edge of one node to the top edge of the next -->
+      <path d="M352 266 C360 284 378 300 398 312" stroke="#E99A65" stroke-width="3.2" stroke-linecap="round" marker-end="url(#arrCopper)"/>
+      <path d="M438 418 C446 436 464 452 484 464" stroke="#E99A65" stroke-width="3.2" stroke-linecap="round" marker-end="url(#arrCopper)"/>
+      <path d="M524 570 C532 588 550 604 570 616" stroke="#E99A65" stroke-width="3.2" stroke-linecap="round" marker-end="url(#arrCopper)"/>
+      <path d="M610 722 C618 740 636 756 656 768" stroke="#F07167" stroke-width="3.6" stroke-linecap="round" marker-end="url(#arrCoral)"/>
+      <circle cx="352" cy="267" r="5.5" fill="#E99A65"/>
+      <circle cx="438" cy="419" r="5.5" fill="#E99A65"/>
+      <circle cx="524" cy="571" r="5.5" fill="#E99A65"/>
+      <circle cx="610" cy="723" r="5.5" fill="#F07167"/>
+    </svg>
+
+    <div class="risk-card">
+      <div class="k">Attack-Path Risk · 4 Hops</div>
+      <div class="v"><span class="num">87</span><span class="of">/ 100</span><span class="tag">CRITICAL</span></div>
+    </div>
+
+    <div class="rel" id="r2">Invokes <i>→</i></div>
+    <div class="rel" id="r3">Connects to <i>→</i></div>
+    <div class="rel" id="r4">Assumes role <i>→</i></div>
+    <div class="rel" id="r5">Writes <i>→</i></div>
+
+    <div class="node cyan" id="n1"><div class="role"><span class="dot"></span>01 · HUMAN · BI ANALYST</div><div class="name">Maya Chen</div></div>
+    <div class="node copper" id="n2"><div class="role"><span class="dot"></span>02 · AI AGENT</div><div class="name">Nexus Reporting Agent</div></div>
+    <div class="node copper" id="n3"><div class="role"><span class="dot"></span>03 · MCP SERVER</div><div class="name">MCP Warehouse Bridge</div></div>
+    <div class="node copper" id="n4"><div class="role"><span class="dot"></span>04 · SERVICE · UNOWNED</div><div class="name">svc-etl-legacy-sync</div></div>
+    <div class="node coral" id="n5">
+      <div class="role"><span class="dot"></span>05 · DATABASE · CRITICAL</div>
+      <div class="name">Production Customer Records</div>
+      <svg class="lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+    </div>
+  </div>
+
+  <div class="foot-tag"><span class="sq"></span><span><b>THREADGLASS</b> — How it works, end to end</span><span style="color:#3c4d4f">/</span><span>3:00</span><span style="color:#3c4d4f">/</span><span>Full product walkthrough</span></div>
+  <div class="edge"></div>
+</div>
+</body>
+</html>
