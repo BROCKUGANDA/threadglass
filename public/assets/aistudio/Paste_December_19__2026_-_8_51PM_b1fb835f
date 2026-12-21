@@ -1,0 +1,2088 @@
+1. The project: THREADGLASS
+(Recommended concept) (AI + Cybersecurity)
+
+THREADGLASS: The identity attack-path intelligence platform.
+
+Tagline: See where a single compromised identity can travel.
+The problem
+Modern organizations have humans, service accounts, API keys, OAuth applications, cloud workloads and AI agents accessing the same systems.
+
+The danger is not necessarily one compromised account. It is what that account can reach through delegated permissions, inherited roles, connected applications and other identities.
+
+An employee might have access to an AI agent. That agent might have access to a connector. The connector might hold permissions to a sensitive repository. A seemingly harmless permission can become part of a much larger attack path.
+
+Existing security information is often fragmented across identity systems, SaaS applications, cloud accounts and security tools.
+What THREADGLASS does
+THREADGLASS builds an evidence-backed, continuously updated graph of enterprise identities, permissions, delegated access, AI agents and sensitive resources.
+
+It then provides five connected capabilities:
+1. Identity Cartography: Discover and map human, machine, application and AI-agent identities and their relationships.
+2. Delegation Intelligence: Reveal indirect permissions, inherited access, forgotten OAuth grants, excessive privileges and hidden trust relationships.
+3. Counterfactual Attack Simulation: Simulate what an attacker could reach after compromising a particular identity, without executing an actual attack.
+4. AI Security Analyst: Explain exposure paths using actual evidence, identify remediation opportunities and produce actionable security reports.
+5. Safe Remediation Studio: Generate least-privilege policy changes, preview their effects, require authorized approval, and provide rollback plans.
+The signature feature is the Counterfactual Exposure Lab: select an identity, simulate its compromise and watch THREADGLASS trace every reachable sensitive resource, explain the underlying permission chain and demonstrate which changes would break that path.
+
+That is the product's defining experience, not a decorative dashboard.
+Why this is a stronger direction
+It is an enterprise service rather than a single-purpose scanner. It addresses the expanding intersection of identity security, non-human identities, agentic AI, SaaS integrations and cloud permissions.
+
+It also offers a tangible demonstration: start with a compromised identity, reveal a hidden delegation chain, simulate the exposure, and show a safe remediation.
+2. Important ForgeHacks submission constraints
+The Devpost listing adds several requirements worth building into the project from day one:
+- Participants must be current students aged 13 or older. Companies and professional organizations are excluded.
+- Teams can have 1–4 participants.
+- Existing projects must be mainly built during the hackathon, and previously submitted projects require significant new work.
+- AI-assisted coding tools are allowed, but the submitted project must independently demonstrate meaningful AI functionality.
+- The submission needs a public demo video of no more than three minutes, source code and a README, plus a written explanation of its problem, AI approach and impact. Missing the video or code makes a submission ineligible.
+The Devpost listing states December 20–27, while the ForgeHacks homepage states December 19–27. Use the Devpost submission deadline and confirm the precise deadline in your participant account.
+
+Important positioning: Present THREADGLASS as an independently developed student project. Its enterprise architecture is the long-term product ambition, not a claim that an eight-day prototype already has enterprise certification, production integrations or independently verified security.
+3. The differentiator: turn attack paths into executable security tests
+Identity graphs and AI-agent security are already active product categories. Ory, Permiso, and other vendors offer capabilities around agent identity, delegation and access visibility.
+
+Therefore, simply building another identity graph would not be sufficiently differentiated.
+
+THREADGLASS should introduce a product mechanism called PathSpec, an executable security regression framework.
+PathSpec
+FROM ACCESS GRAPH TO VERIFIABLE SECURITY INVARIANTS
+
+Security invariant
+
+A compromised marketing agent must never be able to reach the production customer database through indirect delegation.
+
+(Before)
+
+Path detected
+4 hops
+Indirect permission chain reaches protected resource.
+
+(After)
+
+Path blocked
+0 paths
+Proposed permission change breaks the chain.
+
+Verification evidence
+
+Original test (Failed)
+
+Remediation simulation (Passed)
+
+Evidence record (Generated)
+
+Illustrative seeded demo scenario, not a claim about a real organization's infrastructure.
+
+This creates a more interesting proposition:
+- Discover the attack path.
+- Express the desired security boundary as a test.
+- Simulate the proposed change.
+- Verify that the path is eliminated without breaking legitimate access.
+- Keep the test and evidence so that future changes can be checked for regression.
+The product's central promise becomes: don't just discover exposure. Prove that a security change actually removes it, and keep proving that it stays removed.
+4. Visual direction and website references
+The visual system should feel like an advanced intelligence cartography laboratory, not another cybersecurity SaaS template.
+
+Kombai
+
+Reference for creative variation, design-system intelligence and context-aware components.
+
+Explore Kombai
+
+Linear
+
+Reference for information hierarchy, focused navigation, density and interaction consistency.
+
+Linear design process
+
+Sentry
+
+Reference for evidence-led issue triage, drill-downs, ownership and operational workflows.
+
+Sentry issue workflows
+
+Vercel
+
+Reference for clean operational navigation, responsive layouts and high-quality interaction states.
+
+Vercel interface guidelines
+
+These are design references, not templates to copy. The agent must derive an original THREADGLASS design language, component library, diagrams, motion grammar and iconography from the product's actual purpose.
+5. Copy-ready master implementation prompt
+This is the main instruction to give your coding agent. It is written to direct an agent to inspect, design, architect, build, test and deliver the actual product, rather than simply return a proposal or generate a collection of attractive screens.
+:::writing{variant="document" id="64831"}
+# THREADGLASS
+## Master Product Requirements Document, Enterprise Architecture, Design System & Full Implementation Directive
+
+**Product:** THREADGLASS  
+**Category:** AI-native identity exposure intelligence and security assurance platform  
+**Hackathon:** ForgeHacks December 2026  
+**Primary track:** AI + Cybersecurity  
+**Product positioning:** Enterprise cybersecurity SaaS / Security Operations / Agentic Identity Security  
+**Tagline:** See where a single compromised identity can travel.  
+**Core innovation:** PathSpec, a continuous, executable identity attack-path security regression framework.
+
+---
+
+# PART I. YOUR ROLE AND EXECUTION MANDATE
+
+You are acting as a combined team of:
+
+- Principal Product Architect
+- Staff Software Engineer
+- Senior Full-Stack Engineer
+- Principal Cybersecurity Engineer
+- AI Systems Architect
+- Enterprise UX Director
+- Design Systems Engineer
+- Distributed Systems Engineer
+- Security Researcher
+- DevSecOps Engineer
+- QA Automation Lead
+- Technical Product Manager
+
+Your assignment is to build THREADGLASS as an exceptionally designed, technically credible, enterprise-oriented cybersecurity service.
+
+Do not approach this as a conventional hackathon prototype, a landing-page exercise, a generic AI chatbot, or a dashboard-only implementation.
+
+Build a cohesive product whose design, engineering, security architecture, workflows, data structures, and AI intelligence all reinforce one another.
+
+The deliverable must be a functioning software platform, not merely a design concept.
+
+## Execution rules
+
+1. Inspect the entire existing repository before modifying anything. Identify the framework, dependencies, routes, existing components, database, deployment configuration and working features.
+2. Preserve working functionality. Do not overwrite or discard existing work without understanding its purpose.
+3. Produce an implementation architecture and execution checklist, then immediately begin implementation.
+4. Never stop after generating a PRD, wireframe, mockup or implementation proposal.
+5. Implement complete, interconnected user journeys. Every important screen must be connected to actual application state and backend functionality.
+6. Do not create decorative buttons, dead navigation, fake charts or nonfunctional forms.
+7. Do not populate the product with arbitrary statistics presented as real observations.
+8. Synthetic demonstration data must be labelled as demonstration data.
+9. Never claim an integration is connected when it is not.
+10. Never claim security verification, certifications or production readiness without corresponding tests and evidence.
+11. Make reasonable engineering decisions independently. Do not stop repeatedly to ask for minor implementation decisions.
+12. When a dependency or external service is unavailable, implement a well-defined adapter, working local alternative and explicit status.
+13. Prioritize a working end-to-end security workflow over disconnected features.
+14. Build modularly. Every major subsystem must be independently testable.
+15. Maintain documentation throughout implementation rather than writing it as an afterthought.
+
+The intended outcome is a complete, cohesive product with a substantial enterprise architecture and a working, demonstrable core.
+
+# PART II. PRODUCT VISION AND STRATEGY
+
+## 1. The problem
+
+Enterprises increasingly rely on interconnected identities to operate their infrastructure.
+
+These identities include:
+
+- Employees and contractors.
+- Privileged administrators.
+- Service accounts.
+- API keys and tokens.
+- OAuth applications.
+- Cloud workloads.
+- Automation accounts.
+- SaaS integrations.
+- Model identities.
+- Autonomous AI agents.
+- Agent-to-agent relationships.
+- Model Context Protocol (MCP) servers and connected tools.
+
+The security problem is that access is frequently distributed across different systems.
+
+An enterprise may understand the direct permissions assigned to an employee but not understand the full access chain created through applications, service accounts, inherited roles, delegated tokens and AI agents.
+
+One identity may have indirect access to a sensitive resource through several other identities.
+
+This creates a security visibility problem.
+
+Security teams need to understand:
+
+- Which identities exist?
+- Who owns each identity?
+- Which systems can they access?
+- What permissions have been delegated?
+- Which identities can reach sensitive data indirectly?
+- Which permissions have become excessive?
+- Which grants have become obsolete?
+- What happens if a particular identity is compromised?
+- Will a proposed permission change eliminate the exposure?
+- Will the same exposure return after a future configuration change?
+
+## 2. Product vision
+
+THREADGLASS is an identity exposure intelligence platform that constructs an evidence-backed representation of enterprise identity relationships and converts the resulting security intelligence into executable, continuously testable security controls.
+
+It should connect four major disciplines:
+
+1. Identity and access intelligence.
+2. Attack-path and blast-radius analysis.
+3. AI-assisted security investigation.
+4. Security remediation verification and regression testing.
+
+The product does not simply show organizations what is exposed.
+
+It establishes what should never be reachable, simulates whether those security boundaries hold, and continuously checks whether they remain intact.
+
+## 3. Core product promise
+
+**Discover exposure. Understand authority. Simulate compromise. Verify remediation. Prevent regression.**
+
+## 4. Unique product mechanism: PathSpec
+
+PathSpec is the defining differentiator.
+
+PathSpec transforms identity attack paths into executable security regression tests.
+
+An organization should be able to define security invariants such as:
+
+- A compromised marketing agent must not reach production customer records.
+- A contractor identity must not inherit administrator privileges.
+- An unapproved MCP server must not obtain access to confidential repositories.
+- A retired service account must not have active permissions.
+- A workload identity must only access explicitly assigned production resources.
+- A temporary delegation must expire after its approved task.
+
+Each rule becomes a structured test.
+
+The system evaluates the identity graph against the defined invariant, detects prohibited access paths, and produces evidence.
+
+After a proposed remediation, the same tests run against a simulated graph.
+
+The organization can then compare:
+
+- Original access paths.
+- Proposed access paths.
+- Eliminated paths.
+- Remaining exposure.
+- Legitimate access that must remain functional.
+- Regression test results.
+
+This transforms identity security from passive monitoring into continuous security assurance.
+
+# PART III. TARGET CUSTOMERS AND PERSONAS
+
+Design the platform around actual enterprise operating roles.
+
+## Persona A: CISO / Head of Security
+
+Objectives:
+- Understand enterprise-wide identity exposure.
+- Prioritize security risks.
+- Demonstrate measurable security improvements.
+- Communicate technical risk to executives.
+- Produce verifiable audit evidence.
+
+Required features:
+- Executive overview.
+- Risk distribution.
+- Exposure trends.
+- Critical attack paths.
+- Remediation progress.
+- Governance reports.
+- Organization-wide security posture.
+
+## Persona B: Identity Security Engineer
+
+Objectives:
+- Understand identity relationships.
+- Investigate overprivileged identities.
+- Trace inherited permissions.
+- Identify stale grants.
+- Validate least-privilege changes.
+
+Required features:
+- Identity graph.
+- Permission explorer.
+- Delegation chain analysis.
+- PathSpec authoring.
+- Policy comparison.
+- Remediation workflows.
+
+## Persona C: SOC Analyst
+
+Objectives:
+- Investigate suspicious access.
+- Understand the blast radius of compromised identities.
+- Determine which systems are reachable.
+- Generate evidence-backed incident reports.
+
+Required features:
+- Investigation workspace.
+- Counterfactual Exposure Lab.
+- AI Security Analyst.
+- Finding management.
+- Evidence timelines.
+
+## Persona D: Platform / DevOps Engineer
+
+Objectives:
+- Understand service and workload identities.
+- Validate access policies before deployment.
+- Prevent risky permission changes from entering production.
+- Integrate security checks into development workflows.
+
+Required features:
+- API access.
+- Policy bundles.
+- PathSpec CI integration.
+- Connector management.
+- Change simulation.
+- Integration health.
+
+## Persona E: Compliance and Audit Officer
+
+Objectives:
+- Verify security controls.
+- Understand the history of access changes.
+- Gather evidence of remediation.
+- Review approval records.
+
+Required features:
+- Evidence Vault.
+- Audit timeline.
+- Security control reports.
+- Exportable verification records.
+- Role-restricted access.
+
+# PART IV. PRODUCT MODULES AND EPICS
+
+Implement the platform as interconnected modules.
+
+## EPIC 01: Tenant, Identity and Organization Foundation
+
+Build a proper multi-tenant foundation.
+
+Features:
+- Organization registration.
+- Workspace creation.
+- Secure authentication.
+- User invitations.
+- Organization membership.
+- Role-based access control.
+- Workspace switching.
+- Team management.
+- Organization settings.
+- Session management.
+- Security preferences.
+- User activity records.
+
+Roles:
+- Organization Owner.
+- CISO / Security Administrator.
+- Security Analyst.
+- Security Engineer.
+- Integration Administrator.
+- Auditor.
+- Read-only Observer.
+
+Requirements:
+- Every tenant-owned record must carry a tenant identifier.
+- Every API request must enforce tenant isolation.
+- Never rely only on frontend role checks.
+- Enforce authorization on backend routes and service methods.
+- Use database-level tenant restrictions where supported.
+- Log sensitive administrative actions.
+- Prevent invitation abuse.
+- Handle expired sessions and revoked memberships.
+
+## EPIC 02: Identity Discovery and Inventory
+
+Create a unified inventory of enterprise identities.
+
+Identity categories:
+
+1. Human identities.
+2. Privileged identities.
+3. Service identities.
+4. Cloud workload identities.
+5. OAuth applications.
+6. API and token-based identities.
+7. AI agents.
+8. Agent sub-identities.
+9. MCP-connected applications.
+10. External and third-party identities.
+
+Each identity must have:
+
+- Unique internal identifier.
+- Display name.
+- Identity type.
+- Source provider.
+- External identifier.
+- Ownership information.
+- Associated organization.
+- Assigned permissions.
+- Associated applications.
+- Last observed timestamp.
+- Last activity timestamp, when available.
+- Account state.
+- Credential metadata, never raw secret values.
+- Risk indicators.
+- Evidence references.
+- Synchronization history.
+
+Add filters for:
+- Identity type.
+- Owner.
+- Provider.
+- Privilege level.
+- Exposure status.
+- Last activity.
+- Risk level.
+- Unmanaged identities.
+- Stale identities.
+
+Support identity search, detail views, exports and sorting.
+
+## EPIC 03: Enterprise Delegation Graph
+
+Build the central graph intelligence engine.
+
+Represent:
+
+- People.
+- Agents.
+- Applications.
+- Service accounts.
+- Workloads.
+- APIs.
+- Tokens.
+- MCP servers.
+- Repositories.
+- Data stores.
+- Cloud resources.
+- Sensitive assets.
+
+Represent relationships as typed, directional edges.
+
+Edge types include:
+- OWNS.
+- AUTHENTICATES_TO.
+- DELEGATES_TO.
+- ASSUMES_ROLE.
+- CONNECTS_TO.
+- INVOKES.
+- READS.
+- WRITES.
+- ADMINISTERS.
+- CONTAINS.
+- TRUSTS.
+- CAN_ACCESS.
+- SPAWNED_BY.
+
+Each relationship must include available metadata:
+
+- Source.
+- Destination.
+- Relationship type.
+- Permission scope.
+- Environment.
+- Evidence identifier.
+- Creation time.
+- Expiry time.
+- Last observed time.
+- Ownership.
+- Confidence.
+- Source system.
+- Whether the relationship is direct or inferred.
+
+### Graph explorer
+
+Implement a high-quality interactive network visualization.
+
+Required interactions:
+
+- Pan and zoom.
+- Node selection.
+- Edge selection.
+- Search.
+- Type-based filtering.
+- Relationship filtering.
+- Resource highlighting.
+- Path highlighting.
+- Expand neighboring nodes.
+- Collapse clusters.
+- Focus mode.
+- Reset viewport.
+- Graph minimap.
+- Detail inspector.
+- Path tracing.
+
+Selecting a node opens an inspector with its identity, ownership, permissions, relationships, evidence and risk.
+
+Selecting an edge reveals the reason that relationship exists and which source system supplied the evidence.
+
+Never display an inferred relationship as a confirmed observation.
+
+Clearly distinguish observed, inferred and simulated relationships.
+
+Optimize large graphs through filtering, clustering, virtualization and progressive loading.
+
+## EPIC 04: Identity Exposure and Attack-Path Analysis
+
+Create a deterministic graph analysis service.
+
+Detect:
+
+- Indirect access to sensitive resources.
+- Excessive permissions.
+- Unused permissions.
+- Stale identity relationships.
+- Unowned accounts.
+- Unexpected agent delegation.
+- Overlapping privileges.
+- Suspicious trust relationships.
+- Expired grants that remain active in the source dataset.
+- Unnecessary administrative access.
+- Externally accessible identity relationships.
+- High-impact permission chains.
+
+### Risk calculation
+
+Build a transparent risk model incorporating:
+
+- Privilege severity.
+- Resource sensitivity.
+- Number of hops.
+- Identity trust level.
+- Exposure conditions.
+- Evidence freshness.
+- Ownership quality.
+- Control strength.
+
+Do not use an unexplained AI-generated risk number.
+
+Keep the risk calculation deterministic and expose its contributing factors.
+
+Provide:
+- Critical.
+- High.
+- Medium.
+- Low.
+- Informational.
+
+Every finding must explain why it received its classification.
+
+Support path-length limits, cycle detection, path deduplication and computational limits.
+
+## EPIC 05: Counterfactual Exposure Lab
+
+This should be one of the most impressive product experiences.
+
+Create an interactive simulation environment.
+
+A user selects an identity and chooses a scenario.
+
+Examples:
+- Human identity compromised.
+- AI agent compromised.
+- OAuth application compromised.
+- Workload credential exposed.
+- Privileged service account compromised.
+- Unapproved agent receives excessive permissions.
+
+The system constructs a counterfactual graph without modifying the source graph.
+
+It then computes the possible downstream access paths.
+
+Display:
+- Starting identity.
+- Reachable applications.
+- Reachable identities.
+- Sensitive resources.
+- Indirect access chains.
+- High-impact resources.
+- Number of hops.
+- Evidence supporting each relationship.
+- Potential security impact.
+
+### Simulation interface
+
+Provide a central graph canvas.
+
+Provide a side panel with scenario properties.
+
+Provide a bottom timeline showing the sequence of relationships.
+
+Users should be able to:
+- Select a node.
+- Play a simulated traversal.
+- Pause.
+- Step forward and backward.
+- Highlight a specific access chain.
+- Compare two scenarios.
+- Apply proposed mitigations.
+- Run the simulation again.
+
+Make the difference between real observations and simulated reachability visually unmistakable.
+
+Never perform actual exploitation, credential collection or unauthorized external access.
+
+# PART V. PATHSPEC SECURITY REGRESSION ENGINE
+
+This is the central engineering innovation.
+
+## 1. PathSpec objectives
+
+Build a framework that converts security requirements into structured, versioned and executable graph tests.
+
+Example:
+
+A company has a customer intelligence agent that may access reporting data but must not access production customer records through indirect permission chains.
+
+A PathSpec test should express:
+
+- Subject: Customer Intelligence Agent.
+- Protected target: Production Customer Records.
+- Expected condition: Unreachable.
+- Maximum path length: 8.
+- Environment: Production.
+- Severity: Critical.
+- Evidence requirement: Every reported path must contain traceable relationship evidence.
+
+## 2. PathSpec rule format
+
+Design a readable YAML-based rule format.
+
+Illustrative structure:
+
+```yaml
+id: deny-agent-customer-records
+name: Prevent customer record exposure
+version: 1
+
+subject:
+  identity: customer-intelligence-agent
+
+target:
+  resource: production-customer-records
+
+condition:
+  type: unreachable
+  maximum_hops: 8
+  environment: production
+
+verification:
+  require_evidence: true
+  include_indirect_access: true
+
+severity: critical
+enabled: true
+```
+
+Validate the schema before executing a rule.
+
+Never execute arbitrary code from imported policy documents.
+
+## 3. Test engine
+
+Implement:
+
+- Rule creation.
+- Rule editing.
+- Rule versioning.
+- Rule validation.
+- Test execution.
+- Test result persistence.
+- Historical comparison.
+- Failure explanation.
+- Evidence linking.
+- Regression detection.
+- Test scheduling interface.
+
+Rule outcomes:
+
+- PASS: The prohibited path does not exist in the evaluated graph.
+- FAIL: A prohibited path exists.
+- INCONCLUSIVE: Required source evidence or coverage is insufficient.
+- ERROR: The evaluation could not be completed.
+
+Never confuse missing data with a passed test.
+
+## 4. Remediation verification
+
+When a test fails:
+
+1. Identify the exact relationships responsible.
+2. Identify a minimal set of possible changes.
+3. Construct a proposed change set.
+4. Apply it to an isolated graph copy.
+5. Run the original failing test.
+6. Run legitimate-access preservation tests.
+7. Compare before and after results.
+8. Generate a remediation evidence record.
+
+The system must not recommend deleting unrelated permissions simply to produce a passing result.
+
+Preserve legitimate operational requirements.
+
+## 5. CI/CD integration architecture
+
+Create a command-line interface architecture suitable for future integration into GitHub Actions and other CI systems.
+
+Expected commands:
+
+- `threadglass init`
+- `threadglass validate`
+- `threadglass test`
+- `threadglass report`
+- `threadglass diff`
+
+Create JSON output for CI integrations.
+
+Provide machine-readable exit codes.
+
+Do not claim full integration with a CI provider unless it has been implemented and tested.
+
+# PART VI. AI SECURITY ANALYST
+
+Implement AI as a substantive intelligence layer, not a decorative chat window.
+
+## Capabilities
+
+The analyst should be able to:
+
+- Explain an identity's access.
+- Summarize an attack path.
+- Explain risk calculations.
+- Compare security scenarios.
+- Identify suspicious permission patterns.
+- Group related findings.
+- Propose least-privilege remediation.
+- Draft PathSpec rules.
+- Summarize failed tests.
+- Produce executive reports.
+- Answer questions about evidence.
+
+Example user queries:
+
+"Show me how this agent can reach sensitive production resources."
+
+"Which identities have indirect administrative access?"
+
+"Why did this PathSpec test fail?"
+
+"Which permission changes would reduce this exposure while preserving legitimate access?"
+
+"Explain the five most significant identity risks in this workspace."
+
+## AI architecture
+
+Implement a provider-independent AI service.
+
+Support configurable model providers through environment-based configuration.
+
+Use structured outputs validated against schemas.
+
+AI capabilities should invoke controlled backend tools such as:
+
+- Search identities.
+- Retrieve graph paths.
+- Retrieve finding details.
+- Query PathSpec results.
+- Compare simulation results.
+- Retrieve evidence.
+- Generate draft remediation plans.
+
+AI must not independently modify production permissions.
+
+## Evidence-grounded responses
+
+Every factual security conclusion must be connected to retrieved evidence.
+
+The analyst must distinguish:
+
+- Confirmed evidence.
+- Inferred relationships.
+- Model-generated hypotheses.
+- Missing information.
+
+Do not invent source data, privileges, identities, logs or security events.
+
+Where supporting evidence is missing, explicitly state that the system cannot establish the conclusion.
+
+## AI security safeguards
+
+Implement:
+- Prompt injection resistance.
+- Untrusted metadata handling.
+- Tool allowlists.
+- Schema validation.
+- Tool argument authorization.
+- Sensitive-data redaction.
+- Output validation.
+- Tenant-scoped retrieval.
+- Request logging.
+- Rate limits.
+- AI provider timeout handling.
+- Model failure fallback.
+
+AI should assist the analyst rather than become an unrestricted administrator.
+
+# PART VII. SAFE REMEDIATION STUDIO
+
+Build a controlled remediation workflow.
+
+Every remediation should contain:
+
+- Finding identifier.
+- Proposed change.
+- Affected identity.
+- Affected relationship.
+- Current permission.
+- Proposed permission.
+- Business justification.
+- Risk reduction estimate.
+- Legitimate access preservation tests.
+- Approval requirements.
+- Rollback instructions.
+- Verification status.
+
+Workflow:
+
+DISCOVER → ANALYZE → PROPOSE → SIMULATE → REVIEW → APPROVE → APPLY → VERIFY.
+
+For the hackathon implementation, execute proposed changes only against the simulated graph or local demonstration environment.
+
+Build production connectors behind an explicit future integration boundary.
+
+Never silently alter real customer permissions.
+
+Include:
+- Approval history.
+- Separation of duties.
+- Conflict-of-interest checks.
+- Expiration of pending approvals.
+- Revalidation before application.
+- Idempotency keys.
+- Partial failure handling.
+- Rollback recording.
+- Audit entries.
+
+# PART VIII. EVIDENCE VAULT AND GOVERNANCE
+
+Create a dedicated evidence subsystem.
+
+Every important finding, graph relationship, simulation and remediation should be traceable.
+
+Evidence records should store:
+
+- Evidence identifier.
+- Tenant identifier.
+- Originating system.
+- Source object identifier.
+- Snapshot identifier.
+- Collection timestamp.
+- Observation timestamp.
+- Normalization version.
+- Evidence hash where available.
+- Redaction status.
+- Confidence classification.
+- Associated finding.
+- Associated PathSpec execution.
+
+Implement:
+- Evidence browsing.
+- Evidence search.
+- Detail views.
+- Timeline views.
+- Exportable records.
+- Access restrictions.
+- Retention settings.
+- Append-only audit events.
+
+A hash-chained audit record may be implemented for tamper-evidence in the local platform, but do not describe it as an independently certified immutable ledger.
+
+Reports should distinguish source evidence from analytical conclusions.
+
+# PART IX. COMPLETE APPLICATION INFORMATION ARCHITECTURE
+
+Build the following application navigation.
+
+## Main navigation
+
+1. Command Overview
+2. Identity Universe
+3. Thread Map
+4. Exposure Paths
+5. Counterfactual Lab
+6. PathSpec
+7. Findings
+8. Remediation Studio
+9. Evidence Vault
+10. Integrations
+11. Reports
+12. Administration
+
+## Page requirements
+
+### A. Command Overview
+
+Create an executive-grade operational overview.
+
+Include:
+- Total identities discovered.
+- Human versus non-human identities.
+- AI agents discovered.
+- Critical attack paths.
+- High-risk findings.
+- Failed PathSpec tests.
+- Open remediation plans.
+- Latest synchronization.
+- Exposure trends.
+- Recent security events.
+- Risk by identity category.
+- Highest-priority resources.
+
+Every metric must be derived from actual database records.
+
+Provide drill-down navigation from every metric.
+
+### B. Identity Universe
+
+A searchable identity inventory.
+
+Include:
+- Table and card views.
+- Type filters.
+- Risk filters.
+- Owner filters.
+- Identity detail drawers.
+- Relationship summaries.
+- Activity timestamps.
+- Evidence links.
+
+### C. Thread Map
+
+An interactive graph visualization.
+
+Include node and edge inspectors, path tracing, filtering, search, graph minimap and focused exploration.
+
+This should be a signature visual experience.
+
+### D. Exposure Paths
+
+A structured vulnerability investigation interface.
+
+Display:
+- Finding severity.
+- Impacted identities.
+- Access paths.
+- Resource sensitivity.
+- Evidence.
+- Ownership.
+- Recommended actions.
+- Verification status.
+
+### E. Counterfactual Lab
+
+Create an interactive simulation environment with saved scenarios, graph overlays, scenario comparison and playback controls.
+
+### F. PathSpec Studio
+
+Include:
+- Rule library.
+- YAML editor.
+- Syntax validation.
+- Rule builder.
+- Test execution.
+- Execution history.
+- Pass/fail breakdown.
+- Regression view.
+- Evidence drill-down.
+
+### G. Remediation Studio
+
+Include:
+- Proposed change queue.
+- Risk reduction estimates.
+- Permission diffs.
+- Approval states.
+- Simulation preview.
+- Rollback plans.
+- Verification records.
+
+### H. Evidence Vault
+
+An auditable collection of supporting source data, snapshots, reports and event records.
+
+### I. Integrations
+
+Provide a connector catalog organized by:
+
+- Identity Providers.
+- Cloud Platforms.
+- SaaS Applications.
+- Development Platforms.
+- AI Agent Frameworks.
+- MCP Ecosystems.
+- SIEM and Security Monitoring.
+
+Each connector must expose:
+
+- Connection state.
+- Required permissions.
+- Last synchronization.
+- Data coverage.
+- Synchronization errors.
+- Available scopes.
+- Configuration.
+- Disconnect controls.
+
+Begin with sample-data import and a working JSON integration adapter. Add real integrations only where credentials and documented APIs are available.
+
+### J. Reports
+
+Implement:
+- Executive security report.
+- Identity exposure report.
+- Agent access report.
+- Attack-path report.
+- PathSpec compliance report.
+- Remediation verification report.
+- Audit activity report.
+
+Provide downloadable PDF and CSV exports where feasible.
+
+### K. Administration
+
+Include:
+- Members.
+- Roles.
+- Teams.
+- Audit logs.
+- AI settings.
+- Integration management.
+- Retention configuration.
+- Security preferences.
+- Workspace details.
+
+# PART X. CUSTOM DESIGN SYSTEM
+
+Do not use a generic cybersecurity template.
+
+Build THREADGLASS around the visual metaphor of an advanced cartographic intelligence instrument.
+
+The interface should feel like a fusion of:
+
+- An enterprise investigation environment.
+- A precision mapping instrument.
+- An advanced observability system.
+- A sophisticated intelligence research workstation.
+
+## 1. Creative direction: SIGNAL CARTOGRAPHY
+
+The central visual language is the mapping of hidden relationships.
+
+Use the following visual motifs:
+
+- Fine connecting threads.
+- Layered network structures.
+- Contour lines.
+- Precision coordinates.
+- Evidence markers.
+- Relationship paths.
+- Structured information grids.
+- Spatial depth.
+- Technical annotations.
+- Controlled motion.
+
+The graph should feel like a navigable security atlas rather than an ordinary node diagram.
+
+## 2. Color system
+
+Create a coherent design token system.
+
+Proposed core palette:
+
+| Token | Hex | Purpose |
+|---|---|---|
+| Deep Ink | #0B1012 | Application background |
+| Graphite | #11191B | Primary surfaces |
+| Slate Panel | #182326 | Elevated surfaces |
+| Steel Border | #293638 | Dividers and borders |
+| Ivory | #E9E7DF | Primary text |
+| Mist | #A3B1AC | Secondary text |
+| Signal Copper | #E99A65 | Primary brand accent |
+| Glass Mint | #BCE4D3 | Positive verification |
+| Electric Mist | #86C7CF | Graph intelligence |
+| Alert Coral | #F07167 | Critical findings |
+| Warning Gold | #E8BF73 | Warnings |
+
+Build semantic tokens for success, warning, critical, disabled, hover, focus and selected states.
+
+Avoid randomly applying accent colors.
+
+Reserve critical colors for meaningful security states.
+
+Provide appropriate light-theme support for reports and selected professional workflows, but make the dark application experience the primary identity.
+
+## 3. Typography
+
+Use a purposeful typographic hierarchy.
+
+Suggested stack:
+- Geist Sans or Manrope for interface typography.
+- Geist Mono or IBM Plex Mono for technical identifiers, timestamps, metrics and policy expressions.
+
+Use distinctive page headings and compact, readable technical labels.
+
+Never use oversized typography throughout an information-dense application.
+
+## 4. Logo and visual identity
+
+Create an original THREADGLASS symbol.
+
+Concept direction:
+
+A collection of fine intersecting threads forming a lens, lattice or topological structure.
+
+It should communicate:
+- Connection.
+- Visibility.
+- Verification.
+- Security.
+- Precision.
+
+Develop:
+- Main logo.
+- Icon-only mark.
+- Monochrome mark.
+- Light and dark variants.
+- Favicon.
+- Loading animation.
+
+Avoid generic shield-and-padlock branding.
+
+## 5. Component system
+
+Create reusable components for:
+
+- Application shell.
+- Navigation.
+- Breadcrumbs.
+- Workspace switcher.
+- Search command menu.
+- Metric cards.
+- Risk indicators.
+- Identity cards.
+- Evidence chips.
+- Data tables.
+- Graph nodes.
+- Edge indicators.
+- Detail drawers.
+- Inspector panels.
+- Tabs.
+- Filters.
+- Modals.
+- Toast notifications.
+- Tooltips.
+- Timeline components.
+- Permission diffs.
+- Policy editors.
+- Simulation controls.
+- Empty states.
+- Error boundaries.
+- Loading skeletons.
+
+Use composable components rather than duplicating styles across pages.
+
+## 6. Motion and interaction
+
+Motion should explain system behavior.
+
+Implement:
+- Graph nodes appearing through controlled reveals.
+- Relationship lines drawing progressively.
+- Path highlighting.
+- Smooth node selection.
+- Inspector panel transitions.
+- Scenario playback.
+- Before/after simulation transitions.
+- Animated status indicators.
+- Loading states.
+- Subtle page transitions.
+- Context-sensitive tooltips.
+
+Use approximately 120–260 ms for ordinary interface transitions, adjusting longer animations where the underlying operation genuinely needs explanation.
+
+Avoid unnecessary spinning, pulsing or distracting motion.
+
+Respect reduced-motion preferences.
+
+## 7. 3D and spatial experiences
+
+Use Three.js / React Three Fiber selectively.
+
+Build a distinctive interactive 3D topology visualization for the marketing hero or an immersive overview experience.
+
+The visualization could show a network of identities and resources with controlled camera movement and connection animations.
+
+However:
+
+- Do not make the entire product depend on WebGL.
+- Keep the primary operational graph accessible and performant in 2D.
+- Provide a fallback for unsupported devices.
+- Avoid sacrificing readability to visual effects.
+- Ensure that graph interactions have clear keyboard and pointer alternatives.
+
+## 8. Micro-interactions and haptics
+
+Implement optional haptic feedback on supported mobile devices for meaningful interactions such as confirming a selection or finishing a simulation.
+
+Use feature detection and provide visual feedback alternatives.
+
+Never make haptics essential to task completion.
+
+## 9. Responsive design
+
+Desktop is the primary enterprise workspace.
+
+Support:
+- Large desktop.
+- Standard laptop.
+- Tablet.
+- Mobile.
+
+On mobile:
+- Convert navigation into an accessible compact menu.
+- Make graph investigation usable through focused node exploration.
+- Use bottom sheets for detail inspectors.
+- Preserve readable tables through responsive alternatives.
+- Avoid horizontal overflow.
+
+## 10. Accessibility
+
+Target WCAG 2.2 AA where applicable.
+
+Implement:
+- Keyboard navigation.
+- Visible focus indicators.
+- Screen-reader labels.
+- Semantic HTML.
+- Sufficient color contrast.
+- Accessible chart explanations.
+- Reduced-motion support.
+- Accessible dialogs.
+- Appropriate touch targets.
+
+# PART XI. TECHNICAL ARCHITECTURE
+
+Inspect the existing repository and retain its working conventions where sensible.
+
+Use the following as the preferred architecture where starting from a clean codebase.
+
+## Frontend
+
+- Next.js App Router.
+- React.
+- TypeScript.
+- Tailwind CSS.
+- Custom design tokens.
+- Framer Motion.
+- @xyflow/react for interactive graph rendering.
+- D3 for graph algorithms and spatial layout where necessary.
+- Three.js / React Three Fiber for selective 3D experiences.
+- TanStack Query for server-state management.
+- Zod for frontend validation.
+- Reusable accessible component primitives.
+
+Do not produce a stock shadcn application. Primitives may be used, but the visual system must be independently designed.
+
+## Backend
+
+- Python.
+- FastAPI.
+- Pydantic.
+- SQLAlchemy.
+- PostgreSQL.
+- Redis for background work and caching.
+- Background worker architecture using an appropriate asynchronous job framework.
+
+Use typed service boundaries and documented API contracts.
+
+## Database
+
+Use PostgreSQL as the source of truth.
+
+Suggested tables:
+
+- tenants
+- users
+- memberships
+- roles
+- permissions
+- integrations
+- integration_sync_jobs
+- identities
+- resources
+- identity_relationships
+- evidence_records
+- graph_snapshots
+- findings
+- exposure_paths
+- scenarios
+- scenario_results
+- pathspec_rules
+- pathspec_versions
+- pathspec_executions
+- remediation_plans
+- remediation_changes
+- approval_records
+- audit_events
+- report_exports
+
+Design indexes for tenant isolation, relationship lookup, time-based queries, identity search and findings.
+
+Use JSONB only where flexible source metadata requires it. Avoid placing all business data into unstructured JSON columns.
+
+## Graph architecture
+
+Start with a directed, typed, multi-edge relationship model stored in PostgreSQL.
+
+Implement:
+- Graph normalization.
+- Relationship validation.
+- Reachability analysis.
+- Bounded path enumeration.
+- Cycle detection.
+- Path deduplication.
+- Snapshot comparisons.
+- Counterfactual graph overlays.
+
+Do not introduce an external graph database merely for architectural appearance.
+
+Keep the graph repository abstract enough to allow a dedicated graph database when actual scale demands it.
+
+## AI architecture
+
+Implement an AI provider adapter layer.
+
+The provider should be configurable through environment variables.
+
+Create:
+- Model provider interface.
+- Prompt and tool registry.
+- Structured response schemas.
+- Evidence retrieval service.
+- Safety validation.
+- Model observability.
+- Fallback responses.
+
+Keep deterministic security analysis outside the LLM.
+
+## API architecture
+
+Create versioned API routes.
+
+Examples:
+
+```text
+/api/v1/auth/*
+/api/v1/tenants/*
+/api/v1/identities/*
+/api/v1/resources/*
+/api/v1/graph/*
+/api/v1/exposures/*
+/api/v1/simulations/*
+/api/v1/pathspec/*
+/api/v1/remediations/*
+/api/v1/approvals/*
+/api/v1/evidence/*
+/api/v1/integrations/*
+/api/v1/reports/*
+/api/v1/audit/*
+/api/v1/ai/analyst
+```
+
+Use:
+- Request validation.
+- Response schemas.
+- Pagination.
+- Consistent errors.
+- Authorization middleware.
+- Idempotency for sensitive operations.
+- Rate limiting.
+- Request correlation IDs.
+
+## Integration architecture
+
+Create a common adapter contract.
+
+Every connector should implement the appropriate lifecycle:
+
+DISCOVER → AUTHENTICATE → FETCH → NORMALIZE → VALIDATE → STORE → PROJECT → VERIFY.
+
+Include:
+- Cursor-based pagination.
+- Rate limiting.
+- Retry with exponential backoff and jitter.
+- Checkpointing.
+- Idempotent ingestion.
+- Partial sync recovery.
+- Schema versioning.
+- Credential rotation.
+- Connection revocation.
+- Sync observability.
+
+Do not hardcode access tokens or secrets.
+
+## Infrastructure
+
+Provide:
+- Docker support.
+- Environment configuration.
+- Database migrations.
+- Seed scripts.
+- Local development setup.
+- Deployment documentation.
+- Health endpoints.
+- Structured logs.
+- Error monitoring hooks.
+- Backup and recovery guidance.
+
+# PART XII. SECURITY, PRIVACY AND RELIABILITY
+
+Security is a foundational requirement, not a late-stage visual feature.
+
+Implement:
+
+1. Authentication and secure session management.
+2. Server-side authorization.
+3. Tenant isolation.
+4. Encryption in transit.
+5. Secure secret handling.
+6. Input validation.
+7. Output encoding.
+8. SQL injection protection.
+9. CSRF protection where applicable.
+10. Rate limiting.
+11. Safe file upload validation.
+12. Audit logging.
+13. AI prompt injection resistance.
+14. Sensitive-data redaction.
+15. Dependency security checks.
+16. Secure error responses.
+17. Session revocation.
+18. Least-privilege connector scopes.
+19. Safe handling of external metadata.
+20. Protected administrative operations.
+
+## Reliability
+
+Handle:
+- Failed API calls.
+- Incomplete synchronization.
+- Database interruptions.
+- Worker restarts.
+- Duplicate events.
+- Stale cached information.
+- AI service timeouts.
+- Invalid graph relationships.
+- Huge graph queries.
+- Simultaneous remediation requests.
+- Approval race conditions.
+- Deployment failures.
+
+Use timeouts, retries, dead-letter handling where appropriate and explicit recovery states.
+
+Never report an incomplete security scan as a successful full scan.
+
+# PART XIII. SEED DATA AND DEMONSTRATION ENVIRONMENT
+
+Create a realistic fictional enterprise tenant.
+
+Suggested name: NORTHSTAR INDUSTRIES.
+
+Clearly identify the environment as synthetic demonstration data.
+
+Populate it with at least:
+
+- 30 identities.
+- 12 resources.
+- 8 applications or integrations.
+- 50 or more typed relationships.
+- Several AI agent identities.
+- Multiple delegated permission chains.
+- Several unowned or stale identities.
+- Four or more representative exposure findings.
+- Three or more PathSpec rules.
+- Multiple simulation scenarios.
+- Historical synchronization and audit events.
+
+Create at least one detailed attack-path scenario:
+
+A fictional reporting employee launches an AI reporting agent. The agent uses an approved connector, which has access through a service identity to a sensitive production resource.
+
+The security team discovers that the indirect delegation chain violates an access boundary.
+
+The user must be able to:
+
+1. Open the identity graph.
+2. Select the reporting agent.
+3. Trace the indirect path.
+4. Inspect the relevant permission evidence.
+5. Open the Counterfactual Exposure Lab.
+6. Simulate compromise.
+7. Open the failed PathSpec rule.
+8. Generate a proposed permission change.
+9. Simulate the change.
+10. Confirm that the prohibited path disappears.
+11. Verify that legitimate reporting access remains.
+12. Generate an evidence report.
+
+This must be a complete working demonstration.
+
+Do not substitute a prerecorded animation for real application functionality.
+
+# PART XIV. EDGE CASES AND FAILURE HANDLING
+
+Build explicit handling for the following scenarios.
+
+### Identity and graph problems
+
+- Identity with no owner.
+- Duplicate identities from different providers.
+- Deleted identity with retained relationships.
+- Conflicting identity metadata.
+- Circular delegation.
+- Orphaned graph nodes.
+- Missing relationship evidence.
+- Ambiguous application ownership.
+- Expired permissions.
+- Inconsistent timestamps.
+- Extremely deep relationships.
+- Very large graphs.
+- Resource deleted during investigation.
+- Unknown permission types.
+
+### Data and integrations
+
+- Expired connector credentials.
+- Provider rate limits.
+- Partial pagination.
+- Invalid API responses.
+- Unexpected schema versions.
+- Repeated synchronization jobs.
+- Duplicate source events.
+- Network outages.
+- Integration disconnection.
+- Revoked permissions.
+- Malformed imported JSON.
+- Missing mandatory fields.
+
+### AI system
+
+- Model unavailable.
+- Malformed model response.
+- Unsupported tool request.
+- Prompt injection in identity metadata.
+- Cross-tenant retrieval attempt.
+- AI uncertainty.
+- No available supporting evidence.
+- Excessively long context.
+- Rate-limit exhaustion.
+- Conflicting evidence sources.
+
+### PathSpec and simulation
+
+- No reachable path.
+- Multiple alternative paths.
+- Cyclic graph.
+- Path exceeds configured maximum length.
+- Missing source data.
+- Rule schema mismatch.
+- Invalid policy version.
+- Concurrent execution.
+- Stale graph snapshot.
+- Simulation timeout.
+- Proposed change removes required access.
+- Remediation only partially resolves exposure.
+- Regression after later synchronization.
+
+### Remediation
+
+- Unauthorized approval.
+- Two approvers submitting simultaneously.
+- Approver who owns the affected identity.
+- Expired approval.
+- Change conflict.
+- Stale permission state.
+- Idempotent retry.
+- Rollback failure.
+- Partially applied external change.
+- Missing audit record.
+
+For every important failure, define:
+- Detection.
+- User-facing status.
+- Backend handling.
+- Recovery action.
+- Audit event.
+- Appropriate tests.
+
+Never silently swallow exceptions.
+
+# PART XV. USER JOURNEYS AND ACCEPTANCE TESTS
+
+Implement the following end-to-end journeys.
+
+## Journey 1: Initial onboarding
+
+1. User visits THREADGLASS.
+2. User creates an account.
+3. User creates an organization.
+4. User enters the security workspace.
+5. Onboarding explains the security model.
+6. User chooses demo environment or configures an integration.
+7. The system imports or generates the labelled demonstration dataset.
+8. Identity discovery runs.
+9. The graph projection completes.
+10. The overview displays real derived metrics.
+
+Acceptance: user can reach a meaningful security overview without manually editing database records.
+
+## Journey 2: Investigate an identity
+
+1. Open Identity Universe.
+2. Search for an AI agent.
+3. Open its profile.
+4. Review owner and associated applications.
+5. View its permissions.
+6. Open Thread Map.
+7. Highlight its connected relationships.
+8. Trace access to a sensitive resource.
+9. Open the related finding.
+
+Acceptance: the entire investigation is backed by actual graph records and evidence.
+
+## Journey 3: Simulate compromise
+
+1. Open Counterfactual Lab.
+2. Select an identity.
+3. Select a compromise scenario.
+4. Start simulation.
+5. Visualize reachable resources.
+6. Review path details.
+7. Inspect supporting evidence.
+8. Save the scenario.
+9. Compare against a baseline.
+
+Acceptance: the simulation operates on a graph snapshot and does not modify production data.
+
+## Journey 4: Author and execute PathSpec
+
+1. Open PathSpec Studio.
+2. Create a rule.
+3. Configure subject and protected resource.
+4. Define the expected security invariant.
+5. Validate the rule.
+6. Execute the test.
+7. Inspect the outcome.
+8. Review the failing path.
+9. Save the result and evidence.
+
+Acceptance: rule creation, validation, execution and historical inspection all work.
+
+## Journey 5: Remediation and verification
+
+1. Select a failed test.
+2. Ask the analyst to recommend a fix.
+3. Review the affected permissions.
+4. Generate a proposed change set.
+5. Run the proposed changes against a simulated graph.
+6. Execute the original failing test again.
+7. Run legitimate-access preservation tests.
+8. Review before-and-after results.
+9. Save the remediation record.
+10. Export verification evidence.
+
+Acceptance: the interface demonstrates a genuine security improvement without destructive external operations.
+
+## Journey 6: Governance and reporting
+
+1. Auditor opens Evidence Vault.
+2. Searches for the remediation record.
+3. Reviews original and post-remediation evidence.
+4. Reviews approval and audit history.
+5. Generates an executive report.
+6. Downloads the report.
+
+Acceptance: evidence and report contents correspond to persisted application data.
+
+# PART XVI. TESTING AND QUALITY ASSURANCE
+
+Create a complete testing strategy.
+
+## Unit tests
+
+Cover:
+- Graph traversal.
+- Risk calculation.
+- Relationship normalization.
+- PathSpec validation.
+- Policy evaluation.
+- Remediation diffs.
+- Tenant checks.
+- Evidence generation.
+
+## Integration tests
+
+Cover:
+- Authentication.
+- Database operations.
+- Tenant isolation.
+- Graph API.
+- Simulation lifecycle.
+- PathSpec execution.
+- AI tool authorization.
+- Connector synchronization.
+- Audit event persistence.
+
+## End-to-end tests
+
+Cover all six user journeys.
+
+Test:
+- Desktop navigation.
+- Mobile layouts.
+- Loading.
+- Empty states.
+- API failures.
+- Invalid inputs.
+- Unauthorized access.
+- Browser refresh.
+- Session expiration.
+
+## Security tests
+
+Include:
+- Cross-tenant data access attempts.
+- Broken object-level authorization.
+- SQL injection checks.
+- Unsafe file uploads.
+- Malicious imported metadata.
+- Unauthorized role changes.
+- Prompt injection attempts.
+- Exposed secrets.
+- Dependency vulnerability checks.
+
+Fix critical and high-priority findings before declaring a release candidate.
+
+# PART XVII. DEVELOPMENT AND DELIVERY SCHEDULE
+
+Work against the ForgeHacks submission window, with final submission before the December 27, 2026 deadline.
+
+Allocate work into practical delivery stages.
+
+### Stage 1: Foundation and visual direction
+
+- Repository audit.
+- Technical architecture.
+- Design system implementation.
+- Marketing site.
+- Authentication.
+- Tenant foundation.
+- Database schema.
+- Seed environment.
+
+### Stage 2: Identity intelligence
+
+- Identity inventory.
+- Relationship ingestion.
+- Graph projection.
+- Graph explorer.
+- Identity detail views.
+- Exposure analysis.
+
+### Stage 3: Signature product capabilities
+
+- Counterfactual Exposure Lab.
+- PathSpec format.
+- Rule validation.
+- PathSpec execution engine.
+- Test result persistence.
+- Evidence linking.
+
+### Stage 4: Intelligence and remediation
+
+- AI Security Analyst.
+- Evidence-grounded retrieval.
+- Risk explanations.
+- Remediation recommendations.
+- Graph simulation overlays.
+- Verification workflows.
+
+### Stage 5: Enterprise workflows and polish
+
+- Integrations architecture.
+- Reports.
+- Audit system.
+- RBAC.
+- Error handling.
+- Responsive behavior.
+- Accessibility.
+- Security tests.
+
+### Stage 6: Final release
+
+- End-to-end testing.
+- Deployment.
+- Documentation.
+- README.
+- Architecture diagrams.
+- Demo script.
+- Public demonstration video.
+- Devpost submission.
+
+Work in a way that always preserves a functioning vertical slice.
+
+Do not spend the entire development window building architecture without a working user journey.
+
+# PART XVIII. COMMERCIAL PRODUCT ROADMAP
+
+Design the underlying platform so it can become a commercial enterprise service.
+
+Do not implement complex billing machinery at the expense of the hackathon demonstration.
+
+Create clear commercial product boundaries.
+
+### Foundation plan
+
+Target:
+- Small security teams.
+- Early-stage software companies.
+- Technical organizations.
+
+Features:
+- Identity inventory.
+- Basic graph intelligence.
+- Exposure findings.
+- Core PathSpec testing.
+- Limited integrations.
+- Basic reporting.
+
+### Professional plan
+
+Target:
+- Growing technology businesses.
+- Dedicated security teams.
+- Multi-application SaaS organizations.
+
+Features:
+- Expanded identity coverage.
+- Advanced PathSpec rules.
+- Historical graph snapshots.
+- Scheduled evaluations.
+- AI investigations.
+- Remediation workflows.
+- Team collaboration.
+- SIEM exports.
+
+### Enterprise plan
+
+Target:
+- Regulated businesses.
+- Financial institutions.
+- Large enterprises.
+- Critical infrastructure organizations.
+
+Features:
+- SSO and advanced identity federation.
+- Advanced RBAC and ABAC.
+- Private deployment options.
+- Dedicated tenant controls.
+- Advanced audit retention.
+- Enterprise connector coverage.
+- SIEM and SOAR integrations.
+- API and CI/CD access.
+- Advanced governance.
+- Custom retention.
+- Enterprise support and operational SLAs.
+
+Commercial model:
+
+Use a combination of organization subscription, managed identity volume, connector capacity and advanced workflow usage.
+
+Keep pricing configurable and avoid publishing fabricated customer statistics or unsupported savings claims.
+
+# PART XIX. REQUIRED PROJECT DELIVERABLES
+
+The completed repository must include:
+
+1. Fully functioning frontend.
+2. Functioning backend services.
+3. Database migrations.
+4. Seed dataset.
+5. Graph analysis engine.
+6. Counterfactual simulator.
+7. PathSpec test engine.
+8. AI Security Analyst.
+9. Remediation workflows.
+10. Evidence records.
+11. Administrative workflows.
+12. Tests.
+13. Docker configuration.
+14. Environment example file.
+15. README.
+16. Architecture documentation.
+17. Security and threat model documentation.
+18. API documentation.
+19. Design system documentation.
+20. Deployment instructions.
+21. Known limitations.
+22. Demonstration walkthrough.
+23. Three-minute video storyboard.
+24. Devpost submission materials.
+
+# PART XX. FINAL VISUAL AND PRODUCT ACCEPTANCE GATE
+
+Before considering the implementation complete, verify the following.
+
+### Design
+
+- Does THREADGLASS have an independently recognizable identity?
+- Does the platform look like a coherent enterprise product?
+- Is the graph experience memorable and usable?
+- Is the typography consistent?
+- Are all components from the same design system?
+- Are loading, empty, failure and success states designed?
+- Are mobile and desktop layouts usable?
+- Is animation purposeful?
+- Does the visual language avoid generic cybersecurity tropes?
+
+### Functionality
+
+- Can users authenticate?
+- Can they enter a tenant workspace?
+- Can they explore seeded identities?
+- Can they inspect graph relationships?
+- Can they identify exposure?
+- Can they simulate compromise?
+- Can they create PathSpec rules?
+- Can they execute those rules?
+- Can they create and simulate a remediation?
+- Can they verify the result?
+- Can they inspect evidence?
+- Can they export a report?
+
+### Engineering
+
+- Is the backend genuinely connected?
+- Is the database persistent?
+- Are APIs functional?
+- Is tenant authorization enforced?
+- Are graph calculations deterministic?
+- Is AI grounded in retrieved evidence?
+- Are async jobs recoverable?
+- Are errors handled?
+- Are tests passing?
+- Are deployment steps documented?
+
+### Commercial credibility
+
+- Does the product have clear target customers?
+- Are the user journeys commercially meaningful?
+- Are its differentiators understandable?
+- Can its architecture support additional integrations?
+- Is there an identifiable path to paid enterprise deployment?
+- Are limitations honestly documented?
+
+# PART XXI. HOW TO PRESENT THE PROJECT
+
+The final demo must tell one compelling story rather than tour every menu.
+
+Suggested three-minute sequence:
+
+**0:00–0:25 | The problem**
+
+Introduce fragmented enterprise identity security and the danger of indirect access.
+
+**0:25–0:50 | The discovery**
+
+Open THREADGLASS and introduce the fictional demonstration organization. Show the identity inventory and graph.
+
+**0:50–1:20 | The exposure**
+
+Select an AI agent and reveal its indirect access chain to a sensitive resource.
+
+**1:20–1:50 | The simulation**
+
+Open Counterfactual Exposure Lab. Simulate the compromised identity and demonstrate its reachable resources.
+
+**1:50–2:25 | The innovation**
+
+Open PathSpec. Show the failed security invariant, create a safe remediation proposal, simulate it and rerun the rule.
+
+**2:25–2:45 | The proof**
+
+Show the passing verification result and corresponding evidence record.
+
+**2:45–3:00 | The vision**
+
+Explain how continuous identity security regression testing could protect the agentic enterprise.
+
+Use a real running deployment for the recording.
+
+# FINAL EXECUTION DIRECTIVE
+
+Build THREADGLASS as a coherent enterprise security product, not an imitation of an existing dashboard.
+
+Prioritize meaningful innovation, depth of engineering, a distinctive design system, reliable architecture, explainable AI, defensible security boundaries and complete user journeys.
+
+The identity graph is the foundation.
+
+The Counterfactual Exposure Lab is the investigative experience.
+
+The AI Security Analyst is the intelligence layer.
+
+PathSpec is the defining innovation.
+
+The Remediation Studio turns the findings into action.
+
+The Evidence Vault makes the result verifiable.
+
+Everything must work together.
+
+Do not deliver a beautiful shell with missing functionality. Do not deliver a technically interesting backend with an unfinished interface. Do not deliver an AI chat interface that merely explains information already displayed.
+
+Deliver a product in which the visual experience, technical architecture, security intelligence and user workflows form one integrated system.
+
+Make the project distinctive enough to be remembered, credible enough to be taken seriously by security engineers, and structured enough to continue beyond ForgeHacks into an actual enterprise software venture.
+
+**Build THREADGLASS. Make every permission relationship explainable. Make every security boundary testable. Make every remediation provable.**
+:::6. My recommended build priorities
+Even though the master plan describes a complete platform, the first demonstration needs to deliver a flawless end-to-end workflow.
+
+Priority 1: Signature experience (Essential)
+
+Thread Map → Counterfactual Exposure Lab → PathSpec → Remediation → Verification.
+Priority 2: Product completeness (Essential)
+
+Authentication, tenant isolation, identity inventory, evidence, AI analyst, reports and responsive application navigation.
+Priority 3: Enterprise expansion (Expansion)
+
+External provider integrations, CI/CD automation, private deployment, enterprise SSO, advanced governance and commercial billing.
+7. What should make the judges remember it?
+Three things:
+
+First: the visual demonstration. A sophisticated identity graph that reveals a hidden delegation chain, not just another dashboard full of charts.
+
+Second: the engineering innovation. PathSpec converts a security requirement into a repeatable test that checks whether a dangerous access path exists. It then verifies that proposed remediation preserves legitimate access.
+
+Third: the proof. The application shows a failed test, a proposed fix, a successful simulation and an evidence record. The judges should be able to see the entire transformation.
+
+For the implementation agent, these are the most important reference materials:
+Resource	Purpose
+Kombai	Design creativity and design-system consistency
+Linear	Information hierarchy and application navigation
+Sentry	Investigation and triage workflows
+Vercel	Interface quality and accessibility
+OWASP GenAI	AI application security research
+ForgeHacks Devpost	Submission requirements
+One final branding consideration: THREADGLASS is a working product name, not a confirmed trademark or cleared domain. Check naming conflicts before committing to a public commercial launch.
+
+The ambition should be bigger than winning a hackathon: build a security assurance platform that can eventually become the layer enterprises use to continuously prove that their AI agents and identities cannot reach what they should not.

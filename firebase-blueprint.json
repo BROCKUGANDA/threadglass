@@ -1,0 +1,202 @@
+{
+  "entities": {
+    "UserPublicProfile": {
+      "title": "UserPublicProfile",
+      "description": "Public workspace profile without PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "activeTenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Owner-only PII record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "Tenant": {
+      "title": "Tenant",
+      "description": "Multi-tenant security workspace.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 80, "pattern": "^[a-z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "plan": { "type": "string", "enum": ["foundation", "professional", "enterprise"] },
+        "isDemo": { "type": "boolean" },
+        "retentionDays": { "type": "integer" },
+        "aiEnabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "slug", "ownerId", "plan", "isDemo", "retentionDays", "aiEnabled", "createdAt", "updatedAt"]
+    },
+    "TenantMember": {
+      "title": "TenantMember",
+      "description": "Tenant RBAC membership record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["owner", "ciso", "analyst", "engineer", "integration_admin", "auditor", "observer"] },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "status": { "type": "string", "enum": ["active", "revoked"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "tenantId", "role", "displayName", "status", "createdAt", "updatedAt"]
+    },
+    "PathSpecRuleRecord": {
+      "title": "PathSpecRuleRecord",
+      "description": "Executable PathSpec security invariant rule.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "yaml": { "type": "string", "minLength": 10, "maxLength": 16000 },
+        "subjectId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "maxHops": { "type": "integer" },
+        "environment": { "type": "string", "enum": ["production", "staging", "development", "all"] },
+        "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+        "enabled": { "type": "boolean" },
+        "version": { "type": "integer" },
+        "lastOutcome": { "type": "string", "enum": ["PASS", "FAIL", "INCONCLUSIVE", "ERROR", "PENDING"] },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "tenantId", "name", "yaml", "subjectId", "targetId", "maxHops", "environment", "severity", "enabled", "version", "lastOutcome", "createdBy", "createdAt", "updatedAt"]
+    },
+    "SimulationScenarioRecord": {
+      "title": "SimulationScenarioRecord",
+      "description": "Counterfactual Exposure Lab saved simulation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "compromisedId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scenarioType": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "reachableCount": { "type": "integer" },
+        "criticalCount": { "type": "integer" },
+        "maxHops": { "type": "integer" },
+        "mitigatedEdgeIds": { "type": "array" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "tenantId", "name", "compromisedId", "scenarioType", "reachableCount", "criticalCount", "maxHops", "mitigatedEdgeIds", "createdBy", "createdAt", "updatedAt"]
+    },
+    "RemediationPlanRecord": {
+      "title": "RemediationPlanRecord",
+      "description": "Safe Remediation Studio plan with approval workflow.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "findingId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "targetEdgeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "proposedAction": { "type": "string", "enum": ["remove_edge", "restrict_scope", "expire_grant", "enforce_mfa"] },
+        "status": { "type": "string", "enum": ["proposed", "simulated", "in_review", "approved", "applied_sim", "verified", "rolled_back"] },
+        "proposedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "approvedBy": { "type": "string", "maxLength": 128 },
+        "idempotencyKey": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "rollbackPlan": { "type": "string", "minLength": 4, "maxLength": 1000 },
+        "beforePathCount": { "type": "integer" },
+        "afterPathCount": { "type": "integer" },
+        "preservationPassed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "tenantId", "findingId", "title", "targetEdgeId", "proposedAction", "status", "proposedBy", "idempotencyKey", "rollbackPlan", "beforePathCount", "afterPathCount", "preservationPassed", "createdAt", "updatedAt"]
+    },
+    "EvidenceVaultRecord": {
+      "title": "EvidenceVaultRecord",
+      "description": "Append-only hash-chained evidence record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["observation", "pathspec_run", "simulation", "remediation", "report"] },
+        "sourceSystem": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "summary": { "type": "string", "minLength": 4, "maxLength": 1000 },
+        "confidence": { "type": "string", "enum": ["confirmed", "inferred", "simulated"] },
+        "hash": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "prevHash": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "relatedEntityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "tenantId", "category", "sourceSystem", "summary", "confidence", "hash", "prevHash", "relatedEntityId", "createdBy", "createdAt"]
+    },
+    "AuditLogRecord": {
+      "title": "AuditLogRecord",
+      "description": "Append-only tenant audit event.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "targetType": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "hash": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "prevHash": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "tenantId", "actorUid", "action", "targetType", "targetId", "hash", "prevHash", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublicProfile" },
+      "description": "Public user profile (no PII)."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Private user PII."
+    },
+    "/tenants/{tenantId}": {
+      "schema": { "$ref": "#/entities/Tenant" },
+      "description": "Tenant organization workspace."
+    },
+    "/tenants/{tenantId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/TenantMember" },
+      "description": "Tenant membership and RBAC role."
+    },
+    "/tenants/{tenantId}/pathspecRules/{ruleId}": {
+      "schema": { "$ref": "#/entities/PathSpecRuleRecord" },
+      "description": "Tenant PathSpec security regression rules."
+    },
+    "/tenants/{tenantId}/simulations/{simId}": {
+      "schema": { "$ref": "#/entities/SimulationScenarioRecord" },
+      "description": "Saved Counterfactual Exposure Lab scenarios."
+    },
+    "/tenants/{tenantId}/remediations/{remId}": {
+      "schema": { "$ref": "#/entities/RemediationPlanRecord" },
+      "description": "Safe Remediation Studio plans and approval history."
+    },
+    "/tenants/{tenantId}/evidence/{evId}": {
+      "schema": { "$ref": "#/entities/EvidenceVaultRecord" },
+      "description": "Append-only hash-chained Evidence Vault records."
+    },
+    "/tenants/{tenantId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogRecord" },
+      "description": "Append-only tenant security audit events."
+    }
+  }
+}

@@ -1,0 +1,1962 @@
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import type { User } from 'firebase/auth';
+import { friendlyErrorMessage } from '../components/ui';
+import {
+  AuditEvent,
+  EvidenceRecord,
+  ExposureFinding,
+  GraphEdge,
+  GraphNode,
+  IntegrationConnector,
+  PathSpecExecutionResult,
+  PathSpecRule,
+  RemediationActionType,
+  RemediationPlan,
+  SimulationScenario,
+  TenantRole,
+  TenantWorkspace,
+} from '../engine/types';
+import {
+  buildSeedEvidenceAndAudit,
+  NORTHSTAR_WORKSPACE,
+  SEED_EDGES,
+  SEED_INTEGRATIONS,
+  SEED_NODES,
+  SEED_PATHSPEC_RULES,
+  SEED_REMEDIATIONS,
+  SEED_SCENARIOS,
+} from '../engine/seed';
+import { deriveFindingsFromGraph } from '../engine/risk';
+import {
+  evaluatePathSpecRule,
+  parseAndValidatePathSpecYaml,
+  simulateRemediationAndVerify,
+} from '../engine/pathspec';
+import {
+  canApproveRemediation,
+  canPerformAction,
+  computeTamperEvidentHash,
+  WorkspacePermission,
+} from '../engine/security';
+import {
+  auth,
+  onAuthStateChanged,
+  signInWithGoogle,
+  signOutUser,
+  testConnection,
+} from '../firebase/client';
+import {
+  appendAuditAndEvidenceToCloud,
+  bootstrapUserAndDefaultTenant,
+  createCustomTenant,
+  loadUserTenants,
+  savePathSpecRuleToCloud,
+  saveRemediationToCloud,
+  saveSimulationToCloud,
+  updateTenantSettingsInCloud,
+} from '../firebase/workspaceSync';
+import { computeBlastRadius } from '../engine/graph';
+import {
+  buildPathSpecYamlFromTemplate,
+  validateWizardStep,
+  WizardConfigState,
+} from '../engine/wizard';
+import {
+  buildOnboardingChecklist,
+  computeOnboardingProgress,
+  GUIDED_TOUR_STAGES,
+  ONBOARDING_ROLE_PROFILES,
+  OnboardingChecklistStep,
+  OnboardingPersonaId,
+  TeamInviteRecord,
+  validateTeamInviteEmail,
+} from '../engine/onboarding';
+import {
+  AlertNotification,
+  AlertRule,
+  AlertRuleMetric,
+  captureWorkspaceSnapshot,
+  DEFAULT_ALERT_RULES,
+  evaluateAlertRules,
+  WorkspaceSnapshotRecord,
+} from '../engine/capabilities';
+
+export type CapabilitiesTabId =
+  | 'directory'
+  | 'hunts'
+  | 'compliance'
+  | 'iac'
+  | 'alerts'
+  | 'snapshots';
+
+export type WorkspaceThemeAccent = 'copper' | 'cyan' | 'emerald';
+export type WorkspaceDensity = 'comfortable' | 'compact';
+
+export type WorkspacePageId =
+  | 'overview'
+  | 'onboarding'
+  | 'capabilities'
+  | 'telemetry-3d'
+  | 'config-wizard'
+  | 'identities'
+  | 'thread-map'
+  | 'exposure-paths'
+  | 'counterfactual'
+  | 'pathspec'
+  | 'findings'
+  | 'remediation'
+  | 'evidence'
+  | 'integrations'
+  | 'reports'
+  | 'admin';
+
+export interface OperatorPersona {
+  id: string;
+  name: string;
+  role: TenantRole;
+  title: string;
+}
+
+export const OPERATOR_PERSONAS: OperatorPersona[] = [
+  {
+    id: 'elena-rostova-eng',
+    name: 'Elena Rostova (Staff SecEng)',
+    role: 'engineer',
+    title: 'Staff Security Engineer',
+  },
+  {
+    id: 'marcus-vance-ciso',
+    name: 'Marcus Vance (CISO)',
+    role: 'ciso',
+    title: 'Chief Information Security Officer',
+  },
+  {
+    id: 'claire-audit-lead',
+    name: 'Claire Moreau (Compliance)',
+    role: 'auditor',
+    title: 'GRC & Audit Lead',
+  },
+  {
+    id: 'devon-brooks-devops',
+    name: 'Devon Brooks (Platform SRE)',
+    role: 'engineer',
+    title: 'Platform Infrastructure SRE',
+  },
+  {
+    id: 'observer-guest',
+    name: 'Read-Only Observer',
+    role: 'observer',
+    title: 'Read-Only Stakeholder',
+  },
+];
+
+export interface NavigationOptions {
+  focusNodeId?: string;
+  findingId?: string;
+  ruleId?: string;
+  remediationId?: string;
+  capTab?: CapabilitiesTabId;
+}
+
+interface ActionResult {
+  ok: boolean;
+  message: string;
+}
+
+interface WorkspaceContextValue {
+  // Landing vs App mode
+  enteredWorkspace: boolean;
+  enterWorkspace: (page?: WorkspacePageId) => void;
+  exitToLanding: () => void;
+
+  // Navigation & cross-page selection
+  activePage: WorkspacePageId;
+  navigate: (page: WorkspacePageId, opts?: NavigationOptions) => void;
+  selectedNodeId: string | null;
+  setSelectedNodeId: (id: string | null) => void;
+  selectedFindingId: string | null;
+  setSelectedFindingId: (id: string | null) => void;
+  selectedRuleId: string | null;
+  setSelectedRuleId: (id: string | null) => void;
+  selectedRemediationId: string | null;
+  setSelectedRemediationId: (id: string | null) => void;
+
+  // AI Analyst Drawer
+  analystOpen: boolean;
+  setAnalystOpen: (open: boolean) => void;
+  analystPrompt: string;
+  setAnalystPrompt: (prompt: string) => void;
+  analystFocusNodeId: string | null;
+  openAnalystWithPrompt: (prompt: string, focusNodeId?: string) => void;
+
+  // Auth & Cloud Sync
+  user: User | null;
+  authLoading: boolean;
+  firebaseReachable: boolean;
+  handleSignIn: () => Promise<void>;
+  handleSignOut: () => Promise<void>;
+
+  // Tenant & RBAC Persona
+  tenants: TenantWorkspace[];
+  activeTenant: TenantWorkspace;
+  switchTenant: (tenantId: string) => void;
+  createOrganization: (name: string, plan: TenantWorkspace['plan']) => Promise<ActionResult>;
+  updateTenantSettings: (updates: Partial<Pick<TenantWorkspace, 'name' | 'plan' | 'retentionDays' | 'aiEnabled'>>) => Promise<void>;
+  activeOperator: OperatorPersona;
+  setActiveOperatorById: (id: string) => void;
+  hasPermission: (perm: WorkspacePermission) => boolean;
+
+  // Graph & Derived Security State
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  mitigatedEdgeIds: string[];
+  findings: ExposureFinding[];
+  rules: PathSpecRule[];
+  latestResults: Record<string, PathSpecExecutionResult>;
+  executionHistory: PathSpecExecutionResult[];
+  scenarios: SimulationScenario[];
+  remediations: RemediationPlan[];
+  evidence: EvidenceRecord[];
+  auditLogs: AuditEvent[];
+  integrations: IntegrationConnector[];
+
+  // Toast / Status Banner
+  toastMessage: { type: 'success' | 'error' | 'info'; text: string } | null;
+  dismissToast: () => void;
+  showToast: (type: 'success' | 'error' | 'info', text: string) => void;
+
+  // Mutations
+  toggleMitigatedEdge: (edgeId: string) => void;
+  resetMitigations: () => void;
+  runPathSpecRule: (ruleId: string, customMitigatedIds?: string[]) => PathSpecExecutionResult | null;
+  runAllPathSpecRules: () => PathSpecExecutionResult[];
+  upsertPathSpecRule: (yamlText: string) => Promise<ActionResult>;
+  saveScenario: (scenario: Omit<SimulationScenario, 'id' | 'createdAt'>) => Promise<SimulationScenario>;
+  createRemediationDraft: (params: {
+    title: string;
+    findingId: string;
+    ruleId?: string;
+    targetEdgeId: string;
+    proposedAction: RemediationActionType;
+    proposedPermission: string;
+    businessJustification: string;
+  }) => Promise<ActionResult>;
+  simulateRemediation: (remId: string) => Promise<ActionResult>;
+  approveRemediation: (remId: string) => Promise<ActionResult>;
+  applyRemediationSim: (remId: string) => Promise<ActionResult>;
+  rollbackRemediation: (remId: string) => Promise<ActionResult>;
+  importJsonBundle: (bundle: unknown) => Promise<ActionResult>;
+  toggleConnectorSync: (connectorId: string) => void;
+  appliedWizardConfig: WizardConfigState | null;
+  applyWizardConfiguration: (config: WizardConfigState) => Promise<ActionResult>;
+
+  // Onboarding & Guided Tour
+  onboardingPersona: OnboardingPersonaId;
+  setOnboardingPersona: (persona: OnboardingPersonaId) => void;
+  visitedPages: WorkspacePageId[];
+  onboardingChecklist: OnboardingChecklistStep[];
+  onboardingProgress: ReturnType<typeof computeOnboardingProgress>;
+  toggleChecklistStepManual: (stepId: string) => void;
+  guidedTourActive: boolean;
+  guidedTourStage: number;
+  startGuidedTour: (startStage?: number) => void;
+  stopGuidedTour: () => void;
+  setGuidedTourStage: (stage: number) => void;
+  teamInvites: TeamInviteRecord[];
+  inviteTeamMember: (email: string, role: TenantRole) => ActionResult;
+  toggleTeamInviteStatus: (inviteId: string) => void;
+  removeTeamInvite: (inviteId: string) => void;
+
+  // Capabilities Suite: Watchlist, Bulk Ownership, Alerts, Snapshots, Preferences
+  activeCapabilitiesTab: CapabilitiesTabId;
+  setActiveCapabilitiesTab: (tab: CapabilitiesTabId) => void;
+  watchlistedNodeIds: string[];
+  toggleWatchlistNode: (nodeId: string) => void;
+  assignNodeOwner: (nodeIds: string[], ownerName: string) => ActionResult;
+  alertRules: AlertRule[];
+  alertNotifications: AlertNotification[];
+  createAlertRule: (params: {
+    name: string;
+    metric: AlertRuleMetric;
+    threshold: number;
+    severity: AlertRule['severity'];
+    channel: AlertRule['channel'];
+  }) => ActionResult;
+  toggleAlertRule: (ruleId: string) => void;
+  deleteAlertRule: (ruleId: string) => void;
+  acknowledgeAlert: (alertId: string) => void;
+  resolveAlert: (alertId: string) => void;
+  snapshots: WorkspaceSnapshotRecord[];
+  captureSnapshot: (label: string) => void;
+  deleteSnapshot: (snapshotId: string) => void;
+  workspaceThemeAccent: WorkspaceThemeAccent;
+  setWorkspaceThemeAccent: (accent: WorkspaceThemeAccent) => void;
+  workspaceDensity: WorkspaceDensity;
+  setWorkspaceDensity: (density: WorkspaceDensity) => void;
+}
+
+const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
+
+export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
+  children,
+}) => {
+  const initialAutostart =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('autostart') === '1';
+
+  const [enteredWorkspace, setEnteredWorkspace] = useState<boolean>(initialAutostart);
+  const [activePage, setActivePage] = useState<WorkspacePageId>('overview');
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null);
+  const [selectedRuleId, setSelectedRuleId] = useState<string | null>(
+    SEED_PATHSPEC_RULES[0].id,
+  );
+  const [selectedRemediationId, setSelectedRemediationId] = useState<string | null>(
+    SEED_REMEDIATIONS[0].id,
+  );
+
+  const [analystOpen, setAnalystOpen] = useState(false);
+  const [analystPrompt, setAnalystPrompt] = useState('');
+  const [analystFocusNodeId, setAnalystFocusNodeId] = useState<string | null>(null);
+
+  const [user, setUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [firebaseReachable, setFirebaseReachable] = useState(false);
+
+  const [tenants, setTenants] = useState<TenantWorkspace[]>([NORTHSTAR_WORKSPACE]);
+  const [activeTenantId, setActiveTenantId] = useState<string>(NORTHSTAR_WORKSPACE.id);
+  const [activeOperatorId, setActiveOperatorId] = useState<string>(
+    OPERATOR_PERSONAS[0].id,
+  );
+
+  const [nodes, setNodes] = useState<GraphNode[]>(SEED_NODES);
+  const [edges, setEdges] = useState<GraphEdge[]>(SEED_EDGES);
+  const [mitigatedEdgeIds, setMitigatedEdgeIds] = useState<string[]>([]);
+  const [rules, setRules] = useState<PathSpecRule[]>(SEED_PATHSPEC_RULES);
+  const [scenarios, setScenarios] = useState<SimulationScenario[]>(SEED_SCENARIOS);
+  const [remediations, setRemediations] = useState<RemediationPlan[]>(SEED_REMEDIATIONS);
+  const [integrations, setIntegrations] =
+    useState<IntegrationConnector[]>(SEED_INTEGRATIONS);
+  const [appliedWizardConfig, setAppliedWizardConfig] =
+    useState<WizardConfigState | null>(null);
+
+  const [activeCapabilitiesTab, setActiveCapabilitiesTab] =
+    useState<CapabilitiesTabId>('directory');
+
+  const [onboardingPersona, setOnboardingPersonaState] =
+    useState<OnboardingPersonaId>(() => {
+      try {
+        const saved = localStorage.getItem('threadglass_onboarding_persona');
+        if (
+          saved === 'sec_eng' ||
+          saved === 'ciso' ||
+          saved === 'auditor' ||
+          saved === 'sre' ||
+          saved === 'ai_gov'
+        ) {
+          return saved;
+        }
+      } catch {
+        // ignore storage restrictions
+      }
+      return 'sec_eng';
+    });
+
+  const [visitedPages, setVisitedPages] = useState<WorkspacePageId[]>(() => {
+    try {
+      const raw = localStorage.getItem('threadglass_visited_pages');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return ['overview'];
+  });
+
+  const [manualChecklistIds, setManualChecklistIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('threadglass_manual_checklist');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+
+  const [guidedTourActive, setGuidedTourActive] = useState(false);
+  const [guidedTourStage, setGuidedTourStageState] = useState(1);
+
+  const [teamInvites, setTeamInvites] = useState<TeamInviteRecord[]>(() => {
+    try {
+      const raw = localStorage.getItem('threadglass_team_invites');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+
+  const [watchlistedNodeIds, setWatchlistedNodeIds] = useState<string[]>([
+    'nexus-reporting-agent',
+    'prod-customer-ledger',
+    'noah-former-sre',
+  ]);
+
+  const [alertRules, setAlertRules] = useState<AlertRule[]>(DEFAULT_ALERT_RULES);
+  const [alertStatusMap, setAlertStatusMap] = useState<
+    Record<string, 'open' | 'acknowledged' | 'resolved'>
+  >({});
+
+  const [snapshots, setSnapshots] = useState<WorkspaceSnapshotRecord[]>(() => [
+    captureWorkspaceSnapshot({
+      label: 'Initial Baseline Posture',
+      nodes: SEED_NODES,
+      edges: SEED_EDGES,
+      findings: deriveFindingsFromGraph(SEED_NODES, SEED_EDGES, []),
+      rules: SEED_PATHSPEC_RULES,
+      latestResults: SEED_PATHSPEC_RULES.reduce(
+        (acc, r) => {
+          acc[r.id] = evaluatePathSpecRule(r, SEED_NODES, SEED_EDGES);
+          return acc;
+        },
+        {} as Record<string, PathSpecExecutionResult>,
+      ),
+      integrations: SEED_INTEGRATIONS,
+      mitigatedEdgeIds: [],
+    }),
+  ]);
+
+  const [workspaceThemeAccent, setWorkspaceThemeAccent] =
+    useState<WorkspaceThemeAccent>('copper');
+  const [workspaceDensity, setWorkspaceDensity] =
+    useState<WorkspaceDensity>('comfortable');
+
+  const seedArtifacts = useMemo(() => buildSeedEvidenceAndAudit(), []);
+  const [evidence, setEvidence] = useState<EvidenceRecord[]>(seedArtifacts.evidence);
+  const [auditLogs, setAuditLogs] = useState<AuditEvent[]>(seedArtifacts.audit);
+
+  const initialExecutions = useMemo(() => {
+    const map: Record<string, PathSpecExecutionResult> = {};
+    const list: PathSpecExecutionResult[] = [];
+    for (const r of SEED_PATHSPEC_RULES) {
+      const res = evaluatePathSpecRule(r, SEED_NODES, SEED_EDGES);
+      map[r.id] = res;
+      list.push(res);
+    }
+    return { map, list };
+  }, []);
+
+  const [latestResults, setLatestResults] = useState<
+    Record<string, PathSpecExecutionResult>
+  >(initialExecutions.map);
+  const [executionHistory, setExecutionHistory] = useState<PathSpecExecutionResult[]>(
+    initialExecutions.list,
+  );
+
+  const [toastMessage, setToastMessage] = useState<{
+    type: 'success' | 'error' | 'info';
+    text: string;
+  } | null>(null);
+
+  const mountedRef = useRef(true);
+  const importControllerRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      importControllerRef.current?.abort();
+    };
+  }, []);
+
+  const showToast = useCallback(
+    (type: 'success' | 'error' | 'info', text: string) => {
+      if (!mountedRef.current) return;
+      setToastMessage({ type, text });
+    },
+    [],
+  );
+
+  const dismissToast = useCallback(() => setToastMessage(null), []);
+
+  useEffect(() => {
+    if (!toastMessage) return;
+    const t = setTimeout(() => setToastMessage(null), 5000);
+    return () => clearTimeout(t);
+  }, [toastMessage]);
+
+  const activeTenant = useMemo(
+    () => tenants.find((t) => t.id === activeTenantId) ?? tenants[0],
+    [tenants, activeTenantId],
+  );
+
+  const activeOperator = useMemo(
+    () =>
+      OPERATOR_PERSONAS.find((p) => p.id === activeOperatorId) ??
+      OPERATOR_PERSONAS[0],
+    [activeOperatorId],
+  );
+
+  const findings = useMemo(
+    () => deriveFindingsFromGraph(nodes, edges, mitigatedEdgeIds),
+    [nodes, edges, mitigatedEdgeIds],
+  );
+
+  // Firebase Auth + Cloud boot check
+  useEffect(() => {
+    testConnection().then((reachable) => {
+      if (mountedRef.current) setFirebaseReachable(reachable);
+    });
+    if (!auth) {
+      setAuthLoading(false);
+      return;
+    }
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      setUser(fbUser);
+      setAuthLoading(false);
+      if (fbUser) {
+        try {
+          const existing = await loadUserTenants(fbUser.uid);
+          if (!mountedRef.current) return;
+          if (existing.length > 0) {
+            setTenants([NORTHSTAR_WORKSPACE, ...existing]);
+          } else {
+            const provisioned = await bootstrapUserAndDefaultTenant(
+              fbUser,
+              'Northstar Cloud Workspace',
+            );
+            if (!mountedRef.current) return;
+            if (provisioned) {
+              setTenants([NORTHSTAR_WORKSPACE, provisioned]);
+            }
+          }
+        } catch (err) {
+          console.error('Tenant cloud sync skipped:', err);
+        }
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  const appendLocalAuditAndEvidence = useCallback(
+    (
+      action: string,
+      targetType: string,
+      targetId: string,
+      details: string,
+      category: EvidenceRecord['category'] = 'remediation',
+    ) => {
+      const now = new Date().toISOString();
+      setAuditLogs((prev) => {
+        const lastHash = prev[0]?.hash ?? 'GENESIS';
+        const nextHash = computeTamperEvidentHash(
+          `${action}|${targetId}|${now}`,
+          lastHash,
+        );
+        const event: AuditEvent = {
+          id: `audit-${Date.now().toString(36)}`,
+          actor: activeOperator.name,
+          role: activeOperator.role,
+          action,
+          targetType,
+          targetId,
+          timestamp: now,
+          hash: nextHash,
+          prevHash: lastHash,
+          details,
+        };
+        return [event, ...prev];
+      });
+
+      setEvidence((prev) => {
+        const lastHash = prev[0]?.hash ?? 'GENESIS';
+        const nextHash = computeTamperEvidentHash(
+          `${category}|${targetId}|${now}`,
+          lastHash,
+        );
+        const rec: EvidenceRecord = {
+          id: `ev-${Date.now().toString(36)}`,
+          category,
+          sourceSystem: 'THREADGLASS Engine',
+          sourceObjectId: targetId,
+          snapshotId: activeTenant.snapshotId,
+          collectedAt: now,
+          observedAt: now,
+          normalizationVersion: 'norm.v2.4',
+          hash: nextHash,
+          prevHash: lastHash,
+          redactionStatus: 'clean',
+          confidence: 'simulated',
+          summary: details,
+          relatedEntityId: targetId,
+        };
+        return [rec, ...prev];
+      });
+
+      if (user && activeTenant.id !== NORTHSTAR_WORKSPACE.id) {
+        appendAuditAndEvidenceToCloud(
+          activeTenant.id,
+          user.uid,
+          activeOperator.role,
+          action,
+          targetType,
+          targetId,
+          details,
+        ).catch(console.error);
+      }
+    },
+    [activeOperator, activeTenant, user],
+  );
+
+  const hasPermission = useCallback(
+    (perm: WorkspacePermission) => canPerformAction(activeOperator.role, perm),
+    [activeOperator.role],
+  );
+
+  const recordPageVisit = useCallback((page: WorkspacePageId) => {
+    setVisitedPages((prev) => {
+      if (prev.includes(page)) return prev;
+      const next = [...prev, page];
+      try {
+        localStorage.setItem('threadglass_visited_pages', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const enterWorkspace = useCallback(
+    (page: WorkspacePageId = 'overview') => {
+      setActivePage(page);
+      setEnteredWorkspace(true);
+      recordPageVisit(page);
+    },
+    [recordPageVisit],
+  );
+
+  const exitToLanding = useCallback(() => {
+    setEnteredWorkspace(false);
+  }, []);
+
+  const navigate = useCallback(
+    (page: WorkspacePageId, opts?: NavigationOptions) => {
+      if (opts?.focusNodeId !== undefined) setSelectedNodeId(opts.focusNodeId);
+      if (opts?.findingId !== undefined) setSelectedFindingId(opts.findingId);
+      if (opts?.ruleId !== undefined) setSelectedRuleId(opts.ruleId);
+      if (opts?.remediationId !== undefined)
+        setSelectedRemediationId(opts.remediationId);
+      if (opts?.capTab !== undefined) setActiveCapabilitiesTab(opts.capTab);
+      setActivePage(page);
+      setEnteredWorkspace(true);
+      recordPageVisit(page);
+    },
+    [recordPageVisit],
+  );
+
+  const openAnalystWithPrompt = useCallback(
+    (prompt: string, focusNodeId?: string) => {
+      setAnalystPrompt(prompt);
+      setAnalystFocusNodeId(focusNodeId ?? null);
+      setAnalystOpen(true);
+    },
+    [],
+  );
+
+  const signInBusyRef = useRef(false);
+  const signOutBusyRef = useRef(false);
+
+  const handleSignIn = useCallback(async () => {
+    if (signInBusyRef.current) return;
+    signInBusyRef.current = true;
+    try {
+      const signed = await signInWithGoogle();
+      if (signed) {
+        showToast('success', `Signed in as ${signed.displayName || signed.email}`);
+      }
+    } catch (err) {
+      showToast(
+        'error',
+        friendlyErrorMessage(err, 'Google sign-in could not complete.'),
+      );
+    } finally {
+      signInBusyRef.current = false;
+    }
+  }, [showToast]);
+
+  const handleSignOut = useCallback(async () => {
+    if (signOutBusyRef.current) return;
+    signOutBusyRef.current = true;
+    try {
+      await signOutUser();
+      setTenants([NORTHSTAR_WORKSPACE]);
+      setActiveTenantId(NORTHSTAR_WORKSPACE.id);
+      showToast('info', 'Signed out. Active view uses NORTHSTAR synthetic demo.');
+    } catch (err) {
+      showToast('error', friendlyErrorMessage(err, 'Sign-out could not complete.'));
+    } finally {
+      signOutBusyRef.current = false;
+    }
+  }, [showToast]);
+
+  const switchTenant = useCallback(
+    (tenantId: string) => {
+      setActiveTenantId(tenantId);
+      showToast('info', `Switched active workspace context.`);
+    },
+    [showToast],
+  );
+
+  const createOrganization = useCallback(
+    async (name: string, plan: TenantWorkspace['plan']): Promise<ActionResult> => {
+      const trimmed = name.trim();
+      if (trimmed.length < 2) {
+        return { ok: false, message: 'Organization name must be at least 2 characters.' };
+      }
+      if (!user) {
+        const localTenant: TenantWorkspace = {
+          id: `local-${Date.now().toString(36)}`,
+          name: trimmed,
+          slug: trimmed.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+          plan,
+          isDemo: true,
+          retentionDays: 365,
+          aiEnabled: true,
+          lastSyncAt: new Date().toISOString(),
+          snapshotId: `snap-${Date.now().toString(36)}`,
+        };
+        setTenants((prev) => [...prev, localTenant]);
+        setActiveTenantId(localTenant.id);
+        showToast('info', `Created local workspace "${trimmed}" (sign in to sync to Firestore).`);
+        return { ok: true, message: 'Created local workspace.' };
+      }
+      try {
+        const created = await createCustomTenant(user, trimmed, plan);
+        if (!created) {
+          return { ok: false, message: 'Firestore client unavailable.' };
+        }
+        setTenants((prev) => [...prev, created]);
+        setActiveTenantId(created.id);
+        showToast('success', `Provisioned Firestore workspace "${trimmed}".`);
+        return { ok: true, message: 'Workspace provisioned in Firestore.' };
+      } catch (err) {
+        const msg = friendlyErrorMessage(err, 'Cloud workspace provisioning could not complete.');
+        showToast('error', msg);
+        return { ok: false, message: msg };
+      }
+    },
+    [user, showToast],
+  );
+
+  const updateTenantSettings = useCallback(
+    async (
+      updates: Partial<
+        Pick<TenantWorkspace, 'name' | 'plan' | 'retentionDays' | 'aiEnabled'>
+      >,
+    ) => {
+      setTenants((prev) =>
+        prev.map((t) => (t.id === activeTenant.id ? { ...t, ...updates } : t)),
+      );
+      try {
+        if (user && activeTenant.id !== NORTHSTAR_WORKSPACE.id) {
+          await updateTenantSettingsInCloud(activeTenant.id, updates);
+        }
+      } catch (err) {
+        const msg = friendlyErrorMessage(err, 'Workspace settings could not be saved to the cloud.');
+        showToast('error', msg);
+        appendLocalAuditAndEvidence(
+          'tenant.settings.failed',
+          'tenant',
+          activeTenant.id,
+          `Cloud save failed for workspace configuration (${Object.keys(updates).join(', ')}).`,
+        );
+        return;
+      }
+      appendLocalAuditAndEvidence(
+        'tenant.settings.updated',
+        'tenant',
+        activeTenant.id,
+        `Updated workspace configuration (${Object.keys(updates).join(', ')}).`,
+      );
+      showToast('success', 'Workspace settings saved.');
+    },
+    [activeTenant.id, user, appendLocalAuditAndEvidence, showToast],
+  );
+
+  const reEvaluateAllWithMitigations = useCallback(
+    (ruleList: PathSpecRule[], nextMitigatedIds: string[]) => {
+      const nextLatest: Record<string, PathSpecExecutionResult> = {};
+      const newRuns: PathSpecExecutionResult[] = [];
+      for (const r of ruleList) {
+        if (!r.enabled) continue;
+        const res = evaluatePathSpecRule(r, nodes, edges, {
+          mitigatedEdgeIds: nextMitigatedIds,
+        });
+        nextLatest[r.id] = res;
+        newRuns.push(res);
+      }
+      setLatestResults((prev) => ({ ...prev, ...nextLatest }));
+      setExecutionHistory((prev) => [...newRuns, ...prev].slice(0, 60));
+      return newRuns;
+    },
+    [nodes, edges],
+  );
+
+  const toggleMitigatedEdge = useCallback(
+    (edgeId: string) => {
+      const next = mitigatedEdgeIds.includes(edgeId)
+        ? mitigatedEdgeIds.filter((id) => id !== edgeId)
+        : [...mitigatedEdgeIds, edgeId];
+      setMitigatedEdgeIds(next);
+      reEvaluateAllWithMitigations(rules, next);
+    },
+    [mitigatedEdgeIds, rules, reEvaluateAllWithMitigations],
+  );
+
+  const resetMitigations = useCallback(() => {
+    setMitigatedEdgeIds([]);
+    reEvaluateAllWithMitigations(rules, []);
+    showToast('info', 'Reset counterfactual mitigations to baseline graph.');
+  }, [rules, reEvaluateAllWithMitigations, showToast]);
+
+  const runPathSpecRule = useCallback(
+    (ruleId: string, customMitigatedIds?: string[]) => {
+      const rule = rules.find((r) => r.id === ruleId);
+      if (!rule) return null;
+      const res = evaluatePathSpecRule(rule, nodes, edges, {
+        mitigatedEdgeIds: customMitigatedIds ?? mitigatedEdgeIds,
+      });
+      setLatestResults((prev) => ({ ...prev, [rule.id]: res }));
+      setExecutionHistory((prev) => [res, ...prev].slice(0, 60));
+      appendLocalAuditAndEvidence(
+        'pathspec.rule.executed',
+        'pathspec_rule',
+        rule.id,
+        `Executed "${rule.name}": ${res.outcome} (${res.pathsFound.length} path(s)).`,
+        'pathspec_run',
+      );
+      return res;
+    },
+    [rules, nodes, edges, mitigatedEdgeIds, appendLocalAuditAndEvidence],
+  );
+
+  const runAllPathSpecRules = useCallback(() => {
+    const results = reEvaluateAllWithMitigations(rules, mitigatedEdgeIds);
+    appendLocalAuditAndEvidence(
+      'pathspec.suite.executed',
+      'pathspec_suite',
+      activeTenant.id,
+      `Executed ${results.length} PathSpec tests (${results.filter((r) => r.outcome === 'PASS').length} PASS, ${results.filter((r) => r.outcome === 'FAIL').length} FAIL).`,
+      'pathspec_run',
+    );
+    showToast(
+      'info',
+      `PathSpec suite completed: ${results.filter((r) => r.outcome === 'PASS').length}/${results.length} passed.`,
+    );
+    return results;
+  }, [
+    rules,
+    mitigatedEdgeIds,
+    reEvaluateAllWithMitigations,
+    appendLocalAuditAndEvidence,
+    activeTenant.id,
+    showToast,
+  ]);
+
+  const upsertPathSpecRule = useCallback(
+    async (yamlText: string): Promise<ActionResult> => {
+      if (!hasPermission('author_pathspec')) {
+        const denied = `Role "${activeOperator.role}" is read-only for PathSpec authoring.`;
+        showToast('error', denied);
+        return { ok: false, message: denied };
+      }
+      const validation = parseAndValidatePathSpecYaml(yamlText);
+      if (!validation.valid || !validation.rule) {
+        const invalid = friendlyErrorMessage(validation.errors.join(' | ') || '', 'PathSpec YAML could not be validated.');
+        showToast('error', invalid);
+        return { ok: false, message: invalid };
+      }
+      const parsedRule = validation.rule;
+      const evalRes = evaluatePathSpecRule(parsedRule, nodes, edges, {
+        mitigatedEdgeIds,
+      });
+      setRules((prev) => {
+        const exists = prev.some((r) => r.id === parsedRule.id);
+        return exists
+          ? prev.map((r) => (r.id === parsedRule.id ? parsedRule : r))
+          : [parsedRule, ...prev];
+      });
+      setSelectedRuleId(parsedRule.id);
+      setLatestResults((prev) => ({ ...prev, [parsedRule.id]: evalRes }));
+      setExecutionHistory((prev) => [evalRes, ...prev].slice(0, 60));
+
+      try {
+        if (user && activeTenant.id !== NORTHSTAR_WORKSPACE.id) {
+          await savePathSpecRuleToCloud(
+            activeTenant.id,
+            user.uid,
+            parsedRule,
+            evalRes.outcome,
+          );
+        }
+      } catch (err) {
+        const msg = friendlyErrorMessage(err, 'PathSpec rule could not be saved to the cloud.');
+        showToast('error', msg);
+        appendLocalAuditAndEvidence(
+          'pathspec.rule.cloud_failed',
+          'pathspec_rule',
+          parsedRule.id,
+          `Cloud save failed for PathSpec invariant "${parsedRule.name}".`,
+          'pathspec_run',
+        );
+        return { ok: false, message: msg };
+      }
+
+      appendLocalAuditAndEvidence(
+        'pathspec.rule.saved',
+        'pathspec_rule',
+        parsedRule.id,
+        `Saved PathSpec invariant "${parsedRule.name}" (outcome: ${evalRes.outcome}).`,
+        'pathspec_run',
+      );
+      showToast('success', `Saved & evaluated "${parsedRule.id}" (${evalRes.outcome}).`);
+      return { ok: true, message: `Rule evaluated: ${evalRes.outcome}` };
+    },
+    [
+      hasPermission,
+      activeOperator.role,
+      nodes,
+      edges,
+      mitigatedEdgeIds,
+      user,
+      activeTenant.id,
+      appendLocalAuditAndEvidence,
+      showToast,
+    ],
+  );
+
+  const saveScenario = useCallback(
+    async (
+      input: Omit<SimulationScenario, 'id' | 'createdAt'>,
+    ): Promise<SimulationScenario> => {
+      const created: SimulationScenario = {
+        ...input,
+        id: `sim-${Date.now().toString(36)}`,
+        createdAt: new Date().toISOString(),
+      };
+      setScenarios((prev) => [created, ...prev]);
+      const radius = computeBlastRadius(created.compromisedId, nodes, edges, {
+        maxHops: created.maxHops,
+        mitigatedEdgeIds: created.mitigatedEdgeIds,
+      });
+      try {
+        if (user && activeTenant.id !== NORTHSTAR_WORKSPACE.id) {
+          await saveSimulationToCloud(
+            activeTenant.id,
+            user.uid,
+            created,
+            radius.reachableResourceIds.length,
+            radius.criticalResourceIds.length,
+          );
+        }
+      } catch (err) {
+        const msg = friendlyErrorMessage(err, 'Counterfactual scenario could not be saved to the cloud.');
+        showToast('error', msg);
+        appendLocalAuditAndEvidence(
+          'counterfactual.scenario.cloud_failed',
+          'simulation',
+          created.id,
+          `Cloud save failed for scenario "${created.name}".`,
+          'simulation',
+        );
+        return created;
+      }
+      appendLocalAuditAndEvidence(
+        'counterfactual.scenario.saved',
+        'simulation',
+        created.id,
+        `Saved counterfactual scenario "${created.name}" (${radius.criticalResourceIds.length} critical assets reachable).`,
+        'simulation',
+      );
+      showToast('success', `Saved simulation "${created.name}".`);
+      return created;
+    },
+    [nodes, edges, user, activeTenant.id, appendLocalAuditAndEvidence, showToast],
+  );
+
+  const createRemediationDraft = useCallback(
+    async (params: {
+      title: string;
+      findingId: string;
+      ruleId?: string;
+      targetEdgeId: string;
+      proposedAction: RemediationActionType;
+      proposedPermission: string;
+      businessJustification: string;
+    }): Promise<ActionResult> => {
+      if (!hasPermission('propose_remediation')) {
+        const denied = `Role "${activeOperator.role}" cannot propose remediation changes.`;
+        showToast('error', denied);
+        return { ok: false, message: denied };
+      }
+      const edge = edges.find((e) => e.id === params.targetEdgeId);
+      const id = `rem-${Date.now().toString(36)}`;
+      const now = new Date().toISOString();
+      const draft: RemediationPlan = {
+        id,
+        findingId: params.findingId,
+        ruleId: params.ruleId,
+        title: params.title,
+        affectedIdentityId: edge?.source ?? 'unknown',
+        targetEdgeId: params.targetEdgeId,
+        currentPermission: edge?.permissionScope ?? 'Unknown scope',
+        proposedPermission: params.proposedPermission,
+        proposedAction: params.proposedAction,
+        businessJustification: params.businessJustification,
+        riskReductionEstimate: 78,
+        status: 'proposed',
+        proposedBy: activeOperator.id,
+        approvedBy: null,
+        approvalExpiresAt: new Date(Date.now() + 7 * 86400_000).toISOString(),
+        idempotencyKey: `idem-${id}`,
+        rollbackInstructions: `Restore edge ${params.targetEdgeId} (${edge?.permissionScope ?? 'grant'}) in source IAM provider.`,
+        beforePathCount: 1,
+        afterPathCount: 0,
+        preservationChecks: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      setRemediations((prev) => [draft, ...prev]);
+      setSelectedRemediationId(id);
+      try {
+        if (user && activeTenant.id !== NORTHSTAR_WORKSPACE.id) {
+          await saveRemediationToCloud(activeTenant.id, user.uid, draft);
+        }
+      } catch (err) {
+        const msg = friendlyErrorMessage(err, 'Remediation draft could not be saved to the cloud.');
+        showToast('error', msg);
+        appendLocalAuditAndEvidence(
+          'remediation.plan.cloud_failed',
+          'remediation_plan',
+          id,
+          `Cloud save failed for draft remediation "${draft.title}".`,
+        );
+        return { ok: false, message: msg };
+      }
+      appendLocalAuditAndEvidence(
+        'remediation.plan.proposed',
+        'remediation_plan',
+        id,
+        `Drafted remediation "${draft.title}" targeting ${draft.targetEdgeId}.`,
+      );
+      showToast('success', 'Created draft remediation plan.');
+      return { ok: true, message: 'Created remediation draft.' };
+    },
+    [
+      hasPermission,
+      activeOperator,
+      edges,
+      user,
+      activeTenant.id,
+      appendLocalAuditAndEvidence,
+      showToast,
+    ],
+  );
+
+  const simulateRemediation = useCallback(
+    async (remId: string): Promise<ActionResult> => {
+      const rem = remediations.find((r) => r.id === remId);
+      if (!rem) return { ok: false, message: 'Remediation plan not found.' };
+
+      const targetRule =
+        rules.find((r) => r.id === rem.ruleId) ??
+        rules.find((r) => r.condition.type === 'unreachable')!;
+      const preservationRules = rules.filter(
+        (r) => r.condition.type === 'reachable',
+      );
+      const nextMitigated = Array.from(
+        new Set([...mitigatedEdgeIds, rem.targetEdgeId]),
+      );
+
+      const verification = simulateRemediationAndVerify(
+        targetRule,
+        preservationRules,
+        nodes,
+        edges,
+        nextMitigated,
+        rem.proposedAction,
+      );
+
+      const updated: RemediationPlan = {
+        ...rem,
+        status: 'simulated',
+        beforePathCount: verification.before.pathsFound.length,
+        afterPathCount: verification.after.pathsFound.length,
+        preservationChecks: verification.preservationResults.map((pr) => ({
+          ruleId: pr.rule.id,
+          ruleName: pr.rule.name,
+          passed: pr.result.outcome === 'PASS',
+        })),
+        updatedAt: new Date().toISOString(),
+      };
+
+      setRemediations((prev) =>
+        prev.map((r) => (r.id === remId ? updated : r)),
+      );
+      appendLocalAuditAndEvidence(
+        'remediation.simulated',
+        'remediation_plan',
+        remId,
+        `Simulated "${rem.title}": before=${updated.beforePathCount} paths, after=${updated.afterPathCount} paths, operational preservation=${verification.allPreserved ? 'PASS' : 'FAIL'}.`,
+        'simulation',
+      );
+      showToast(
+        verification.remediationVerified ? 'success' : 'error',
+        verification.remediationVerified
+          ? 'Simulation verified: target path eliminated & legitimate access preserved.'
+          : 'Simulation warning: check residual paths or preservation impact.',
+      );
+      return { ok: true, message: 'Simulation completed.' };
+    },
+    [
+      remediations,
+      rules,
+      mitigatedEdgeIds,
+      nodes,
+      edges,
+      appendLocalAuditAndEvidence,
+      showToast,
+    ],
+  );
+
+  const approveRemediation = useCallback(
+    async (remId: string): Promise<ActionResult> => {
+      const rem = remediations.find((r) => r.id === remId);
+      if (!rem) return { ok: false, message: 'Remediation plan not found.' };
+
+      const check = canApproveRemediation(
+        activeOperator.id,
+        activeOperator.role,
+        rem.proposedBy,
+      );
+      if (!check.allowed) {
+        showToast('error', check.reason || 'Approval blocked.');
+        return { ok: false, message: check.reason || 'Approval blocked.' };
+      }
+
+      const updated: RemediationPlan = {
+        ...rem,
+        status: 'approved',
+        approvedBy: activeOperator.name,
+        updatedAt: new Date().toISOString(),
+      };
+      setRemediations((prev) =>
+        prev.map((r) => (r.id === remId ? updated : r)),
+      );
+      appendLocalAuditAndEvidence(
+        'remediation.approved',
+        'remediation_plan',
+        remId,
+        `Approved by ${activeOperator.name} (${activeOperator.role}) under separation-of-duties control.`,
+      );
+      showToast('success', `Approved "${rem.title}". Ready to apply in simulation.`);
+      return { ok: true, message: 'Approved.' };
+    },
+    [remediations, activeOperator, appendLocalAuditAndEvidence, showToast],
+  );
+
+  const applyRemediationSim = useCallback(
+    async (remId: string): Promise<ActionResult> => {
+      const rem = remediations.find((r) => r.id === remId);
+      if (!rem) return { ok: false, message: 'Remediation plan not found.' };
+      if (rem.status !== 'approved' && rem.status !== 'applied_sim') {
+        const msg = 'Remediation must pass peer CISO/Owner approval before simulation apply.';
+        showToast('error', msg);
+        return { ok: false, message: msg };
+      }
+
+      const nextMitigated = Array.from(
+        new Set([...mitigatedEdgeIds, rem.targetEdgeId]),
+      );
+      setMitigatedEdgeIds(nextMitigated);
+      const runResults = reEvaluateAllWithMitigations(rules, nextMitigated);
+
+      const targetRuleId = rem.ruleId ?? 'deny-reporting-agent-prod-ledger';
+      const targetAfter = runResults.find((r) => r.ruleId === targetRuleId);
+      const preservationPassed = runResults
+        .filter((r) =>
+          rules.find((rule) => rule.id === r.ruleId)?.condition.type === 'reachable',
+        )
+        .every((r) => r.outcome === 'PASS');
+
+      const verified =
+        (!targetAfter || targetAfter.outcome === 'PASS') && preservationPassed;
+
+      setRemediations((prev) =>
+        prev.map((r) =>
+          r.id === remId
+            ? {
+                ...r,
+                status: verified ? 'verified' : 'applied_sim',
+                updatedAt: new Date().toISOString(),
+              }
+            : r,
+        ),
+      );
+      appendLocalAuditAndEvidence(
+        'remediation.applied_and_verified',
+        'remediation_plan',
+        remId,
+        `Applied simulated mitigation on ${rem.targetEdgeId}. PathSpec re-verification: ${verified ? 'VERIFIED PASS' : 'PARTIAL'}.`,
+      );
+      showToast(
+        'success',
+        `Applied in counterfactual workspace & re-verified PathSpec invariants (${verified ? 'PASS' : 'CHECK'}).`,
+      );
+      return { ok: true, message: 'Applied and verified.' };
+    },
+    [
+      remediations,
+      mitigatedEdgeIds,
+      reEvaluateAllWithMitigations,
+      rules,
+      appendLocalAuditAndEvidence,
+      showToast,
+    ],
+  );
+
+  const rollbackRemediation = useCallback(
+    async (remId: string): Promise<ActionResult> => {
+      const rem = remediations.find((r) => r.id === remId);
+      if (!rem) return { ok: false, message: 'Remediation plan not found.' };
+      const nextMitigated = mitigatedEdgeIds.filter(
+        (id) => id !== rem.targetEdgeId,
+      );
+      setMitigatedEdgeIds(nextMitigated);
+      reEvaluateAllWithMitigations(rules, nextMitigated);
+      setRemediations((prev) =>
+        prev.map((r) =>
+          r.id === remId
+            ? { ...r, status: 'rolled_back', updatedAt: new Date().toISOString() }
+            : r,
+        ),
+      );
+      appendLocalAuditAndEvidence(
+        'remediation.rolled_back',
+        'remediation_plan',
+        remId,
+        `Rolled back simulated change on ${rem.targetEdgeId}. Baseline graph restored.`,
+      );
+      showToast('info', `Rolled back "${rem.title}" in workspace simulation.`);
+      return { ok: true, message: 'Rolled back.' };
+    },
+    [
+      remediations,
+      mitigatedEdgeIds,
+      reEvaluateAllWithMitigations,
+      rules,
+      appendLocalAuditAndEvidence,
+      showToast,
+    ],
+  );
+
+  const importJsonBundle = useCallback(
+    async (bundle: unknown): Promise<ActionResult> => {
+      if (!hasPermission('manage_integrations')) {
+        return {
+          ok: false,
+          message: `Role "${activeOperator.role}" cannot import integration snapshots.`,
+        };
+      }
+      try {
+        const token = user ? await user.getIdToken() : null;
+        importControllerRef.current?.abort();
+        const controller = new AbortController();
+        importControllerRef.current = controller;
+        const resp = await fetch('/api/v1/integrations/import', {
+          signal: controller.signal,
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify(bundle),
+        });
+        const data = await resp.json();
+        if (!mountedRef.current) {
+          return { ok: false, message: 'Workspace view closed before the import finished.' };
+        }
+        if (!resp.ok) {
+          const rawMsg = data.details
+            ? data.details.map((d: unknown) => String(d)).join('; ')
+            : data.error;
+          const errMsg = friendlyErrorMessage(rawMsg ?? '', 'Import validation failed.');
+          showToast('error', errMsg);
+          return { ok: false, message: errMsg };
+        }
+        setNodes((prev) => {
+          const existingIds = new Set(prev.map((n) => n.id));
+          const additions = (data.nodes as GraphNode[]).filter(
+            (n) => !existingIds.has(n.id),
+          );
+          return [...prev, ...additions];
+        });
+        setEdges((prev) => {
+          const existingIds = new Set(prev.map((e) => e.id));
+          const additions = (data.edges as GraphEdge[]).filter(
+            (e) => !existingIds.has(e.id),
+          );
+          return [...prev, ...additions];
+        });
+        appendLocalAuditAndEvidence(
+          'integration.json_imported',
+          'integration',
+          data.sourceName,
+          `Projected ${data.nodesImported} identities and ${data.edgesImported} edges from ${data.sourceName}.`,
+          'observation',
+        );
+        showToast(
+          'success',
+          `Projected ${data.nodesImported} node(s) & ${data.edgesImported} edge(s) into Thread Map.`,
+        );
+        return { ok: true, message: 'Snapshot projected.' };
+      } catch (err) {
+        if ((err as { name?: string }).name === 'AbortError') {
+          return { ok: false, message: 'Import cancelled.' };
+        }
+        const msg = friendlyErrorMessage(err, 'Network error while importing the snapshot.');
+        showToast('error', msg);
+        return { ok: false, message: msg };
+      }
+    },
+    [hasPermission, activeOperator.role, user, appendLocalAuditAndEvidence, showToast],
+  );
+
+  const toggleConnectorSync = useCallback(
+    (connectorId: string) => {
+      if (!hasPermission('manage_integrations')) {
+        showToast('error', `Role "${activeOperator.role}" cannot modify connectors.`);
+        return;
+      }
+      setIntegrations((prev) =>
+        prev.map((c) => {
+          if (c.id !== connectorId) return c;
+          if (c.status === 'degraded') {
+            return {
+              ...c,
+              status: 'connected',
+              coveragePct: 94,
+              errorMessage: null,
+              lastSyncAt: new Date().toISOString(),
+            };
+          }
+          return {
+            ...c,
+            lastSyncAt: new Date().toISOString(),
+          };
+        }),
+      );
+      appendLocalAuditAndEvidence(
+        'integration.connector.synced',
+        'connector',
+        connectorId,
+        `Refreshed demonstration connector snapshot for ${connectorId}.`,
+        'observation',
+      );
+      showToast('success', 'Connector snapshot refreshed.');
+    },
+    [hasPermission, activeOperator.role, appendLocalAuditAndEvidence, showToast],
+  );
+
+  const applyWizardConfiguration = useCallback(
+    async (config: WizardConfigState): Promise<ActionResult> => {
+      const s4 = validateWizardStep(4, config, integrations);
+      if (!s4.valid) {
+        return { ok: false, message: s4.summary };
+      }
+
+      if (config.mode === 'create') {
+        if (user) {
+          let created: TenantWorkspace | null = null;
+          try {
+            created = await createCustomTenant(
+              user,
+              config.organizationName.trim(),
+              config.plan,
+            );
+          } catch (err) {
+            const msg = friendlyErrorMessage(err, 'Workspace provisioning could not complete.');
+            showToast('error', msg);
+            return { ok: false, message: msg };
+          }
+          if (created) {
+            setTenants((prev) => [...prev, created]);
+            setActiveTenantId(created.id);
+            try {
+              await updateTenantSettingsInCloud(created.id, {
+                retentionDays: config.retentionDays,
+                aiEnabled: config.aiEnabled,
+              });
+            } catch (err) {
+              const msg = friendlyErrorMessage(err, 'Workspace settings could not be saved to the cloud.');
+              showToast('error', msg);
+              return { ok: false, message: msg };
+            }
+          }
+        } else {
+          const localTenant: TenantWorkspace = {
+            id: `wiz-${config.organizationSlug}-${Date.now().toString(36)}`,
+            name: config.organizationName.trim(),
+            slug: config.organizationSlug.trim(),
+            plan: config.plan,
+            isDemo: true,
+            retentionDays: config.retentionDays,
+            aiEnabled: config.aiEnabled,
+            lastSyncAt: new Date().toISOString(),
+            snapshotId: `snap-${Date.now().toString(36)}`,
+          };
+          setTenants((prev) => [...prev, localTenant]);
+          setActiveTenantId(localTenant.id);
+        }
+      } else {
+        setTenants((prev) =>
+          prev.map((t) =>
+            t.id === activeTenant.id
+              ? {
+                  ...t,
+                  name: config.organizationName.trim(),
+                  slug: config.organizationSlug.trim(),
+                  plan: config.plan,
+                  retentionDays: config.retentionDays,
+                  aiEnabled: config.aiEnabled,
+                  lastSyncAt: new Date().toISOString(),
+                }
+              : t,
+          ),
+        );
+        if (user && activeTenant.id !== NORTHSTAR_WORKSPACE.id) {
+          try {
+            await updateTenantSettingsInCloud(activeTenant.id, {
+              name: config.organizationName.trim(),
+              plan: config.plan,
+              retentionDays: config.retentionDays,
+              aiEnabled: config.aiEnabled,
+            });
+          } catch (err) {
+            const msg = friendlyErrorMessage(err, 'Workspace settings could not be saved to the cloud.');
+            showToast('error', msg);
+            return { ok: false, message: msg };
+          }
+        }
+      }
+
+      // Sync selected connectors
+      const nowIso = new Date().toISOString();
+      setIntegrations((prev) =>
+        prev.map((conn) => {
+          const isSelected = config.selectedConnectorIds.includes(conn.id);
+          if (!isSelected) return conn;
+          return {
+            ...conn,
+            status: 'connected',
+            coveragePct: conn.status === 'degraded' ? 94 : conn.coveragePct,
+            errorMessage: null,
+            lastSyncAt: nowIso,
+          };
+        }),
+      );
+
+      // Materialize starter PathSpec invariants
+      const nextRules = [...rules];
+      const nextLatest = { ...latestResults };
+      const generatedRuns: PathSpecExecutionResult[] = [];
+
+      for (const tplId of config.starterRuleTemplateIds) {
+        const yamlText = buildPathSpecYamlFromTemplate(tplId, config.maxHopDepth);
+        if (!yamlText) continue;
+        const parsed = parseAndValidatePathSpecYaml(yamlText);
+        if (!parsed.valid || !parsed.rule) continue;
+        const idx = nextRules.findIndex((r) => r.id === parsed.rule!.id);
+        if (idx >= 0) {
+          nextRules[idx] = parsed.rule;
+        } else {
+          nextRules.unshift(parsed.rule);
+        }
+        const evalRes = evaluatePathSpecRule(parsed.rule, nodes, edges, {
+          mitigatedEdgeIds,
+        });
+        nextLatest[parsed.rule.id] = evalRes;
+        generatedRuns.push(evalRes);
+      }
+
+      setRules(nextRules);
+      setLatestResults(nextLatest);
+      if (generatedRuns.length > 0) {
+        setExecutionHistory((prev) => [...generatedRuns, ...prev].slice(0, 60));
+      }
+      setAppliedWizardConfig(config);
+
+      appendLocalAuditAndEvidence(
+        'workspace.wizard.provisioned',
+        'tenant',
+        config.organizationSlug,
+        `Provisioned "${config.organizationName.trim()}" (${config.region}, ${config.selectedConnectorIds.length} connectors, ${config.maxHopDepth}-hop PathSpec guard, ${config.starterRuleTemplateIds.length} starter rules).`,
+      );
+      showToast(
+        'success',
+        `Configuration applied for "${config.organizationName.trim()}" (${config.selectedConnectorIds.length} connectors active).`,
+      );
+      return { ok: true, message: 'Workspace configuration provisioned.' };
+    },
+    [
+      integrations,
+      user,
+      activeTenant.id,
+      rules,
+      latestResults,
+      nodes,
+      edges,
+      mitigatedEdgeIds,
+      appendLocalAuditAndEvidence,
+      showToast,
+    ],
+  );
+
+  const setOnboardingPersona = useCallback((persona: OnboardingPersonaId) => {
+    setOnboardingPersonaState(persona);
+    try {
+      localStorage.setItem('threadglass_onboarding_persona', persona);
+    } catch {
+      // ignore
+    }
+    const profile = ONBOARDING_ROLE_PROFILES.find((p) => p.id === persona);
+    if (profile) {
+      const matchingOp = OPERATOR_PERSONAS.find(
+        (op) => op.role === profile.mappedTenantRole,
+      );
+      if (matchingOp) {
+        setActiveOperatorId(matchingOp.id);
+      }
+      showToast('info', `Onboarding profile set to ${profile.label}.`);
+    }
+  }, [showToast]);
+
+  const toggleChecklistStepManual = useCallback((stepId: string) => {
+    setManualChecklistIds((prev) => {
+      const next = prev.includes(stepId)
+        ? prev.filter((id) => id !== stepId)
+        : [...prev, stepId];
+      try {
+        localStorage.setItem('threadglass_manual_checklist', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const startGuidedTour = useCallback(
+    (startStage = 1) => {
+      const clamped = Math.max(1, Math.min(GUIDED_TOUR_STAGES.length, startStage));
+      setGuidedTourStageState(clamped);
+      setGuidedTourActive(true);
+      const stageInfo = GUIDED_TOUR_STAGES.find((s) => s.stage === clamped);
+      if (stageInfo) {
+        navigate(stageInfo.targetPage);
+      }
+    },
+    [navigate],
+  );
+
+  const stopGuidedTour = useCallback(() => {
+    setGuidedTourActive(false);
+  }, []);
+
+  const setGuidedTourStage = useCallback(
+    (stage: number) => {
+      const clamped = Math.max(1, Math.min(GUIDED_TOUR_STAGES.length, stage));
+      setGuidedTourStageState(clamped);
+      const stageInfo = GUIDED_TOUR_STAGES.find((s) => s.stage === clamped);
+      if (stageInfo) {
+        navigate(stageInfo.targetPage);
+      }
+    },
+    [navigate],
+  );
+
+  const inviteTeamMember = useCallback(
+    (email: string, role: TenantRole): ActionResult => {
+      const validation = validateTeamInviteEmail(email);
+      if (!validation.valid) {
+        return { ok: false, message: validation.error || 'Invalid email address.' };
+      }
+      const cleanEmail = email.trim().toLowerCase();
+      if (teamInvites.some((i) => i.email === cleanEmail)) {
+        return { ok: false, message: `${cleanEmail} already has an active invite.` };
+      }
+      const rec: TeamInviteRecord = {
+        id: `inv-${Date.now().toString(36)}`,
+        email: cleanEmail,
+        role,
+        invitedAt: new Date().toISOString(),
+        status: 'pending',
+      };
+      setTeamInvites((prev) => {
+        const next = [rec, ...prev];
+        try {
+          localStorage.setItem('threadglass_team_invites', JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+      appendLocalAuditAndEvidence(
+        'onboarding.teammate.invited',
+        'user_invite',
+        rec.id,
+        `Invited ${cleanEmail} with role ${role.toUpperCase()}.`,
+      );
+      showToast('success', `Invitation created for ${cleanEmail} (${role.toUpperCase()}).`);
+      return { ok: true, message: 'Invitation created.' };
+    },
+    [teamInvites, appendLocalAuditAndEvidence, showToast],
+  );
+
+  const toggleTeamInviteStatus = useCallback((inviteId: string) => {
+    setTeamInvites((prev) => {
+      const next: TeamInviteRecord[] = prev.map((inv) =>
+        inv.id === inviteId
+          ? { ...inv, status: inv.status === 'pending' ? 'accepted' : 'pending' }
+          : inv,
+      );
+      try {
+        localStorage.setItem('threadglass_team_invites', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const removeTeamInvite = useCallback((inviteId: string) => {
+    setTeamInvites((prev) => {
+      const next = prev.filter((inv) => inv.id !== inviteId);
+      try {
+        localStorage.setItem('threadglass_team_invites', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleWatchlistNode = useCallback(
+    (nodeId: string) => {
+      const exists = watchlistedNodeIds.includes(nodeId);
+      const next = exists
+        ? watchlistedNodeIds.filter((id) => id !== nodeId)
+        : [nodeId, ...watchlistedNodeIds];
+      setWatchlistedNodeIds(next);
+      showToast(
+        'info',
+        exists ? `Removed ${nodeId} from Watchlist.` : `Pinned ${nodeId} to Watchlist.`,
+      );
+    },
+    [watchlistedNodeIds, showToast],
+  );
+
+  const assignNodeOwner = useCallback(
+    (nodeIds: string[], ownerName: string): ActionResult => {
+      const cleanOwner = ownerName.trim();
+      if (cleanOwner.length < 2) {
+        return { ok: false, message: 'Owner name must be at least 2 characters.' };
+      }
+      if (nodeIds.length === 0) {
+        return { ok: false, message: 'Select at least one node to assign ownership.' };
+      }
+      const targetSet = new Set(nodeIds);
+      setNodes((prev) =>
+        prev.map((n) => (targetSet.has(n.id) ? { ...n, owner: cleanOwner } : n)),
+      );
+      appendLocalAuditAndEvidence(
+        'identity.ownership.assigned',
+        'graph_node',
+        nodeIds[0],
+        `Assigned owner "${cleanOwner}" to ${nodeIds.length} identity/resource node(s).`,
+      );
+      showToast(
+        'success',
+        `Assigned "${cleanOwner}" to ${nodeIds.length} node(s).`,
+      );
+      return { ok: true, message: 'Ownership updated.' };
+    },
+    [appendLocalAuditAndEvidence, showToast],
+  );
+
+  const alertNotifications = useMemo(() => {
+    const evaluated = evaluateAlertRules({
+      rules: alertRules,
+      findings,
+      pathspecRules: rules,
+      latestResults,
+      nodes,
+      integrations,
+    });
+    return evaluated.map((a) => ({
+      ...a,
+      status: alertStatusMap[a.id] ?? a.status,
+    }));
+  }, [alertRules, findings, rules, latestResults, nodes, integrations, alertStatusMap]);
+
+  const createAlertRule = useCallback(
+    (params: {
+      name: string;
+      metric: AlertRuleMetric;
+      threshold: number;
+      severity: AlertRule['severity'];
+      channel: AlertRule['channel'];
+    }): ActionResult => {
+      const cleanName = params.name.trim();
+      if (cleanName.length < 3) {
+        return { ok: false, message: 'Alert rule name must be at least 3 characters.' };
+      }
+      const rule: AlertRule = {
+        id: `alrt-${Date.now().toString(36)}`,
+        name: cleanName,
+        metric: params.metric,
+        threshold: Math.max(1, params.threshold),
+        severity: params.severity,
+        channel: params.channel,
+        enabled: true,
+      };
+      setAlertRules((prev) => [rule, ...prev]);
+      appendLocalAuditAndEvidence(
+        'alert_rule.created',
+        'alert_rule',
+        rule.id,
+        `Created alert rule "${cleanName}" (${params.metric} >= ${params.threshold}).`,
+      );
+      showToast('success', `Alert rule "${cleanName}" activated.`);
+      return { ok: true, message: 'Alert rule created.' };
+    },
+    [appendLocalAuditAndEvidence, showToast],
+  );
+
+  const toggleAlertRule = useCallback((ruleId: string) => {
+    setAlertRules((prev) =>
+      prev.map((r) => (r.id === ruleId ? { ...r, enabled: !r.enabled } : r)),
+    );
+  }, []);
+
+  const deleteAlertRule = useCallback((ruleId: string) => {
+    setAlertRules((prev) => prev.filter((r) => r.id !== ruleId));
+  }, []);
+
+  const acknowledgeAlert = useCallback((alertId: string) => {
+    setAlertStatusMap((prev) => ({ ...prev, [alertId]: 'acknowledged' }));
+  }, []);
+
+  const resolveAlert = useCallback((alertId: string) => {
+    setAlertStatusMap((prev) => ({ ...prev, [alertId]: 'resolved' }));
+  }, []);
+
+  const captureSnapshot = useCallback(
+    (label: string) => {
+      const snap = captureWorkspaceSnapshot({
+        label,
+        nodes,
+        edges,
+        findings,
+        rules,
+        latestResults,
+        integrations,
+        mitigatedEdgeIds,
+      });
+      setSnapshots((prev) => [snap, ...prev]);
+      appendLocalAuditAndEvidence(
+        'posture.snapshot.captured',
+        'snapshot',
+        snap.id,
+        `Captured posture snapshot "${snap.label}" (${snap.openFindingsCount} findings, ${snap.passingPathSpecs}/${snap.totalPathSpecs} PathSpec pass).`,
+        'observation',
+      );
+      showToast('success', `Captured snapshot "${snap.label}".`);
+    },
+    [
+      nodes,
+      edges,
+      findings,
+      rules,
+      latestResults,
+      integrations,
+      mitigatedEdgeIds,
+      appendLocalAuditAndEvidence,
+      showToast,
+    ],
+  );
+
+  const deleteSnapshot = useCallback((snapshotId: string) => {
+    setSnapshots((prev) => prev.filter((s) => s.id !== snapshotId));
+  }, []);
+
+  const onboardingChecklist = useMemo(
+    () =>
+      buildOnboardingChecklist({
+        appliedWizardConfig,
+        visitedPages,
+        integrations,
+        mitigatedEdgeIds,
+        executionHistory,
+        remediations,
+        manualCompletedIds: manualChecklistIds,
+        alertRulesCount: alertRules.length,
+        snapshotsCount: snapshots.length,
+        teamInvitesCount: teamInvites.length,
+      }),
+    [
+      appliedWizardConfig,
+      visitedPages,
+      integrations,
+      mitigatedEdgeIds,
+      executionHistory,
+      remediations,
+      manualChecklistIds,
+      alertRules.length,
+      snapshots.length,
+      teamInvites.length,
+    ],
+  );
+
+  const onboardingProgress = useMemo(
+    () => computeOnboardingProgress(onboardingChecklist),
+    [onboardingChecklist],
+  );
+
+  const value: WorkspaceContextValue = {
+    enteredWorkspace,
+    enterWorkspace,
+    exitToLanding,
+    activePage,
+    navigate,
+    selectedNodeId,
+    setSelectedNodeId,
+    selectedFindingId,
+    setSelectedFindingId,
+    selectedRuleId,
+    setSelectedRuleId,
+    selectedRemediationId,
+    setSelectedRemediationId,
+    analystOpen,
+    setAnalystOpen,
+    analystPrompt,
+    setAnalystPrompt,
+    analystFocusNodeId,
+    openAnalystWithPrompt,
+    user,
+    authLoading,
+    firebaseReachable,
+    handleSignIn,
+    handleSignOut,
+    tenants,
+    activeTenant,
+    switchTenant,
+    createOrganization,
+    updateTenantSettings,
+    activeOperator,
+    setActiveOperatorById: setActiveOperatorId,
+    hasPermission,
+    nodes,
+    edges,
+    mitigatedEdgeIds,
+    findings,
+    rules,
+    latestResults,
+    executionHistory,
+    scenarios,
+    remediations,
+    evidence,
+    auditLogs,
+    integrations,
+    toastMessage,
+    dismissToast,
+    showToast,
+    toggleMitigatedEdge,
+    resetMitigations,
+    runPathSpecRule,
+    runAllPathSpecRules,
+    upsertPathSpecRule,
+    saveScenario,
+    createRemediationDraft,
+    simulateRemediation,
+    approveRemediation,
+    applyRemediationSim,
+    rollbackRemediation,
+    importJsonBundle,
+    toggleConnectorSync,
+    appliedWizardConfig,
+    applyWizardConfiguration,
+    onboardingPersona,
+    setOnboardingPersona,
+    visitedPages,
+    onboardingChecklist,
+    onboardingProgress,
+    toggleChecklistStepManual,
+    guidedTourActive,
+    guidedTourStage,
+    startGuidedTour,
+    stopGuidedTour,
+    setGuidedTourStage,
+    teamInvites,
+    inviteTeamMember,
+    toggleTeamInviteStatus,
+    removeTeamInvite,
+    activeCapabilitiesTab,
+    setActiveCapabilitiesTab,
+    watchlistedNodeIds,
+    toggleWatchlistNode,
+    assignNodeOwner,
+    alertRules,
+    alertNotifications,
+    createAlertRule,
+    toggleAlertRule,
+    deleteAlertRule,
+    acknowledgeAlert,
+    resolveAlert,
+    snapshots,
+    captureSnapshot,
+    deleteSnapshot,
+    workspaceThemeAccent,
+    setWorkspaceThemeAccent,
+    workspaceDensity,
+    setWorkspaceDensity,
+  };
+
+  return (
+    <WorkspaceContext.Provider value={value}>
+      {children}
+    </WorkspaceContext.Provider>
+  );
+};
+
+export function useWorkspace(): WorkspaceContextValue {
+  const ctx = useContext(WorkspaceContext);
+  if (!ctx) {
+    throw new Error('useWorkspace must be used inside WorkspaceProvider.');
+  }
+  return ctx;
+}

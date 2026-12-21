@@ -1,0 +1,385 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Building2,
+  CheckCircle2,
+  Loader2,
+  Palette,
+  Plus,
+  Shield,
+  Sparkles,
+  Users,
+} from 'lucide-react';
+import {
+  OPERATOR_PERSONAS,
+  WorkspaceDensity,
+  WorkspaceThemeAccent,
+  useWorkspace,
+} from '../context/WorkspaceContext';
+import { TenantWorkspace } from '../engine/types';
+
+export const AdministrationView: React.FC = () => {
+  const {
+    user,
+    firebaseReachable,
+    handleSignIn,
+    handleSignOut,
+    tenants,
+    activeTenant,
+    switchTenant,
+    createOrganization,
+    updateTenantSettings,
+    activeOperator,
+    setActiveOperatorById,
+    auditLogs,
+    workspaceThemeAccent,
+    setWorkspaceThemeAccent,
+    workspaceDensity,
+    setWorkspaceDensity,
+    showToast,
+  } = useWorkspace();
+
+  const [newOrgName, setNewOrgName] = useState('');
+  const [newOrgPlan, setNewOrgPlan] =
+    useState<TenantWorkspace['plan']>('enterprise');
+  const [creating, setCreating] = useState(false);
+  const [settingsBusy, setSettingsBusy] = useState(false);
+  const [signingBusy, setSigningBusy] = useState(false);
+  const mountedRef = useRef(true);
+  useEffect(
+    () => () => {
+      mountedRef.current = false;
+    },
+    [],
+  );
+
+  const runSignAction = async (action: () => Promise<void>): Promise<void> => {
+    if (signingBusy) return;
+    setSigningBusy(true);
+    try {
+      await action();
+    } finally {
+      if (mountedRef.current) setSigningBusy(false);
+    }
+  };
+
+  const handleToggleSetting = async (
+    updates: Partial<Pick<TenantWorkspace, 'name' | 'plan' | 'retentionDays' | 'aiEnabled'>>,
+  ): Promise<void> => {
+    if (settingsBusy) return;
+    setSettingsBusy(true);
+    try {
+      await updateTenantSettings(updates);
+    } finally {
+      if (mountedRef.current) setSettingsBusy(false);
+    }
+  };
+
+  const handleCreateOrg = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (creating) return;
+    setCreating(true);
+    try {
+      const res = await createOrganization(newOrgName, newOrgPlan);
+      if (!res.ok) {
+        showToast('error', res.message || 'Organization workspace could not be created.');
+      } else {
+        setNewOrgName('');
+      }
+    } catch {
+      // Cloud failures are reported by the workspace toast; keep the form usable.
+    } finally {
+      if (mountedRef.current) setCreating(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="grid lg:grid-cols-2 gap-4">
+        {/* Workspace & Tenant Switcher */}
+        <div className="rounded-xl border border-[#293638] bg-[#11191B] p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div className="inline-flex items-center gap-2 text-sm font-display font-semibold text-[#E9E7DF]">
+              <Building2 className="w-4 h-4 text-[#E99A65]" />
+              Organization Workspaces
+            </div>
+            <span className="text-[11px] font-mono text-[#BCE4D3]">
+              {firebaseReachable ? 'Firestore Connected' : 'Local Mode'}
+            </span>
+          </div>
+
+          <div className="space-y-2">
+            {tenants.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => switchTenant(t.id)}
+                className={`w-full text-left rounded-lg border p-3 flex items-center justify-between ${
+                  t.id === activeTenant.id
+                    ? 'border-[#E99A65] bg-[#182326]'
+                    : 'border-[#293638] bg-[#0B1012]'
+                }`}
+              >
+                <div>
+                  <div className="text-xs font-semibold text-[#E9E7DF]">
+                    {t.name}
+                  </div>
+                  <div className="text-[11px] font-mono text-[#A3B1AC]">
+                    {t.id} · {t.plan.toUpperCase()}
+                  </div>
+                </div>
+                {t.id === activeTenant.id && (
+                  <CheckCircle2 className="w-4 h-4 text-[#E99A65]" />
+                )}
+              </button>
+            ))}
+          </div>
+
+          <form
+            onSubmit={handleCreateOrg}
+            className="pt-3 border-t border-[#293638] space-y-2.5 text-xs"
+          >
+            <div className="font-medium text-[#E9E7DF]">
+              Create Organization Workspace
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                value={newOrgName}
+                onChange={(e) => setNewOrgName(e.target.value)}
+                placeholder="Organization name..."
+                className="flex-1 min-w-[160px] px-3 py-2 rounded border border-[#293638] bg-[#0B1012] text-[#E9E7DF]"
+              />
+              <select
+                value={newOrgPlan}
+                onChange={(e) =>
+                  setNewOrgPlan(e.target.value as TenantWorkspace['plan'])
+                }
+                aria-label="New organization plan"
+                className="px-2.5 py-2 rounded border border-[#293638] bg-[#0B1012] text-[#E9E7DF]"
+              >
+                <option value="foundation">Foundation</option>
+                <option value="professional">Professional</option>
+                <option value="enterprise">Enterprise</option>
+              </select>
+              <button
+                type="submit"
+                disabled={creating || newOrgName.trim().length < 2}
+                className="inline-flex items-center gap-1 px-3.5 py-2 rounded bg-[#E99A65] text-[#0B1012] font-semibold disabled:opacity-40"
+              >
+                {creating ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    Creating…
+                  </>
+                ) : (
+                  <>
+                    <Plus className="w-3.5 h-3.5" />
+                    Create
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+        </div>
+
+        {/* Auth & RBAC Operator Control */}
+        <div className="rounded-xl border border-[#293638] bg-[#11191B] p-5 space-y-4">
+          <div className="inline-flex items-center gap-2 text-sm font-display font-semibold text-[#E9E7DF]">
+            <Users className="w-4 h-4 text-[#86C7CF]" />
+            Operator Session & RBAC Role
+          </div>
+
+          <div className="rounded-lg border border-[#293638] bg-[#0B1012] p-3.5 flex items-center justify-between gap-3 text-xs">
+            <div>
+              <div className="font-medium text-[#E9E7DF]">
+                {user ? user.displayName || user.email : 'Synthetic Demo Session'}
+              </div>
+              <div className="text-[11px] font-mono text-[#A3B1AC]">
+                {user
+                  ? `UID: ${user.uid.slice(0, 12)}… · Cloud Persistence Active`
+                  : 'Sign in with Google to save workspaces & PathSpec rules to Firestore'}
+              </div>
+            </div>
+            {user ? (
+              <button
+                type="button"
+                onClick={() => runSignAction(handleSignOut)}
+                disabled={signingBusy}
+                className="px-3 py-1.5 rounded border border-[#293638] text-[#A3B1AC] hover:text-[#E9E7DF] disabled:opacity-40"
+              >
+                Sign out
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => runSignAction(handleSignIn)}
+                disabled={signingBusy}
+                className="px-3 py-1.5 rounded bg-[#E99A65] text-[#0B1012] font-semibold shrink-0 whitespace-nowrap disabled:opacity-40"
+              >
+                Sign in with Google
+              </button>
+            )}
+          </div>
+
+          <div className="space-y-2 text-xs">
+            <div className="font-medium text-[#E9E7DF]">
+              Active RBAC Persona (Tests Separation of Duties)
+            </div>
+            <div className="space-y-1.5">
+              {OPERATOR_PERSONAS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setActiveOperatorById(p.id)}
+                  className={`w-full text-left rounded border p-2.5 flex items-center justify-between ${
+                    activeOperator.id === p.id
+                      ? 'border-[#86C7CF] bg-[#182326]'
+                      : 'border-[#293638] bg-[#0B1012]'
+                  }`}
+                >
+                  <div>
+                    <div className="font-medium text-[#E9E7DF]">{p.name}</div>
+                    <div className="text-[11px] text-[#A3B1AC]">{p.title}</div>
+                  </div>
+                  <span className="font-mono text-[11px] text-[#E99A65] uppercase">
+                    {p.role}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* AI Governance & Retention Controls */}
+      <div className="rounded-xl border border-[#293638] bg-[#11191B] p-5 space-y-4">
+        <div className="inline-flex items-center gap-2 text-sm font-display font-semibold text-[#E9E7DF]">
+          <Shield className="w-4 h-4 text-[#BCE4D3]" />
+          Governance, AI Analyst & Retention Controls
+        </div>
+
+        <div className="grid md:grid-cols-3 gap-4 text-xs">
+          <div className="rounded-lg border border-[#293638] bg-[#0B1012] p-4 flex items-center justify-between gap-3">
+            <div>
+              <div className="font-medium text-[#E9E7DF] inline-flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-[#E99A65]" />
+                AI Security Analyst
+              </div>
+              <div className="text-[11px] text-[#A3B1AC] mt-0.5">
+                Server-side Gemini reasoning with read-only graph tools
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={settingsBusy}
+              onClick={() => handleToggleSetting({ aiEnabled: !activeTenant.aiEnabled })}
+              className={`px-3 py-1.5 rounded font-mono text-[11px] font-semibold ${
+                activeTenant.aiEnabled
+                  ? 'bg-[#BCE4D3] text-[#0B1012]'
+                  : 'border border-[#293638] text-[#A3B1AC]'
+              } disabled:opacity-40`}
+            >
+              {activeTenant.aiEnabled ? 'ENABLED' : 'DISABLED'}
+            </button>
+          </div>
+
+          <div className="rounded-lg border border-[#293638] bg-[#0B1012] p-4 space-y-2">
+            <div className="font-medium text-[#E9E7DF]">
+              Evidence Retention Window
+            </div>
+            <select
+              value={activeTenant.retentionDays}
+              disabled={settingsBusy}
+              onChange={(e) =>
+                handleToggleSetting({ retentionDays: Number(e.target.value) })
+              }
+              aria-label="Evidence retention days"
+              className="w-full px-2.5 py-1.5 rounded border border-[#293638] bg-[#11191B] text-[#E9E7DF] disabled:opacity-40"
+            >
+              <option value={90}>90 Days</option>
+              <option value={180}>180 Days</option>
+              <option value={365}>365 Days (Recommended)</option>
+              <option value={730}>730 Days</option>
+            </select>
+          </div>
+
+          <div className="rounded-lg border border-[#293638] bg-[#0B1012] p-4 space-y-1">
+            <div className="font-medium text-[#E9E7DF]">Active Plan Tier</div>
+            <div className="font-mono text-[#E99A65] uppercase">
+              {activeTenant.plan}
+            </div>
+            <div className="text-[11px] text-[#A3B1AC]">
+              {auditLogs.length} audit events recorded in active chain
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Workspace Theme Accent & Layout Density Preferences */}
+      <div className="rounded-xl border border-[#293638] bg-[#11191B] p-5 space-y-4">
+        <div className="inline-flex items-center gap-2 text-sm font-display font-semibold text-[#E9E7DF]">
+          <Palette className="w-4 h-4 text-[#86C7CF]" />
+          Operator Workspace Accent & Density
+        </div>
+
+        <div className="grid md:grid-cols-2 gap-4 text-xs">
+          <div className="rounded-lg border border-[#293638] bg-[#0B1012] p-4 space-y-2.5">
+            <div className="font-medium text-[#E9E7DF]">Active Accent Palette</div>
+            <div className="flex flex-wrap gap-2">
+              {(
+                [
+                  { id: 'copper', label: 'Copper Ember', swatch: 'bg-[#E99A65]' },
+                  { id: 'cyan', label: 'Electric Cyan', swatch: 'bg-[#22D3EE]' },
+                  { id: 'emerald', label: 'Signal Emerald', swatch: 'bg-[#34D399]' },
+                ] as Array<{
+                  id: WorkspaceThemeAccent;
+                  label: string;
+                  swatch: string;
+                }>
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setWorkspaceThemeAccent(opt.id)}
+                  className={`inline-flex items-center gap-2 px-3 py-1.5 rounded border whitespace-nowrap ${
+                    workspaceThemeAccent === opt.id
+                      ? 'border-[#E9E7DF] bg-[#182326] text-[#E9E7DF]'
+                      : 'border-[#293638] bg-[#11191B] text-[#A3B1AC]'
+                  }`}
+                >
+                  <span className={`w-2.5 h-2.5 rounded-full ${opt.swatch}`} />
+                  <span>{opt.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-[#293638] bg-[#0B1012] p-4 space-y-2.5">
+            <div className="font-medium text-[#E9E7DF]">Workspace Density</div>
+            <div className="flex flex-wrap gap-2">
+              {(
+                [
+                  { id: 'comfortable', label: 'Comfortable Spacing' },
+                  { id: 'compact', label: 'Compact SOC Density' },
+                ] as Array<{ id: WorkspaceDensity; label: string }>
+              ).map((d) => (
+                <button
+                  key={d.id}
+                  type="button"
+                  onClick={() => setWorkspaceDensity(d.id)}
+                  className={`px-3 py-1.5 rounded border whitespace-nowrap ${
+                    workspaceDensity === d.id
+                      ? 'border-[#86C7CF] bg-[#182326] text-[#E9E7DF]'
+                      : 'border-[#293638] bg-[#11191B] text-[#A3B1AC]'
+                  }`}
+                >
+                  {d.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
