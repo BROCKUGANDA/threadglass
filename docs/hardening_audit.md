@@ -102,3 +102,41 @@ After the initial hardening pass, the remaining audit backlog was addressed:
 - Cloud evidence/audit hydration is intentionally not merged into the local device chain (separate chain heads); export/audit of cloud records should be served by a trusted server endpoint.
 - Telemetry 3D/connectors remain a synthetic demonstration dataset; connect real IAM/cloud providers via the server import adapter for production data.
 
+
+---
+
+## Third Pass — Server, Cloud Sync, Rules, Mobile & Discovery (2026-12-21)
+
+### Backend hardening
+- Middleware order: `/api` origin guard + broad rate limit now run **before** `express.json`, closing the malformed/oversized-body bypass.
+- Origin guard: configured `APP_URL` is authoritative and compared by full origin (scheme + host + port); without `APP_URL`, plain HTTP is only trusted for loopback dev hosts. Production warns when `APP_URL` is missing/invalid.
+- AI Analyst: verified-email enforced; `local-*` / `wiz-*` prefix authorization bypass removed (client maps client-only workspaces to the explicit `northstar-demo` tenant). Membership infrastructure errors now return 503 instead of 403. `focusNodeId` / edge IDs are ID-regex validated before prompt interpolation.
+- Output safety: parsed analyst JSON is recursively redacted (catches JSON-escaped credentials); upstream error text is redacted before logs/email; sanitizer NFKC-normalises full-width homoglyphs before directive filtering.
+- Unconfigured Firebase Admin: routes that receive a Bearer token return 503 `auth_unavailable` instead of 401 `auth_invalid`.
+- Config parsing: `PORT`, rate limits and email notifier numbers use validated positive-int parsing with safe fallbacks; `THREADGLASS_ALLOW_ANONYMOUS_DEMO` accepts 1/true/yes/on and 0/false/no/off.
+- Rate limiter: expired windows are reaped before the key cap; once full of live buckets new keys share one overflow bucket instead of evicting active legitimate budgets.
+- Import route: verified email required for authenticated callers; elevated identities require a signed-in verified operator; anonymous demo imports skip email notifications.
+- Error boundary: status clamped to 400–599, raw provider error codes no longer reflected, logs redact secrets and omit request bodies.
+- Health endpoint trimmed to `{ status, service, version, timestamp }` (no environment/configuration reconnaissance).
+- Email notifier re-checks pause state between sends in a batch.
+
+### Cloud sync & Firestore rules
+- Cloud list queries (`readCloudCollection`, chain-head reads) now include `where('tenantId', '==', tenantId)` so Firestore rule-filtered list queries succeed; sorting is client-side (no composite index required).
+- Remediation lifecycle transitions (simulate, approve, apply/verify, rollback) persist via `updateRemediationTransitionInCloud`; cloud `approvedBy` uses the Firebase uid; separation-of-duties check recognises hydrated uid-based proposers.
+- Cloud writes are only attempted for real cloud tenant IDs (`org-*`/`t-*`), never local wizard workspaces.
+- Cloud hydration merges by ID with cloud records superseding seeds/local copies; append IDs include a random suffix to avoid same-millisecond collisions; bootstrap preserves immutable `createdAt` on existing user docs; evidence category is propagated from the caller.
+- Sign-out purges cached cloud tenant slices (shared-device hygiene) while retaining local-only workspaces.
+- Rules: CISO can no longer create or revoke an `owner`; `integration_admin` removed from editor writes to match client RBAC; remediation apply/verify/rollback transitions allowed for tenant editors; `firebase.json` targets the named Firestore database used by the app.
+
+### Product polish, mobile, SEO/AEO
+- Mobile landing header no longer overflows; section nav row, skip link, footer brand/links, and plan evaluation CTA added.
+- `.grid > * { min-width: 0 }` fixes workspace horizontal overflow on 390px phones (dashboard cards, tables, PathSpec panels).
+- Added canonical/OG/Twitter/JSON-LD metadata, `robots.txt`, `sitemap.xml`, `llms.txt`, `manifest.webmanifest`, `favicon.svg` and a 1200×630 `og-image.png`.
+
+### Residual risks (tracked)
+- Plan tiers are metadata only: no billing/entitlement enforcement, and tenant creation accepts the selected plan.
+- Firestore rule verification remains static assertions in `npm test`; run the Firebase Emulator suite with `@firebase/rules-unit-testing` before production deploys.
+- Cloud hash-chain appends use sequential chain-head reads (Firestore web transaction API cannot query collections); move chain head writes to a server callable/Admin SDK for strict linearisation.
+- Invite links remain local-only (no server-side invitation acceptance/identity binding), and `teamInvites` is not yet tenant-scoped.
+- Rate limits, email queue and analyst dedupe maps are per-process; use a shared store for multi-instance deployments.
+- Client persona selection remains available in local demo workspaces; cloud writes are still constrained by Firestore rules and member-role checks.

@@ -52,7 +52,7 @@ service cloud.firestore {
     }
 
     function isTenantEditor(tenantId) {
-      return isTenantMember(tenantId) && (tenantRole(tenantId) in ['owner', 'ciso', 'analyst', 'engineer', 'integration_admin']);
+      return isTenantMember(tenantId) && (tenantRole(tenantId) in ['owner', 'ciso', 'analyst', 'engineer']);
     }
 
     // --- Validation Blueprints ---
@@ -257,7 +257,10 @@ service cloud.firestore {
               incoming().role == 'owner' &&
               getAfter(/databases/$(database)/documents/tenants/$(tenantId)).data.ownerId == request.auth.uid
             ) ||
-            isTenantAdmin(tenantId) ||
+            (
+              isTenantAdmin(tenantId) &&
+              (incoming().role != 'owner' || tenantRole(tenantId) == 'owner')
+            ) ||
             isAdmin()
           );
         allow update: if isValidId(tenantId) && isValidId(memberId) && isVerified() && (isTenantAdmin(tenantId) || isAdmin()) &&
@@ -271,6 +274,7 @@ service cloud.firestore {
             incoming().role == existing().role ||
             (existing().role != 'owner' && incoming().role != 'owner' && isTenantAdmin(tenantId))
           ) &&
+          (existing().role != 'owner' || isAdmin() || request.auth.uid == existing().uid) &&
           incoming().diff(existing()).affectedKeys().hasOnly(['role', 'displayName', 'status', 'updatedAt']);
         allow delete: if false;
       }
@@ -346,6 +350,18 @@ service cloud.firestore {
                   existing().proposedBy == request.auth.uid &&
                   incoming().status in ['proposed', 'simulated', 'in_review'] &&
                   incoming().diff(existing()).affectedKeys().hasOnly(['status', 'beforePathCount', 'afterPathCount', 'preservationPassed', 'updatedAt'])
+                ) ||
+                (
+                  isTenantEditor(tenantId) &&
+                  existing().status == 'approved' &&
+                  incoming().status in ['applied_sim', 'verified'] &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+                ) ||
+                (
+                  isTenantEditor(tenantId) &&
+                  existing().status in ['applied_sim', 'verified'] &&
+                  incoming().status == 'rolled_back' &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
                 ) ||
                 (
                   isTenantAdmin(tenantId) &&

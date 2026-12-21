@@ -8,7 +8,6 @@ import {
   handleFirestoreError,
   limit,
   OperationType,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -47,19 +46,29 @@ export async function bootstrapUserAndDefaultTenant(
   const slug = tenantId.toLowerCase();
 
   try {
-    const batch = writeBatch(db);
+    // Updates must preserve immutable createdAt; only include it on create.
     const userRef = doc(db, 'users', uid);
-    batch.set(
-      userRef,
-      {
+    const existingUser = await getDoc(userRef);
+    const batch = writeBatch(db);
+    if (existingUser.exists()) {
+      batch.set(
+        userRef,
+        {
+          displayName: (user.displayName || 'Security Operator').slice(0, 100),
+          activeTenantId: tenantId,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true },
+      );
+    } else {
+      batch.set(userRef, {
         uid,
         displayName: (user.displayName || 'Security Operator').slice(0, 100),
         activeTenantId: tenantId,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      },
-      { merge: true },
-    );
+      });
+    }
 
     if (user.email) {
       const privRef = doc(db, 'users', uid, 'private', 'profile');
@@ -300,24 +309,47 @@ export async function saveRemediationToCloud(
   }
 }
 
+function timestampMillis(value: unknown): number {
+  if (value && typeof value === 'object' && typeof (value as { toMillis?: () => number }).toMillis === 'function') {
+    try {
+      return (value as { toMillis: () => number }).toMillis();
+    } catch {
+      return 0;
+    }
+  }
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  return 0;
+}
+
+function latestChainHash(docs: Array<Record<string, unknown>>): string {
+  if (docs.length === 0) return 'GENESIS';
+  const latest = docs
+    .slice()
+    .sort((a, b) => timestampMillis(b.createdAt) - timestampMillis(a.createdAt))[0];
+  const hash = latest?.hash;
+  return typeof hash === 'string' && hash.length > 0 ? hash : 'GENESIS';
+}
+
 async function getLatestChainHash(
   tenantId: string,
   subcollection: 'auditLogs' | 'evidence',
 ): Promise<string> {
   if (!db) return 'GENESIS';
   try {
+    // Rules require every list query to filter on tenantId.
     const snap = await getDocs(
       query(
         collection(db, 'tenants', tenantId, subcollection),
-        orderBy('createdAt', 'desc'),
-        limit(1),
+        where('tenantId', '==', tenantId),
       ),
     );
-    if (snap.empty) return 'GENESIS';
-    const hash = snap.docs[0].data()?.hash;
-    return typeof hash === 'string' && hash.length > 0 ? hash : 'GENESIS';
-  } catch {
-    // Query may be denied or index unavailable; start a fresh chain segment.
+    return latestChainHash(snap.docs.map((d) => d.data() as Record<string, unknown>));
+  } catch (error) {
+    console.warn('[tg-cloud-chain-read]', subcollection, error instanceof Error ? error.message : String(error));
     return 'GENESIS';
   }
 }
@@ -330,11 +362,13 @@ export async function appendAuditAndEvidenceToCloud(
   targetType: string,
   targetId: string,
   summary: string,
-  _legacyPrevHash = 'GENESIS',
+  category: EvidenceRecord['category'] = 'remediation',
 ): Promise<void> {
-  if (!db) return;
-  const logId = `log-${Date.now().toString(36)}`;
-  const evId = `ev-${Date.now().toString(36)}`;
+  const firestore = db;
+  if (!firestore) return;
+  const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const logId = `log-${suffix}`;
+  const evId = `ev-${suffix}`;
   try {
     const [auditPrevHash, evidencePrevHash] = await Promise.all([
       getLatestChainHash(tenantId, 'auditLogs'),
@@ -349,8 +383,8 @@ export async function appendAuditAndEvidenceToCloud(
       `evidence|${tenantId}|${uid}|${targetType}|${targetId}|${summary}`,
       evidencePrevHash,
     );
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'tenants', tenantId, 'auditLogs', logId), {
+    const batch = writeBatch(firestore);
+    batch.set(doc(firestore, 'tenants', tenantId, 'auditLogs', logId), {
       id: logId,
       tenantId,
       actorUid: uid,
@@ -361,10 +395,10 @@ export async function appendAuditAndEvidenceToCloud(
       prevHash: auditPrevHash,
       createdAt: serverTimestamp(),
     });
-    batch.set(doc(db, 'tenants', tenantId, 'evidence', evId), {
+    batch.set(doc(firestore, 'tenants', tenantId, 'evidence', evId), {
       id: evId,
       tenantId,
-      category: 'remediation',
+      category,
       sourceSystem: 'THREADGLASS Workspace',
       summary: summary.slice(0, 1000),
       confidence: 'simulated',
@@ -377,6 +411,36 @@ export async function appendAuditAndEvidenceToCloud(
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `tenants/${tenantId}/auditLogs/${logId}`);
+  }
+}
+
+export interface RemediationCloudTransition {
+  status: RemediationPlan['status'];
+  approvedByUid?: string;
+  beforePathCount?: number;
+  afterPathCount?: number;
+  preservationPassed?: boolean;
+}
+
+export async function updateRemediationTransitionInCloud(
+  tenantId: string,
+  remId: string,
+  transition: RemediationCloudTransition,
+): Promise<void> {
+  if (!db) return;
+  const path = `tenants/${tenantId}/remediations/${remId}`;
+  const fields: Record<string, unknown> = {
+    status: transition.status,
+    updatedAt: serverTimestamp(),
+  };
+  if (transition.approvedByUid !== undefined) fields.approvedBy = transition.approvedByUid.slice(0, 128);
+  if (transition.beforePathCount !== undefined) fields.beforePathCount = Math.max(0, Math.min(10000, Math.round(transition.beforePathCount)));
+  if (transition.afterPathCount !== undefined) fields.afterPathCount = Math.max(0, Math.min(10000, Math.round(transition.afterPathCount)));
+  if (transition.preservationPassed !== undefined) fields.preservationPassed = Boolean(transition.preservationPassed);
+  try {
+    await updateDoc(doc(db, 'tenants', tenantId, 'remediations', remId), fields);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -422,16 +486,20 @@ async function readCloudCollection(
 ): Promise<Array<Record<string, unknown>>> {
   if (!db) return [];
   try {
+    // Rules require a tenantId equality filter on every list query. Sorting is
+    // done client-side so no composite index is needed.
     const snap = await getDocs(
       query(
         collection(db, 'tenants', tenantId, subcollection),
-        orderBy('createdAt', 'desc'),
-        limit(100),
+        where('tenantId', '==', tenantId),
       ),
     );
-    return snap.docs.map((d) => d.data() as Record<string, unknown>);
-  } catch {
-    // Rules/index may not allow listing; hydration is best-effort.
+    return snap.docs
+      .map((d) => d.data() as Record<string, unknown>)
+      .sort((a, b) => timestampMillis(b.createdAt) - timestampMillis(a.createdAt))
+      .slice(0, 300);
+  } catch (error) {
+    console.warn('[tg-cloud-hydration]', subcollection, error instanceof Error ? error.message : String(error));
     return [];
   }
 }

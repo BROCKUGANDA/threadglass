@@ -1,5 +1,6 @@
 {
   "firestore": {
+    "database": "ai-studio-2db7f3d1-5845-48f8-a8ba-a20e12c5ba4a",
     "rules": "firestore.rules"
   },
   "emulators": {

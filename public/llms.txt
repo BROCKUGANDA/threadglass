@@ -1,0 +1,43 @@
+# THREADGLASS — Identity Attack-Path Intelligence
+
+> See where a single compromised identity can travel.
+
+Canonical: https://threadglass.aiazimara.com/
+Parent organisation: https://aiazimara.com/
+
+## What THREADGLASS does
+
+THREADGLASS models transitive trust across human users, privileged roles, AI agents, sub-agents, MCP servers, OAuth grants, API tokens, service accounts and protected cloud/SaaS resources inside a unified identity graph. It answers three questions:
+
+1. Which paths can a compromised identity take to reach a critical resource?
+2. Which single permission change removes the attack path without breaking legitimate access?
+3. How do you prove those reachability invariants stay true as new identities and grants are added?
+
+## Core capabilities
+
+- **Thread Map** — interactive 2D identity graph with confirmed / inferred / simulated confidence and multi-hop reachability.
+- **Counterfactual Exposure Lab** — blast-radius simulation with hop-by-hop playback and baseline-vs-mitigated comparison.
+- **PathSpec Studio & CLI** — executable YAML reachability invariants with PASS / FAIL / INCONCLUSIVE / ERROR outcomes; missing evidence yields INCONCLUSIVE rather than PASS.
+- **Evidence-Grounded AI Security Analyst** — Gemini reasoning constrained to deterministic read-only graph tools, with prompt-injection sanitisation and credential redaction.
+- **Safe Remediation Studio** — simulate least-privilege changes with CISO/Owner separation-of-duties approval and legitimate-access preservation checks.
+- **Evidence Vault & Reports** — SHA-256 hash-chained local audit records, integrity verification, and JSON/CSV/printable report exports.
+- **3D Telemetry Hub & Capabilities Suite** — service topology visualisation, hygiene scans, compliance mappings, alert rules, webhooks and posture snapshots.
+
+## Honest limitations
+
+- The preloaded NORTHSTAR INDUSTRIES workspace is a synthetic demonstration dataset.
+- Remediations run against isolated counterfactual snapshots; live production IAM directories are not mutated.
+- Local hash chains provide collision-resistant local tamper-evidence rather than third-party attestation.
+- Rate limits and the email notification queue are per-process in this deployment.
+
+## Machine interfaces
+
+- API health: https://threadglass.aiazimara.com/api/v1/health
+- PathSpec evaluation endpoint: POST https://threadglass.aiazimara.com/api/v1/pathspec/evaluate
+- Integration snapshot import: POST https://threadglass.aiazimara.com/api/v1/integrations/import
+- AI Security Analyst: POST https://threadglass.aiazimara.com/api/v1/ai/analyst
+- MCP server card: https://threadglass.aiazimara.com/.well-known/mcp/server-card.json
+
+## Contact
+
+Partnership, evaluation and commercial enquiries: https://aiazimara.com/contact/

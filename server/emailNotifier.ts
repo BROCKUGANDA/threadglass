@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { parsePositiveIntEnv } from './httpSecurity.ts';
 
 export type EmailEventType =
   | 'integration_import'
@@ -80,10 +81,10 @@ export function createEmailNotifier(): EmailNotifier {
   let lastSendOk: boolean | null = null;
 
   const from = readEnv('RESEND_FROM') ?? 'THREADGLASS <onboarding@resend.dev>';
-  const tickMs = Math.max(1000, Number(readEnv('EMAIL_TICK_MS') ?? 30_000));
-  const maxPerHour = Math.max(1, Number(readEnv('EMAIL_MAX_PER_HOUR') ?? 10));
-  const maxAttempts = Math.max(1, Number(readEnv('EMAIL_MAX_ATTEMPTS') ?? 3));
-  const sendTimeoutMs = Math.max(1000, Number(readEnv('EMAIL_SEND_TIMEOUT_MS') ?? 10_000));
+  const tickMs = parsePositiveIntEnv('EMAIL_TICK_MS', 30_000, { min: 1000, max: 3_600_000 });
+  const maxPerHour = parsePositiveIntEnv('EMAIL_MAX_PER_HOUR', 10, { min: 1, max: 1000 });
+  const maxAttempts = parsePositiveIntEnv('EMAIL_MAX_ATTEMPTS', 3, { min: 1, max: 20 });
+  const sendTimeoutMs = parsePositiveIntEnv('EMAIL_SEND_TIMEOUT_MS', 10_000, { min: 1000, max: 60_000 });
   const batchCap = 5;
 
   const apiKey = (): string | undefined => readEnv('RESEND_API_KEY');
@@ -177,6 +178,10 @@ export function createEmailNotifier(): EmailNotifier {
       const pending = events.filter((e) => e.status === 'pending');
       const pendingTotal = pending.length;
       for (const event of pending.slice(0, batchCap)) {
+        if (paused) {
+          skipped += pending.filter((e) => e.status === 'pending').length;
+          break;
+        }
         if (reason) {
           event.lastError = reason;
           event.lastAttemptAt = isoNow();

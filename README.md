@@ -66,3 +66,12 @@ Exit codes: `0` (all pass), `1` (rule failure or inconclusive evidence), `2` (va
 - Local hash chains (`tg-*`, SHA-256 over canonical record payloads) provide collision-resistant local tamper-evidence rather than third-party cryptographic attestation. Webhook payloads use HMAC-SHA256 when a shared secret is provided.
 - Rate limiting is in-process and suits a single instance; use a shared store when horizontally scaling.
 - See `docs/hardening_audit.md` for the full audit summary, fixes, and residual items.
+
+## Production deployment checklist
+
+- Build the client first: `npm run build` (production refuses to start without `dist/index.html`).
+- Run with `NODE_ENV=production`, a valid `APP_URL` (e.g. `https://threadglass.aiazimara.com`) and `TRUST_PROXY=1` behind Cloud Run / a reverse proxy.
+- Leave `THREADGLASS_ALLOW_ANONYMOUS_DEMO` unset or `0` for public production sign-in enforcement.
+- Deploy Firestore rules to the named database: `firebase deploy --only firestore:rules` (configured in `firebase.json`).
+- Set `GEMINI_API_KEY` to enable the AI Security Analyst; configure `RESEND_API_KEY` + `EMAIL_TO` for security notifications.
+- Verify `/api/v1/health`, `/robots.txt`, `/sitemap.xml`, `/llms.txt` and `/og-image.png` after deploy.

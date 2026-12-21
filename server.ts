@@ -17,6 +17,8 @@ import {
   FixedWindowRateLimiter,
   isAllowedRequestOrigin,
   isStateChangingMethod,
+  parseBooleanFlag,
+  parsePositiveIntEnv,
   rateLimitHeaders,
 } from './server/httpSecurity.ts';
 import {
@@ -30,6 +32,7 @@ import {
   parseAndValidatePathSpecYaml,
 } from './src/engine/pathspec.ts';
 import {
+  redactDeepStrings,
   redactSensitiveTokens,
   sanitizeUntrustedMetadata,
 } from './src/engine/security.ts';
@@ -41,7 +44,7 @@ import {
 import type { GraphEdge, GraphNode, PathSpecRule } from './src/engine/types.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = Number(process.env.PORT || 3000);
+const PORT = parsePositiveIntEnv('PORT', 3000, { min: 1, max: 65535 });
 const AI_MODEL = process.env.THREADGLASS_AI_MODEL || 'gemini-helium';
 
 // Initialize Firebase Admin solely for stateless ID token verification (requires zero IAM)
@@ -57,16 +60,15 @@ const adminApp = isValidProject
 
 // Anonymous access is convenient for the local synthetic demo, but production
 // defaults to authenticated access unless explicitly opted in.
+const anonymousDemoFlag = parseBooleanFlag(process.env.THREADGLASS_ALLOW_ANONYMOUS_DEMO);
 const ALLOW_ANONYMOUS_DEMO =
-  process.env.THREADGLASS_ALLOW_ANONYMOUS_DEMO === '1' ||
-  (process.env.THREADGLASS_ALLOW_ANONYMOUS_DEMO !== '0' &&
-    process.env.NODE_ENV !== 'production');
+  anonymousDemoFlag ?? process.env.NODE_ENV !== 'production';
 
-async function isActiveTenantMember(
+async function tenantMembershipStatus(
   uid: string | null,
   tenantId: string,
-): Promise<boolean> {
-  if (!uid || !adminApp) return false;
+): Promise<'active' | 'inactive' | 'error'> {
+  if (!uid || !adminApp) return 'inactive';
   try {
     const db = firebaseConfig.firestoreDatabaseId
       ? getFirestore(adminApp, firebaseConfig.firestoreDatabaseId)
@@ -77,13 +79,13 @@ async function isActiveTenantMember(
       .collection('members')
       .doc(uid)
       .get();
-    return snap.exists && snap.data()?.status === 'active';
+    return snap.exists && snap.data()?.status === 'active' ? 'active' : 'inactive';
   } catch (err) {
     console.error(
       '[tg-membership-check-error]',
       err instanceof Error ? err.message : String(err),
     );
-    return false;
+    return 'error';
   }
 }
 
@@ -98,7 +100,7 @@ function getGeminiClient(): GoogleGenAI | null {
 
 // Per-process sliding-window limits. Keys are scope-prefixed; authenticated
 // routes additionally key by Firebase uid to prevent cross-user DoS.
-const API_GENERAL_PER_MIN = Number(process.env.API_RATE_LIMIT_PER_MIN || 240);
+const API_GENERAL_PER_MIN = parsePositiveIntEnv('API_RATE_LIMIT_PER_MIN', 240, { min: 1, max: 10_000 });
 const apiRateLimiter = new FixedWindowRateLimiter(API_GENERAL_PER_MIN, 60_000, 10_000);
 const pathspecRateLimiter = new FixedWindowRateLimiter(30, 60_000, 5_000);
 const importRateLimiter = new FixedWindowRateLimiter(20, 60_000, 5_000);
@@ -173,6 +175,7 @@ async function resolveCaller(req: Request): Promise<{
   privilege: PrivilegeLevel | null;
   platformAdmin: boolean;
   tokenError?: string;
+  authUnavailable?: boolean;
 }> {
   const authHeader = req.headers.authorization;
   if (!authHeader?.startsWith('Bearer ')) {
@@ -186,7 +189,7 @@ async function resolveCaller(req: Request): Promise<{
     };
   }
   const token = authHeader.slice('Bearer '.length).trim();
-  if (!token || !adminApp) {
+  if (!token) {
     return {
       authenticated: false,
       uid: null,
@@ -194,6 +197,17 @@ async function resolveCaller(req: Request): Promise<{
       emailVerified: false,
       privilege: null,
       platformAdmin: false,
+    };
+  }
+  if (!adminApp) {
+    return {
+      authenticated: false,
+      uid: null,
+      email: null,
+      emailVerified: false,
+      privilege: null,
+      platformAdmin: false,
+      authUnavailable: true,
     };
   }
   try {
@@ -221,7 +235,7 @@ async function resolveCaller(req: Request): Promise<{
 }
 
 interface AuthGateResult {
-  status: 401 | 403;
+  status: 401 | 403 | 503;
   body: Record<string, unknown>;
 }
 
@@ -231,14 +245,31 @@ async function authGate(
 ): Promise<AuthGateResult | null> {
   const caller = await resolveCaller(req);
   const headerMissing = !req.headers.authorization?.startsWith('Bearer ');
-  if (headerMissing || !caller.authenticated) {
+  if (headerMissing) {
     return {
       status: 401,
       body: {
-        error: headerMissing
-          ? 'Authentication required. Provide a valid Firebase ID token as a Bearer credential.'
-          : 'Invalid authentication token.',
-        code: headerMissing ? 'auth_required' : 'auth_invalid',
+        error: 'Authentication required. Provide a valid Firebase ID token as a Bearer credential.',
+        code: 'auth_required',
+      },
+    };
+  }
+  if (!adminApp) {
+    return {
+      status: 503,
+      body: {
+        error: 'Authentication service is not configured on this server.',
+        code: 'auth_unavailable',
+        retryable: true,
+      },
+    };
+  }
+  if (!caller.authenticated) {
+    return {
+      status: 401,
+      body: {
+        error: 'Invalid authentication token.',
+        code: 'auth_invalid',
       },
     };
   }
@@ -291,9 +322,8 @@ function asyncHandler(fn: RouteHandler): RouteHandler {
 }
 
 function friendlyErrorStatus(err: { status?: unknown; statusCode?: unknown; type?: unknown }): number {
-  if (typeof err.status === 'number') return err.status;
-  if (typeof err.statusCode === 'number') return err.statusCode;
-  return 500;
+  const candidate = typeof err.status === 'number' ? err.status : typeof err.statusCode === 'number' ? err.statusCode : 500;
+  return Number.isFinite(candidate) && candidate >= 400 && candidate <= 599 ? candidate : 500;
 }
 
 function errorBoundary(
@@ -325,7 +355,13 @@ function errorBoundary(
   } else if (status === 429) {
     message = 'Rate limit exceeded. Please retry later.';
   }
-  console.error(`[tg-error] corr=${corr} status=${status} path=${req.path}`, err);
+  const safeLogMessage = truncateServerText(
+    redactSensitiveTokens(err instanceof Error ? err.message : String(err)).redactedText,
+    300,
+  );
+  console.error(
+    `[tg-error] corr=${corr} status=${status} path=${req.path} name=${err.name ?? 'Error'} message=${safeLogMessage}`,
+  );
   const statusCode =
     status === 400 ? 'bad_request'
     : status === 401 ? 'unauthorized'
@@ -333,10 +369,11 @@ function errorBoundary(
     : status === 404 ? 'not_found'
     : status === 413 ? 'payload_too_large'
     : status === 429 ? 'rate_limited'
+    : status === 503 ? 'service_unavailable'
     : 'internal_error';
   res.status(status).json({
     error: message,
-    code: (err as { code?: string }).code ?? statusCode,
+    code: statusCode,
     correlationId: corr,
   });
 }
@@ -344,8 +381,8 @@ function errorBoundary(
 const AnalystRequestSchema = z.object({
   tenantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
   query: z.string().min(2).max(1500),
-  focusNodeId: z.string().max(128).optional(),
-  mitigatedEdgeIds: z.array(z.string().max(128)).max(50).optional().default([]),
+  focusNodeId: z.string().max(128).regex(/^[a-zA-Z0-9_-]+$/).optional(),
+  mitigatedEdgeIds: z.array(z.string().max(128).regex(/^[a-zA-Z0-9_-]+$/)).max(50).optional().default([]),
   customRules: z.array(z.any()).max(20).optional(),
 });
 
@@ -500,9 +537,8 @@ async function startServer() {
     next();
   });
 
-  app.use(express.json({ limit: '512kb' }));
-
-  // API CSRF/origin guard + broad per-IP rate limit (credential-less routes).
+  // API CSRF/origin guard + broad per-IP rate limit run BEFORE body parsing so
+  // malformed or oversized JSON cannot bypass the guards through an error path.
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     if (
       isStateChangingMethod(req.method) &&
@@ -530,23 +566,14 @@ async function startServer() {
     return next();
   });
 
+  app.use(express.json({ limit: '512kb' }));
+
   app.get('/api/v1/health', (_req: Request, res: Response) => {
-    const hasGemini = Boolean(getGeminiClient());
-    const notifierState = emailNotifier.status();
+    // Public liveness probe: keep deployment/configuration details out of it.
     res.json({
       status: 'ok',
       service: 'threadglass-api',
       version: process.env.npm_package_version || '1.0.0',
-      environment: process.env.NODE_ENV || 'development',
-      uptimeSeconds: Math.round(process.uptime()),
-      aiConfigured: hasGemini,
-      aiModel: AI_MODEL,
-      checks: {
-        api: 'ok',
-        firebaseAdmin: adminApp ? 'configured' : 'unconfigured',
-        ai: hasGemini ? 'configured' : 'unconfigured',
-        emailNotifier: notifierState.configured ? 'configured' : 'unconfigured',
-      },
       timestamp: new Date().toISOString(),
     });
   });
@@ -679,10 +706,23 @@ async function startServer() {
         });
       }
       const importCaller = await resolveCaller(req);
+      if (importCaller.authUnavailable) {
+        return res.status(503).json({
+          error: 'Authentication service is not configured on this server.',
+          code: 'auth_unavailable',
+          retryable: true,
+        });
+      }
       if (req.headers.authorization && !importCaller.authenticated) {
         return res.status(401).json({
           error: 'Invalid authentication token.',
           code: 'auth_invalid',
+        });
+      }
+      if (importCaller.authenticated && !importCaller.emailVerified) {
+        return res.status(403).json({
+          error: 'Verified email address is required for this operation.',
+          code: 'email_unverified',
         });
       }
 
@@ -722,6 +762,13 @@ async function startServer() {
       const maxBundleRank = Math.max(0, ...bundleRanks);
       if (maxBundleRank >= PRIVILEGE_RANK.admin) {
         const gate = await authGate(req, 'admin');
+        if (gate) {
+          return res.status(gate.status).json(gate.body);
+        }
+      } else if (maxBundleRank >= PRIVILEGE_RANK.elevated) {
+        // Elevated identities require a verified signed-in operator; anonymous
+        // demo calls may only project standard / read-only identities.
+        const gate = await authGate(req, 'authenticated');
         if (gate) {
           return res.status(gate.status).json(gate.body);
         }
@@ -771,13 +818,15 @@ async function startServer() {
       isDirect: true,
     }));
 
-    try {
-      emailNotifier.enqueue(
-        'integration_import',
-        `Integration snapshot "${sanitizeUntrustedMetadata(parsed.data.sourceName, 80)}" projected ${importedNodes.length} identities and ${importedEdges.length} edges (admin-privileged identities: ${adminCount}, elevated: ${elevatedCount}).`,
-      );
-    } catch {
-      // Email notification is best-effort and must never fail the import itself.
+    if (importCaller.authenticated) {
+      try {
+        emailNotifier.enqueue(
+          'integration_import',
+          `Integration snapshot "${sanitizeUntrustedMetadata(parsed.data.sourceName, 80)}" projected ${importedNodes.length} identities and ${importedEdges.length} edges (admin-privileged identities: ${adminCount}, elevated: ${elevatedCount}).`,
+        );
+      } catch {
+        // Email notification is best-effort and must never fail the import itself.
+      }
     }
     return res.json({
       status: 'projected',
@@ -804,8 +853,21 @@ async function startServer() {
     }
 
     const caller = await resolveCaller(req);
+    if (caller.authUnavailable) {
+      return res.status(503).json({
+        error: 'Authentication service is not configured on this server.',
+        code: 'auth_unavailable',
+        retryable: true,
+      });
+    }
     if (req.headers.authorization && !caller.authenticated) {
-      return res.status(401).json({ error: 'Authentication token rejected.' });
+      return res.status(401).json({ error: 'Authentication token rejected.', code: 'auth_invalid' });
+    }
+    if (caller.authenticated && !caller.emailVerified) {
+      return res.status(403).json({
+        error: 'Verified email address is required for this operation.',
+        code: 'email_unverified',
+      });
     }
     if (caller.authenticated && caller.uid) {
       if (
@@ -844,9 +906,17 @@ async function startServer() {
       });
     }
     if (caller.authenticated && caller.uid && !isDemoTenant) {
-      const syntheticLocalTenant =
-        tenantId.startsWith('local-') || tenantId.startsWith('wiz-');
-      if (!syntheticLocalTenant && !(await isActiveTenantMember(caller.uid, tenantId))) {
+      // Authorization always comes from Firestore membership, never from a
+      // client-chosen identifier prefix.
+      const membership = await tenantMembershipStatus(caller.uid, tenantId);
+      if (membership === 'error') {
+        return res.status(503).json({
+          error: 'Unable to verify tenant membership. Please retry shortly.',
+          code: 'membership_unavailable',
+          retryable: true,
+        });
+      }
+      if (membership !== 'active') {
         return res.status(403).json({
           error: 'You are not an active member of the requested tenant workspace.',
           code: 'tenant_membership_required',
@@ -1166,37 +1236,38 @@ Analyst question: ${safeQuery}`;
           finalText = turnStructured.output_text ?? '';
         }
 
-        const { redactedText } = redactSensitiveTokens(finalText);
-        const parsedOutput = JSON.parse(redactedText || '{}');
+        // Parse the raw JSON first, then recursively redact every decoded
+        // string so escaped secrets (e.g. \u0041KIA...) cannot slip through.
+        const parsedOutput = JSON.parse(finalText || '{}');
         if (!parsedOutput || typeof parsedOutput.summary !== 'string' || !parsedOutput.summary.trim()) {
           throw new Error('Model returned an incomplete structured analysis.');
         }
+        const analysis = redactDeepStrings({
+          summary: parsedOutput.summary,
+          confirmedEvidence: Array.isArray(parsedOutput.confirmedEvidence)
+            ? parsedOutput.confirmedEvidence
+            : [],
+          inferredLinks: Array.isArray(parsedOutput.inferredLinks)
+            ? parsedOutput.inferredLinks
+            : [],
+          hypotheses: Array.isArray(parsedOutput.hypotheses)
+            ? parsedOutput.hypotheses
+            : [],
+          missingInformation: Array.isArray(parsedOutput.missingInformation)
+            ? parsedOutput.missingInformation
+            : [],
+          recommendedActions: Array.isArray(parsedOutput.recommendedActions)
+            ? parsedOutput.recommendedActions
+            : [],
+          ...(typeof parsedOutput.draftPathSpecYaml === 'string'
+            ? { draftPathSpecYaml: parsedOutput.draftPathSpecYaml }
+            : {}),
+        });
         return res.json({
           model: modelName,
           tenantId,
           grounded: true,
-          analysis: {
-            summary: parsedOutput.summary,
-            confirmedEvidence: Array.isArray(parsedOutput.confirmedEvidence)
-              ? parsedOutput.confirmedEvidence
-              : [],
-            inferredLinks: Array.isArray(parsedOutput.inferredLinks)
-              ? parsedOutput.inferredLinks
-              : [],
-            hypotheses: Array.isArray(parsedOutput.hypotheses)
-              ? parsedOutput.hypotheses
-              : [],
-            missingInformation: Array.isArray(parsedOutput.missingInformation)
-              ? parsedOutput.missingInformation
-              : [],
-            recommendedActions: Array.isArray(parsedOutput.recommendedActions)
-              ? parsedOutput.recommendedActions
-              : [],
-            draftPathSpecYaml:
-              typeof parsedOutput.draftPathSpecYaml === 'string'
-                ? parsedOutput.draftPathSpecYaml
-                : undefined,
-          },
+          analysis,
         });
       } catch (err) {
         lastError = err instanceof Error ? err.message : String(err);
@@ -1209,17 +1280,21 @@ Analyst question: ${safeQuery}`;
       }
     }
 
+    const safeLastError = truncateServerText(
+      redactSensitiveTokens(lastError).redactedText,
+      300,
+    );
     try {
       emailNotifier.enqueue(
         'ai_analyst_failure',
-        `AI Security Analyst request for tenant "${tenantId}" failed after fallbacks: ${truncateServerText(lastError, 300)}`,
+        `AI Security Analyst request for tenant "${tenantId}" failed after fallbacks: ${safeLastError}`,
       );
     } catch {
       // best-effort notification hook
     }
     const corrId = String(res.getHeader('X-Correlation-Id') ?? 'tg-none');
     console.error(
-      `[tg-ai-failure] corr=${corrId} tenant=${tenantId} error=${truncateServerText(lastError, 300)}`,
+      `[tg-ai-failure] corr=${corrId} tenant=${tenantId} error=${safeLastError}`,
     );
     return res.status(502).json({
       error: 'AI Security Analyst request failed. Please retry shortly.',

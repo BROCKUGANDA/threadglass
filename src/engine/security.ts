@@ -34,7 +34,10 @@ const ZERO_WIDTH_CHARS = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g;
 
 export function sanitizeUntrustedMetadata(input: string, maxLength = 320): string {
   if (!input) return '';
+  // NFKC folds full-width / compatibility homoglyphs (e.g. ｉｇｎｏｒｅ) back
+  // to ASCII before directive matching so they cannot slip past the filters.
   let clean = String(input)
+    .normalize('NFKC')
     .replace(/[\u0000-\u001F\u007F-\u009F]/g, ' ')
     .replace(ZERO_WIDTH_CHARS, '')
     .replace(/[\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/g, ' ')
@@ -70,6 +73,24 @@ export function redactSensitiveTokens(text: string): {
     }
   }
   return { redactedText: result, wasRedacted };
+}
+
+/** Recursively redact credential-like strings in parsed JSON output. */
+export function redactDeepStrings<T>(value: T): T {
+  if (typeof value === 'string') {
+    return redactSensitiveTokens(value).redactedText as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactDeepStrings(item)) as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = redactDeepStrings(entry);
+    }
+    return out as T;
+  }
+  return value;
 }
 
 export function computeTamperEvidentHash(payload: string, prevHash = 'GENESIS'): string {

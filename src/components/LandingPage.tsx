@@ -75,14 +75,20 @@ export const LandingPage: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-[#0B1012] text-[#E9E7DF] tg-contour-bg">
+      <a
+        href="#top"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:px-3 focus:py-2 focus:rounded-md focus:bg-[#E99A65] focus:text-[#0B1012] focus:text-xs focus:font-semibold"
+      >
+        Skip to content
+      </a>
       {/* 3-Zone Top Bar Contract */}
-      <header className="sticky top-0 z-40 border-b border-[#293638] bg-[#0B1012]/95">
-        <div className="max-w-7xl mx-auto px-5 h-16 flex items-center justify-between gap-6">
-          <a href="#top" className="shrink-0">
+      <header className="sticky top-0 z-40 border-b border-[#293638] bg-[#0B1012]/95 backdrop-blur">
+        <div className="max-w-7xl mx-auto px-4 sm:px-5 h-16 flex items-center justify-between gap-3 sm:gap-6">
+          <a href="#top" className="shrink-0 min-w-0">
             <ThreadglassLogo size="md" animated />
           </a>
 
-          <nav className="hidden md:flex items-center gap-7 text-sm text-[#A3B1AC]">
+          <nav aria-label="Primary" className="hidden md:flex items-center gap-7 text-sm text-[#A3B1AC]">
             <a href="#capabilities" className="hover:text-[#E9E7DF] transition-colors whitespace-nowrap">
               Capabilities
             </a>
@@ -97,13 +103,13 @@ export const LandingPage: React.FC = () => {
             </a>
           </nav>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
             {!user && (
               <button
                 type="button"
                 onClick={handleSignInClick}
                 disabled={signingIn}
-                className="inline-flex px-3 py-2 rounded-md border border-[#293638] text-xs font-medium text-[#E9E7DF] hover:border-[#86C7CF]/60 hover:bg-[#11191B] disabled:opacity-40 transition-colors whitespace-nowrap"
+                className="hidden sm:inline-flex px-3 py-2 rounded-md border border-[#293638] text-xs font-medium text-[#E9E7DF] hover:border-[#86C7CF]/60 hover:bg-[#11191B] disabled:opacity-40 transition-colors whitespace-nowrap"
               >
                 Sign in
               </button>
@@ -111,13 +117,36 @@ export const LandingPage: React.FC = () => {
             <button
               type="button"
               onClick={() => enterWorkspace('overview')}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-[#E99A65] text-[#0B1012] text-xs font-semibold hover:bg-[#e58a4d] transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 rounded-md bg-[#E99A65] text-[#0B1012] text-xs font-semibold hover:bg-[#e58a4d] transition-colors whitespace-nowrap"
             >
-              <span>Open Workspace</span>
+              <span className="hidden sm:inline">Open Workspace</span>
+              <span className="sm:hidden">Workspace</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
+        {/* Mobile section navigation */}
+        <nav
+          aria-label="Sections"
+          className="md:hidden border-t border-[#293638]/70 overflow-x-auto"
+        >
+          <div className="max-w-7xl mx-auto px-4 py-2 flex items-center gap-4 text-xs text-[#A3B1AC] whitespace-nowrap">
+            <a href="#capabilities" className="py-1 hover:text-[#E9E7DF]">Capabilities</a>
+            <a href="#pathspec-proof" className="py-1 hover:text-[#E9E7DF]">PathSpec</a>
+            <a href="#architecture" className="py-1 hover:text-[#E9E7DF]">Architecture</a>
+            <a href="#plans" className="py-1 hover:text-[#E9E7DF]">Plans</a>
+            {!user && (
+              <button
+                type="button"
+                onClick={handleSignInClick}
+                disabled={signingIn}
+                className="py-1 text-[#E99A65] disabled:opacity-40"
+              >
+                Sign in
+              </button>
+            )}
+          </div>
+        </nav>
       </header>
 
       <main id="top">
@@ -518,18 +547,69 @@ verification:
               </div>
             ))}
           </div>
+
+          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 rounded-xl border border-[#293638] bg-[#11191B] p-5">
+            <div className="space-y-1">
+              <h3 className="text-base font-display font-semibold text-[#E9E7DF]">
+                Evaluate THREADGLASS on your own identity graph.
+              </h3>
+              <p className="text-xs text-[#A3B1AC] leading-relaxed">
+                Start in the synthetic NORTHSTAR workspace, then provision a workspace and project a
+                read-only identity snapshot through the JSON import adapter.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => enterWorkspace('overview')}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-md bg-[#E99A65] text-[#0B1012] text-xs font-semibold hover:bg-[#e58a4d] transition-colors"
+              >
+                <span>Open Workspace</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+              <a
+                href="https://aiazimara.com/contact/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-md border border-[#293638] text-xs font-medium text-[#E9E7DF] hover:border-[#86C7CF]/60 hover:bg-[#182326] transition-colors"
+              >
+                <span>Talk to the team</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </a>
+            </div>
+          </div>
         </section>
       </main>
 
       <footer className="border-t border-[#293638] py-8 px-5">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-xs text-[#A3B1AC]">
-          <div className="flex items-center gap-3">
-            <ThreadglassLogo size="sm" variant="monochrome" />
-            <span>·</span>
-            <span>Identity Attack-Path Intelligence & PathSpec Assurance</span>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <ThreadglassLogo size="sm" />
+            <span aria-hidden="true" className="text-[#293638]">·</span>
+            <span>Identity Attack-Path Intelligence &amp; PathSpec Assurance</span>
           </div>
-          <div>
-            Synthetic demonstration environment (NORTHSTAR INDUSTRIES) · No live production credentials modified
+          <div className="flex flex-col sm:items-end gap-1">
+            <div>
+              Synthetic demonstration environment (NORTHSTAR INDUSTRIES) · No live production credentials modified
+            </div>
+            <div className="flex items-center gap-3">
+              <a
+                href="https://aiazimara.com/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="hover:text-[#E9E7DF] transition-colors"
+              >
+                AI AZIMARA
+              </a>
+              <a
+                href="https://aiazimara.com/contact/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="hover:text-[#E9E7DF] transition-colors"
+              >
+                Contact
+              </a>
+            </div>
           </div>
         </div>
       </footer>

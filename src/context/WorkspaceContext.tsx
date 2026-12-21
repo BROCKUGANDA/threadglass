@@ -76,8 +76,14 @@ import {
   savePathSpecRuleToCloud,
   saveRemediationToCloud,
   saveSimulationToCloud,
+  updateRemediationTransitionInCloud,
   updateTenantSettingsInCloud,
 } from '../firebase/workspaceSync';
+
+const isCloudTenantId = (tenantId: string): boolean =>
+  tenantId !== NORTHSTAR_WORKSPACE.id &&
+  !tenantId.startsWith('local-') &&
+  !tenantId.startsWith('wiz-');
 import { computeBlastRadius } from '../engine/graph';
 import {
   buildPathSpecYamlFromTemplate,
@@ -826,19 +832,18 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         const cloud = await loadTenantCloudWorkspace(tenantId);
         if (activeTenantIdRef.current !== tenantId) return;
         const live = liveStateRef.current;
-        const existingRuleIds = new Set(live.rules.map((r) => r.id));
-        const newRules = cloud.rules.filter((r) => !existingRuleIds.has(r.id));
-        const existingSimIds = new Set(live.scenarios.map((s) => s.id));
-        const newSims = cloud.simulations.filter((s) => !existingSimIds.has(s.id));
-        const existingRemIds = new Set(live.remediations.map((r) => r.id));
-        const newRems = cloud.remediations.filter((r) => !existingRemIds.has(r.id));
-        if (newRules.length === 0 && newSims.length === 0 && newRems.length === 0) {
+        // Cloud records supersede same-id local/seed records so edits saved by
+        // this user or a teammate are restored instead of shadowed by seeds.
+        const cloudRuleIds = new Set(cloud.rules.map((r) => r.id));
+        const cloudSimIds = new Set(cloud.simulations.map((s) => s.id));
+        const cloudRemIds = new Set(cloud.remediations.map((r) => r.id));
+        if (cloud.rules.length === 0 && cloud.simulations.length === 0 && cloud.remediations.length === 0) {
           return;
         }
-        if (newRules.length > 0) {
+        if (cloud.rules.length > 0) {
           const nextLatest = { ...live.latestResults };
           const newRuns: PathSpecExecutionResult[] = [];
-          for (const rule of newRules) {
+          for (const rule of cloud.rules) {
             if (!rule.enabled) continue;
             const res = evaluatePathSpecRule(rule, live.nodes, live.edges, {
               mitigatedEdgeIds: live.mitigatedEdgeIds,
@@ -846,17 +851,27 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
             nextLatest[rule.id] = res;
             newRuns.push(res);
           }
-          setRules([...live.rules, ...newRules]);
+          setRules([...cloud.rules, ...live.rules.filter((r) => !cloudRuleIds.has(r.id))]);
           setLatestResults(nextLatest);
           if (newRuns.length > 0) {
             setExecutionHistory((prev) => [...newRuns, ...prev].slice(0, 60));
           }
         }
-        if (newSims.length > 0) setScenarios((prev) => [...prev, ...newSims]);
-        if (newRems.length > 0) setRemediations((prev) => [...prev, ...newRems]);
+        if (cloud.simulations.length > 0) {
+          setScenarios((prev) => [
+            ...cloud.simulations,
+            ...prev.filter((s) => !cloudSimIds.has(s.id)),
+          ]);
+        }
+        if (cloud.remediations.length > 0) {
+          setRemediations((prev) => [
+            ...cloud.remediations,
+            ...prev.filter((r) => !cloudRemIds.has(r.id)),
+          ]);
+        }
         showToast(
           'info',
-          `Hydrated ${newRules.length} rule(s), ${newSims.length} scenario(s), ${newRems.length} remediation record(s) from Firestore.`,
+          `Hydrated ${cloud.rules.length} rule(s), ${cloud.simulations.length} scenario(s), ${cloud.remediations.length} remediation record(s) from Firestore.`,
         );
       } catch (err) {
         console.warn('Cloud workspace hydration skipped:', err);
@@ -971,7 +986,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         return [rec, ...prev].slice(0, 300);
       });
 
-      if (user && activeTenant.id !== NORTHSTAR_WORKSPACE.id) {
+      if (user && isCloudTenantId(activeTenant.id)) {
         appendAuditAndEvidenceToCloud(
           activeTenant.id,
           user.uid,
@@ -980,6 +995,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
           targetType,
           targetId,
           details,
+          category,
         ).catch(console.error);
       }
     },
@@ -1067,7 +1083,23 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     signOutBusyRef.current = true;
     try {
       await signOutUser();
-      setTenants([NORTHSTAR_WORKSPACE]);
+      // Purge cached cloud tenant slices on sign-out (shared-device safety) but
+      // keep locally created workspaces so they remain reachable offline.
+      setTenants((prev) => {
+        for (const tenant of prev) {
+          if (isCloudTenantId(tenant.id)) {
+            try {
+              storage?.removeItem(tenantKey(STORAGE_KEYS.tenantSlice, tenant.id));
+            } catch {
+              // ignore storage restrictions
+            }
+          }
+        }
+        const retained = prev.filter((tenant) => !isCloudTenantId(tenant.id));
+        return retained.some((tenant) => tenant.id === NORTHSTAR_WORKSPACE.id)
+          ? retained
+          : [NORTHSTAR_WORKSPACE, ...retained];
+      });
       setActiveTenantId(NORTHSTAR_WORKSPACE.id);
       applyTenantSlice(readSliceForTenant(NORTHSTAR_WORKSPACE.id));
       showToast('info', 'Signed out. Active view uses NORTHSTAR synthetic demo.');
@@ -1192,7 +1224,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         prev.map((t) => (t.id === activeTenant.id ? { ...t, ...updates } : t)),
       );
       try {
-        if (user && activeTenant.id !== NORTHSTAR_WORKSPACE.id) {
+        if (user && isCloudTenantId(activeTenant.id)) {
           await updateTenantSettingsInCloud(activeTenant.id, updates);
         }
       } catch (err) {
@@ -1411,7 +1443,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       setExecutionHistory((prev) => [evalRes, ...prev].slice(0, 60));
 
       try {
-        if (user && activeTenant.id !== NORTHSTAR_WORKSPACE.id) {
+        if (user && isCloudTenantId(activeTenant.id)) {
           await savePathSpecRuleToCloud(
             activeTenant.id,
             user.uid,
@@ -1475,7 +1507,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         mitigatedEdgeIds: created.mitigatedEdgeIds,
       });
       try {
-        if (user && activeTenant.id !== NORTHSTAR_WORKSPACE.id) {
+        if (user && isCloudTenantId(activeTenant.id)) {
           await saveSimulationToCloud(
             activeTenant.id,
             user.uid,
@@ -1554,7 +1586,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       setRemediations((prev) => [draft, ...prev]);
       setSelectedRemediationId(id);
       try {
-        if (user && activeTenant.id !== NORTHSTAR_WORKSPACE.id) {
+        if (user && isCloudTenantId(activeTenant.id)) {
           await saveRemediationToCloud(activeTenant.id, user.uid, draft);
         }
       } catch (err) {
@@ -1635,6 +1667,20 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         updatedAt: new Date().toISOString(),
       };
 
+      try {
+        if (user && isCloudTenantId(activeTenant.id)) {
+          await updateRemediationTransitionInCloud(activeTenant.id, remId, {
+            status: updated.status,
+            beforePathCount: updated.beforePathCount,
+            afterPathCount: updated.afterPathCount,
+            preservationPassed: verification.allPreserved,
+          });
+        }
+      } catch (err) {
+        const msg = friendlyErrorMessage(err, 'Remediation simulation could not be saved to the cloud.');
+        showToast('error', msg);
+        return { ok: false, message: msg };
+      }
       setRemediations((prev) =>
         prev.map((r) => (r.id === remId ? updated : r)),
       );
@@ -1663,6 +1709,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       showToast,
       hasPermission,
       activeOperator.role,
+      user,
+      activeTenant.id,
     ],
   );
 
@@ -1671,10 +1719,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       const rem = remediations.find((r) => r.id === remId);
       if (!rem) return { ok: false, message: 'Remediation plan not found.' };
 
+      const effectiveProposer =
+        user && rem.proposedBy === user.uid ? activeOperator.id : rem.proposedBy;
       const check = canApproveRemediation(
         activeOperator.id,
         activeOperator.role,
-        rem.proposedBy,
+        effectiveProposer,
       );
       if (!check.allowed) {
         showToast('error', check.reason || 'Approval blocked.');
@@ -1687,6 +1737,18 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         approvedBy: activeOperator.name,
         updatedAt: new Date().toISOString(),
       };
+      try {
+        if (user && isCloudTenantId(activeTenant.id)) {
+          await updateRemediationTransitionInCloud(activeTenant.id, remId, {
+            status: 'approved',
+            approvedByUid: user.uid,
+          });
+        }
+      } catch (err) {
+        const msg = friendlyErrorMessage(err, 'Approval could not be saved to the cloud.');
+        showToast('error', msg);
+        return { ok: false, message: msg };
+      }
       setRemediations((prev) =>
         prev.map((r) => (r.id === remId ? updated : r)),
       );
@@ -1699,7 +1761,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       showToast('success', `Approved "${rem.title}". Ready to apply in simulation.`);
       return { ok: true, message: 'Approved.' };
     },
-    [remediations, activeOperator, appendLocalAuditAndEvidence, showToast],
+    [remediations, activeOperator, appendLocalAuditAndEvidence, showToast, user, activeTenant.id],
   );
 
   const applyRemediationSim = useCallback(
@@ -1720,7 +1782,6 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       const nextMitigated = Array.from(
         new Set([...mitigatedEdgeIds, rem.targetEdgeId]),
       );
-      setMitigatedEdgeIds(nextMitigated);
       const runResults = reEvaluateAllWithMitigations(rules, nextMitigated);
 
       const targetRule =
@@ -1740,6 +1801,18 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         targetAfter?.outcome === 'PASS' &&
         preservationPassed;
 
+      try {
+        if (user && isCloudTenantId(activeTenant.id)) {
+          await updateRemediationTransitionInCloud(activeTenant.id, remId, {
+            status: verified ? 'verified' : 'applied_sim',
+          });
+        }
+      } catch (err) {
+        const msg = friendlyErrorMessage(err, 'Remediation apply could not be saved to the cloud.');
+        showToast('error', msg);
+        return { ok: false, message: msg };
+      }
+      setMitigatedEdgeIds(nextMitigated);
       setRemediations((prev) =>
         prev.map((r) =>
           r.id === remId
@@ -1772,6 +1845,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       showToast,
       hasPermission,
       activeOperator.role,
+      user,
+      activeTenant.id,
     ],
   );
 
@@ -1784,6 +1859,17 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       }
       const rem = remediations.find((r) => r.id === remId);
       if (!rem) return { ok: false, message: 'Remediation plan not found.' };
+      try {
+        if (user && isCloudTenantId(activeTenant.id)) {
+          await updateRemediationTransitionInCloud(activeTenant.id, remId, {
+            status: 'rolled_back',
+          });
+        }
+      } catch (err) {
+        const msg = friendlyErrorMessage(err, 'Rollback could not be saved to the cloud.');
+        showToast('error', msg);
+        return { ok: false, message: msg };
+      }
       const nextMitigated = mitigatedEdgeIds.filter(
         (id) => id !== rem.targetEdgeId,
       );
@@ -1814,6 +1900,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       showToast,
       hasPermission,
       activeOperator.role,
+      user,
+      activeTenant.id,
     ],
   );
 
@@ -2020,7 +2108,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
               : t,
           ),
         );
-        if (user && activeTenant.id !== NORTHSTAR_WORKSPACE.id) {
+        if (user && isCloudTenantId(activeTenant.id)) {
           try {
             await updateTenantSettingsInCloud(activeTenant.id, {
               name: config.organizationName.trim(),

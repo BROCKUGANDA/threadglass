@@ -22,6 +22,7 @@ import {
   updateDoc,
   serverTimestamp,
   writeBatch,
+  runTransaction,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -130,4 +131,5 @@ export {
   updateDoc,
   serverTimestamp,
   writeBatch,
+  runTransaction,
 };

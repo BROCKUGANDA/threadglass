@@ -6,6 +6,8 @@ import {
   collectStartupWarnings,
   isAllowedRequestOrigin,
   isStateChangingMethod,
+  parseBooleanFlag,
+  parsePositiveIntEnv,
   rateLimitHeaders,
 } from './httpSecurity';
 
@@ -41,6 +43,32 @@ test('origin guard allows same-host and APP_URL but blocks cross-site and null o
     true,
   );
   assert.equal(isAllowedRequestOrigin('not a url', 'localhost:3000'), false);
+  // APP_URL is authoritative: scheme matters and a spoofed Host cannot pass.
+  assert.equal(
+    isAllowedRequestOrigin('http://app.threadglass.io', 'app.threadglass.io', 'https://app.threadglass.io'),
+    false,
+  );
+  assert.equal(
+    isAllowedRequestOrigin('https://evil.example', 'evil.example', 'https://app.threadglass.io'),
+    false,
+  );
+  // Without APP_URL, plain HTTP on a non-loopback host is rejected.
+  assert.equal(isAllowedRequestOrigin('http://app.example.com', 'app.example.com'), false);
+  assert.equal(isAllowedRequestOrigin('https://app.example.com', 'app.example.com'), true);
+});
+
+test('parsePositiveIntEnv and parseBooleanFlag reject malformed values safely', () => {
+  assert.equal(parsePositiveIntEnv('X', 240, { env: { X: '60' } }), 60);
+  assert.equal(parsePositiveIntEnv('X', 240, { env: { X: 'abc' } }), 240);
+  assert.equal(parsePositiveIntEnv('X', 240, { env: { X: '0' } }), 240);
+  assert.equal(parsePositiveIntEnv('X', 240, { env: { X: '12.5' } }), 240);
+  assert.equal(parsePositiveIntEnv('X', 240, { env: {} }), 240);
+  assert.equal(parseBooleanFlag('true'), true);
+  assert.equal(parseBooleanFlag('1'), true);
+  assert.equal(parseBooleanFlag('FALSE'), false);
+  assert.equal(parseBooleanFlag('0'), false);
+  assert.equal(parseBooleanFlag('maybe'), undefined);
+  assert.equal(parseBooleanFlag(undefined), undefined);
 });
 
 test('FixedWindowRateLimiter enforces limits, exposes retry-after, and resets on window rollover', () => {
@@ -72,7 +100,15 @@ test('FixedWindowRateLimiter enforces limits, exposes retry-after, and resets on
 test('FixedWindowRateLimiter bounds key cardinality under key-flood pressure', () => {
   const limiter = new FixedWindowRateLimiter(5, 60_000, 10);
   for (let i = 0; i < 50; i++) limiter.check(`key-${i}`, 1000);
-  assert.ok(limiter.size <= 10);
+  // maxKeys live buckets plus the single shared overflow bucket.
+  assert.ok(limiter.size <= 11);
+  // A flood of new keys must not evict or reset an existing live bucket.
+  const protectedLimiter = new FixedWindowRateLimiter(2, 60_000, 3);
+  assert.equal(protectedLimiter.check('legit', 1000).allowed, true);
+  assert.equal(protectedLimiter.check('legit', 1001).allowed, true);
+  for (let i = 0; i < 30; i++) protectedLimiter.check(`flood-${i}`, 1002);
+  assert.equal(protectedLimiter.check('legit', 1003).allowed, false);
+  assert.ok(protectedLimiter.size <= 4);
 });
 
 test('startup warnings flag missing configuration without leaking secrets', () => {
@@ -83,6 +119,7 @@ test('startup warnings flag missing configuration without leaking secrets', () =
 
   const prodWarnings = collectStartupWarnings({
     NODE_ENV: 'production',
+    APP_URL: 'https://threadglass.example.com',
     GEMINI_API_KEY: 'configured',
     TRUST_PROXY: '1',
     RESEND_API_KEY: 're_123',
@@ -91,4 +128,16 @@ test('startup warnings flag missing configuration without leaking secrets', () =
   assert.equal(prodWarnings.length, 0);
   const partial = collectStartupWarnings({ NODE_ENV: 'production', GEMINI_API_KEY: 'x', TRUST_PROXY: '1', RESEND_API_KEY: 'only' });
   assert.ok(partial.some((w) => w.includes('partially configured')));
+  // Production without APP_URL or with malformed numeric config must warn.
+  const missingAppUrl = collectStartupWarnings({ NODE_ENV: 'production', GEMINI_API_KEY: 'x', TRUST_PROXY: '1' });
+  assert.ok(missingAppUrl.some((w) => w.includes('APP_URL')));
+  const badNumeric = collectStartupWarnings({
+    NODE_ENV: 'development',
+    GEMINI_API_KEY: 'x',
+    TRUST_PROXY: '1',
+    API_RATE_LIMIT_PER_MIN: 'abc',
+    THREADGLASS_ALLOW_ANONYMOUS_DEMO: 'maybe',
+  });
+  assert.ok(badNumeric.some((w) => w.includes('API_RATE_LIMIT_PER_MIN')));
+  assert.ok(badNumeric.some((w) => w.includes('THREADGLASS_ALLOW_ANONYMOUS_DEMO')));
 });

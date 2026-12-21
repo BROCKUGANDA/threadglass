@@ -16,6 +16,12 @@
 }
 
 @layer base {
+  /* CSS grid items default to min-width:auto, letting long unbreakable content
+     push a single-column mobile layout wider than the viewport. */
+  .grid > * {
+    min-width: 0;
+  }
+
   body {
     font-family: 'Manrope', -apple-system, BlinkMacSystemFont, sans-serif;
     background-color: var(--tg-deep-ink);

@@ -1,0 +1,15 @@
+{
+  "name": "THREADGLASS — Identity Attack-Path Intelligence",
+  "short_name": "THREADGLASS",
+  "description": "Map transitive identity trust, simulate compromise blast radius, and prove least-privilege fixes with executable PathSpec tests.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#0B1012",
+  "background_color": "#0B1012",
+  "lang": "en",
+  "icons": [
+    { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

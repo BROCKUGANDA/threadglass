@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { NORTHSTAR_WORKSPACE } from '../engine/seed';
 
 interface AnalystOutput {
   summary: string;
@@ -125,6 +126,16 @@ export const AiAnalystPanel: React.FC = () => {
     try {
       const token = user ? await user.getIdToken() : null;
       if (!mountedRef.current) return;
+      // The server analyst is grounded on the synthetic demonstration graph.
+      // Client-only workspaces (local-* / wiz-*) are not Firestore tenants, so
+      // query them under the explicitly allowed demo tenant instead of asking
+      // the server to trust an arbitrary tenant-id prefix.
+      const isClientOnlyTenant =
+        activeTenant.id.startsWith('local-') || activeTenant.id.startsWith('wiz-');
+      const analystTenantId =
+        activeTenant.id === NORTHSTAR_WORKSPACE.id || isClientOnlyTenant
+          ? 'northstar-demo'
+          : activeTenant.id;
       const resp = await fetch('/api/v1/ai/analyst', {
         signal: controller.signal,
         method: 'POST',
@@ -133,7 +144,7 @@ export const AiAnalystPanel: React.FC = () => {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
-          tenantId: activeTenant.id,
+          tenantId: analystTenantId,
           query: finalQuery,
           focusNodeId: analystFocusNodeId ?? undefined,
           mitigatedEdgeIds,

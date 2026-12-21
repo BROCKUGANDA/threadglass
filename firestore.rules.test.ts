@@ -36,3 +36,24 @@ test('Firestore rules enforce append-only evidence and auditLogs', () => {
   assert.match(rules, /match \/evidence\/\{evId\}[\s\S]*allow update, delete: if false;/);
   assert.match(rules, /match \/auditLogs\/\{logId\}[\s\S]*allow update, delete: if false;/);
 });
+
+test('Firestore rules block CISO owner creation and owner revocation', () => {
+  assert.match(rules, /incoming\(\)\.role != 'owner' \|\| tenantRole\(tenantId\) == 'owner'/);
+  assert.match(rules, /existing\(\)\.role != 'owner' \|\| isAdmin\(\) \|\| request\.auth\.uid == existing\(\)\.uid/);
+  assert.ok(
+    !/isTenantEditor\(tenantId\)[\s\S]{0,200}integration_admin/.test(rules),
+    'integration_admin must not be granted editor writes',
+  );
+});
+
+test('Firestore rules allow remediation apply/verify/rollback transitions', () => {
+  assert.match(rules, /existing\(\)\.status == 'approved'[\s\S]*incoming\(\)\.status in \['applied_sim', 'verified'\]/);
+  assert.match(rules, /existing\(\)\.status in \['applied_sim', 'verified'\] &&[\s\S]*incoming\(\)\.status == 'rolled_back'/);
+});
+
+test('Cloud sync queries filter by tenantId and persist remediation transitions', async () => {
+  const sync = fs.readFileSync('src/firebase/workspaceSync.ts', 'utf8');
+  assert.match(sync, /where\('tenantId', '==', tenantId\)/);
+  assert.match(sync, /updateRemediationTransitionInCloud/);
+  assert.match(sync, /runTransaction|writeBatch/);
+});

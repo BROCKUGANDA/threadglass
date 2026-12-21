@@ -79,16 +79,57 @@ export function isAllowedRequestOrigin(
     return false;
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-  if (host && parsed.host.toLowerCase() === host.toLowerCase()) return true;
+
+  // When APP_URL is configured it is the authoritative origin allowlist:
+  // compare scheme + host + port, never fall back to the attacker-supplied
+  // Host header.
   if (appUrl) {
     try {
       const allowed = new URL(appUrl);
-      if (allowed.host.toLowerCase() === parsed.host.toLowerCase()) return true;
+      if (allowed.protocol !== 'https:' && allowed.protocol !== 'http:') return false;
+      return parsed.origin.toLowerCase() === allowed.origin.toLowerCase();
     } catch {
-      // ignore malformed APP_URL
+      return false;
     }
   }
-  return false;
+
+  if (!host) return false;
+  const expectedHost = host.trim().toLowerCase();
+  if (parsed.host.toLowerCase() !== expectedHost) return false;
+  if (parsed.protocol === 'https:') return true;
+  // Plain HTTP same-host requests are only trusted for local development.
+  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(expectedHost);
+}
+
+/**
+ * Parse a positive integer environment variable. Invalid, empty, out-of-range
+ * or non-integer values fall back to the caller's safe default.
+ */
+export function parsePositiveIntEnv(
+  name: string,
+  fallback: number,
+  options: { min?: number; max?: number; env?: Record<string, string | undefined> } = {},
+): number {
+  const env = options.env ?? process.env;
+  const raw = env[name];
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const parsed = Number(raw);
+  const min = options.min ?? 1;
+  const max = options.max ?? Number.MAX_SAFE_INTEGER;
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < min || parsed > max) {
+    return fallback;
+  }
+  return parsed;
+}
+
+/** Strict-ish boolean flag parser: 1/true/yes/on and 0/false/no/off. */
+export function parseBooleanFlag(value: string | undefined): boolean | undefined {
+  if (value === undefined) return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
+  if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
+  return undefined;
 }
 
 export interface RateLimitDecision {
@@ -112,16 +153,21 @@ export class FixedWindowRateLimiter {
   ) {}
 
   check(key: string, now: number = Date.now()): RateLimitDecision {
-    if (this.buckets.size > this.maxKeys) this.prune(now);
-    let bucket = this.buckets.get(key);
+    // Reap expired windows before enforcing the key cap, then never evict a
+    // live bucket. Once the map is full of live keys, new keys share a single
+    // overflow bucket so a key flood cannot reset legitimate users' budgets.
+    if (this.buckets.size >= this.maxKeys) this.prune(now);
+    let effectiveKey = key;
+    let bucket = this.buckets.get(effectiveKey);
     if (!bucket || now >= bucket.resetAt) {
-      if (this.buckets.size >= this.maxKeys && !this.buckets.has(key)) {
-        // Evict the oldest insertion (Map preserves insertion order) to bound memory.
-        const oldest = this.buckets.keys().next().value as string | undefined;
-        if (oldest !== undefined) this.buckets.delete(oldest);
+      if (this.buckets.size >= this.maxKeys && !this.buckets.has(effectiveKey)) {
+        effectiveKey = '__overflow__';
+        bucket = this.buckets.get(effectiveKey);
       }
-      bucket = { count: 0, resetAt: now + this.windowMs };
-      this.buckets.set(key, bucket);
+      if (!bucket || now >= bucket.resetAt) {
+        bucket = { count: 0, resetAt: now + this.windowMs };
+        this.buckets.set(effectiveKey, bucket);
+      }
     }
     if (bucket.count >= this.limit) {
       return {
@@ -193,10 +239,52 @@ export function collectStartupWarnings(
       'Email notifications are partially configured: set both RESEND_API_KEY and EMAIL_TO.',
     );
   }
+  const anonymousFlag = env.THREADGLASS_ALLOW_ANONYMOUS_DEMO;
+  if (anonymousFlag && parseBooleanFlag(anonymousFlag) === undefined) {
+    warnings.push(
+      'THREADGLASS_ALLOW_ANONYMOUS_DEMO has an unrecognized value; use 1/true or 0/false.',
+    );
+  }
+  const numericSpecs: Array<[string, number, number, number]> = [
+    ['PORT', 3000, 1, 65535],
+    ['API_RATE_LIMIT_PER_MIN', 240, 1, 10000],
+    ['EMAIL_TICK_MS', 30000, 1000, 3600000],
+    ['EMAIL_MAX_PER_HOUR', 10, 1, 1000],
+    ['EMAIL_MAX_ATTEMPTS', 3, 1, 20],
+    ['EMAIL_SEND_TIMEOUT_MS', 10000, 1000, 60000],
+  ];
+  for (const [name, fallback, min, max] of numericSpecs) {
+    const raw = env[name];
+    if (raw === undefined || raw.trim() === '') continue;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < min || parsed > max) {
+      warnings.push(
+        `${name} is invalid; falling back to ${fallback} (valid range ${min}-${max}).`,
+      );
+    }
+  }
   if (env.NODE_ENV !== 'production') {
     warnings.push(
       'NODE_ENV is not "production": Vite dev middleware will serve the SPA and strict CSP/HSTS headers are disabled.',
     );
+  } else {
+    const appUrl = env.APP_URL;
+    let appUrlValid = false;
+    if (appUrl) {
+      try {
+        const parsed = new URL(appUrl);
+        appUrlValid =
+          (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+          Boolean(parsed.hostname);
+      } catch {
+        appUrlValid = false;
+      }
+    }
+    if (!appUrlValid) {
+      warnings.push(
+        'APP_URL is not set to a valid absolute URL: API origin checks fall back to the request Host header.',
+      );
+    }
   }
   if (env.TRUST_PROXY !== '1' && env.TRUST_PROXY !== 'true') {
     warnings.push(
