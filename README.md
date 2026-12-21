@@ -89,16 +89,17 @@ THREADGLASS enforces plan entitlements server-side (Foundation / Professional / 
 
 - `GET /api/v1/billing/plans` — public catalog with monthly/annual quotes.
 - `GET /api/v1/billing/summary?tenantId=...` — effective plan, entitlements, usage evaluation, payment method, invoices and billing events.
-- `POST /api/v1/billing/checkout` — start Stripe Checkout (14-day trial) or change an active subscription.
-- `POST /api/v1/billing/portal` — Stripe Customer Portal for payment methods, invoices and cancellation.
-- `POST /api/v1/billing/subscription/change|cancel|resume` — plan changes, period-end or immediate cancellation, and resume.
+- `POST /api/v1/billing/checkout` — initialize Paystack Checkout (card, bank transfer, USSD, mobile money, bank) in USD/NGN/GHS/KES/ZAR, with prorated plan-change charges and renewal transactions.
+- `POST /api/v1/billing/verify` — verify a Paystack transaction on callback and activate/renew the workspace idempotently.
+- `POST /api/v1/billing/trial` — start a one-time 14-day Professional/Enterprise trial (expires back to Foundation).
+- `POST /api/v1/billing/subscription/change|cancel|resume` — plan changes, period-end or immediate cancellation, and renewal resume.
 - `POST /api/v1/billing/usage` — client usage metering with warning/exceeded event transitions.
-- `POST /api/v1/billing/webhook` — HMAC-verified Stripe webhook with event idempotency (`stripeEvents`) handling checkout, subscription, invoice, payment method, refund and dispute events.
+- `POST /api/v1/billing/webhook` — HMAC-SHA512-verified Paystack webhook with event idempotency (`paystackEvents`) handling `charge.success`, `charge.failed`, `subscription.create/not_renew/enable/disable`, `invoice.create/update/payment_failed`, refunds and disputes.
 - `POST /api/v1/tenants/:tenantId/plan` — platform-admin plan override (comp/manual provisioning).
 
-Stripe keys are optional: without `STRIPE_SECRET_KEY` the platform still enforces entitlements and admin-provisioned plans while checkout/portal answer `503 billing_not_configured`. Configure `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` and optionally `STRIPE_PRICE_*`; point the Stripe webhook to `https://<host>/api/v1/billing/webhook` for checkout/subscription/invoice/payment_method/customer/charge/refund/dispute events.
+Paystack keys are optional: without `PAYSTACK_SECRET_KEY` the platform still enforces entitlements, trials and admin-provisioned plans while checkout answers `503 billing_not_configured`. Configure `PAYSTACK_SECRET_KEY`, `PAYSTACK_PUBLIC_KEY`, `PAYSTACK_WEBHOOK_SECRET`; point the Paystack webhook to `https://<host>/api/v1/billing/webhook` for all transaction/subscription/invoice/refund/dispute events.
 
-Firestore stores billing state in server-only collections: `tenants/{id}/billing/state`, `tenants/{id}/billing/usage`, `tenants/{id}/invoices`, `tenants/{id}/billingEvents`, plus top-level `billingCustomers`, `billingSubscriptions`, `stripeEvents` (clients have no direct access; all reads flow through the authenticated API).
+Firestore stores billing state in server-only collections: `tenants/{id}/billing/state`, `tenants/{id}/billing/usage`, `tenants/{id}/invoices`, `tenants/{id}/billingEvents`, plus top-level `billingTransactions`, `billingCustomers`, `billingSubscriptions`, `billingInvoices`, `paystackEvents` (clients have no direct access; all reads flow through the authenticated API).
 
 ## Runtime credentials
 

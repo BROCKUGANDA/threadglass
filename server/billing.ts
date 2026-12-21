@@ -8,425 +8,208 @@ import {
   type BillingEventType,
   type BillingInterval,
   type BillingStatus,
-  type NormalizedInvoice,
-  type NormalizedSubscription,
+  type NormalizedPaystackInvoice,
+  type NormalizedPaystackTransaction,
   type PaymentMethodSummary,
+  type PaystackCurrency,
   type TenantBillingState,
-  summarizeBillingEventData,
   getPlanPrice,
-  mapStripeSubscriptionStatus,
+  mapPaystackSubscriptionStatus,
+  normalizeBillingInterval,
   normalizePaymentMethod,
-  normalizeStripeInvoice,
-  normalizeStripeSubscription,
+  normalizePaystackCurrency,
+  normalizePaystackInvoice,
+  normalizePaystackTransaction,
+  summarizeBillingEventData,
 } from '../src/engine/billing.ts';
 import type { TenantPlan } from '../src/engine/plans.ts';
 
-const STRIPE_API_BASE = 'https://api.stripe.com/v1';
-const STRIPE_API_TIMEOUT_MS = 15_000;
-const SIGNATURE_TOLERANCE_SECONDS = 300;
+const PAYSTACK_API_BASE = 'https://api.paystack.co';
+const PAYSTACK_API_TIMEOUT_MS = 15_000;
 
-export interface StripeRuntimeConfig {
+export interface PaystackRuntimeConfig {
   secretKey: string | null;
+  publicKey: string | null;
   webhookSecret: string | null;
   appUrl: string;
+  mode: 'live' | 'test' | 'unconfigured';
 }
 
-export function readStripeConfig(env: NodeJS.ProcessEnv = process.env): StripeRuntimeConfig {
+export function readPaystackConfig(env: NodeJS.ProcessEnv = process.env): PaystackRuntimeConfig {
+  const secretKey = env.PAYSTACK_SECRET_KEY?.trim() || null;
+  const publicKey = env.PAYSTACK_PUBLIC_KEY?.trim() || null;
+  const webhookSecret = env.PAYSTACK_WEBHOOK_SECRET?.trim() || secretKey;
   const appUrl = (env.APP_URL || 'https://threadglass.aiazimara.com').replace(/\/+$/, '');
-  return {
-    secretKey: env.STRIPE_SECRET_KEY?.trim() || null,
-    webhookSecret: env.STRIPE_WEBHOOK_SECRET?.trim() || null,
-    appUrl,
-  };
+  let mode: PaystackRuntimeConfig['mode'] = 'unconfigured';
+  if (secretKey && secretKey.length >= 10) mode = secretKey.startsWith('sk_live_') ? 'live' : 'test';
+  return { secretKey, publicKey, webhookSecret, appUrl, mode };
 }
 
-export function isStripeConfigured(config: StripeRuntimeConfig): boolean {
-  return Boolean(config.secretKey);
+export function isPaystackConfigured(config: PaystackRuntimeConfig): boolean {
+  return Boolean(config.secretKey && config.secretKey.length >= 10);
 }
 
-export class StripeApiError extends Error {
+export class PaystackApiError extends Error {
   status: number;
   code: string;
-  type: string;
 
-  constructor(status: number, code: string, message: string, type = 'stripe_error') {
+  constructor(status: number, code: string, message: string) {
     super(message);
-    this.name = 'StripeApiError';
+    this.name = 'PaystackApiError';
     this.status = status;
     this.code = code;
-    this.type = type;
   }
 }
 
-export function encodeStripeParams(input: Record<string, unknown>): URLSearchParams {
-  const params = new URLSearchParams();
-  const appendValue = (key: string, value: unknown): void => {
-    if (value === undefined || value === null) return;
-    if (Array.isArray(value)) {
-      value.forEach((entry, index) => appendValue(`${key}[${index}]`, entry));
-      return;
-    }
-    if (typeof value === 'object') {
-      for (const [childKey, childValue] of Object.entries(value as Record<string, unknown>)) {
-        appendValue(`${key}[${childKey}]`, childValue);
-      }
-      return;
-    }
-    if (typeof value === 'boolean') {
-      params.append(key, value ? 'true' : 'false');
-      return;
-    }
-    params.append(key, String(value));
-  };
-  for (const [key, value] of Object.entries(input)) {
-    appendValue(key, value);
-  }
-  return params;
-}
-
-export async function stripeRequest<T>(
-  config: StripeRuntimeConfig,
-  method: 'GET' | 'POST' | 'DELETE',
+export async function paystackRequest<T>(
+  config: PaystackRuntimeConfig,
+  method: 'GET' | 'POST',
   path: string,
-  params?: Record<string, unknown>,
-  options: { idempotencyKey?: string } = {},
+  body?: Record<string, unknown>,
 ): Promise<T> {
-  if (!config.secretKey) {
-    throw new StripeApiError(503, 'billing_not_configured', 'Stripe billing is not configured.');
+  if (!isPaystackConfigured(config) || !config.secretKey) {
+    throw new PaystackApiError(503, 'billing_not_configured', 'Paystack billing is not configured.');
   }
-  const encoded = params ? encodeStripeParams(params).toString() : '';
-  const url =
-    method === 'GET' && encoded
-      ? `${STRIPE_API_BASE}${path}${path.includes('?') ? '&' : '?'}${encoded}`
-      : `${STRIPE_API_BASE}${path}`;
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${config.secretKey}`,
-    'Content-Type': 'application/x-www-form-urlencoded',
-    'Stripe-Version': '2024-06-20',
-  };
-  if (options.idempotencyKey) headers['Idempotency-Key'] = options.idempotencyKey;
   let response: Response;
   try {
-    response = await fetch(url, {
+    response = await fetch(`${PAYSTACK_API_BASE}${path}`, {
       method,
-      headers,
-      body: method === 'POST' ? encoded : undefined,
-      signal: AbortSignal.timeout(STRIPE_API_TIMEOUT_MS),
+      headers: {
+        Authorization: `Bearer ${config.secretKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
+      signal: AbortSignal.timeout(PAYSTACK_API_TIMEOUT_MS),
     });
   } catch (error) {
-    throw new StripeApiError(
+    throw new PaystackApiError(
       503,
-      'stripe_unreachable',
-      error instanceof Error ? `Stripe request failed: ${error.message}` : 'Stripe request failed.',
+      'paystack_unreachable',
+      error instanceof Error ? `Paystack request failed: ${error.message}` : 'Paystack request failed.',
     );
   }
-  const text = await response.text().catch(() => '');
-  let body: Record<string, unknown> = {};
-  try {
-    body = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-  } catch {
-    body = {};
-  }
-  if (!response.ok) {
-    const errorObj =
-      body.error && typeof body.error === 'object'
-        ? (body.error as Record<string, unknown>)
-        : {};
-    throw new StripeApiError(
-      response.status,
-      typeof errorObj.code === 'string' ? errorObj.code : `stripe_http_${response.status}`,
-      typeof errorObj.message === 'string' ? errorObj.message : `Stripe API responded ${response.status}.`,
-      typeof errorObj.type === 'string' ? errorObj.type : 'stripe_error',
+  const json = (await response.json().catch(() => ({}))) as {
+    status?: boolean;
+    message?: string;
+    data?: unknown;
+  };
+  if (!response.ok || json.status === false) {
+    throw new PaystackApiError(
+      response.status >= 400 && response.status < 500 ? response.status : 502,
+      `paystack_http_${response.status}`,
+      json.message || `Paystack API responded ${response.status}.`,
     );
   }
-  return body as T;
+  return json as T;
 }
 
-export function verifyStripeSignature(
-  payload: string | Buffer,
-  signatureHeader: string | undefined,
-  webhookSecret: string,
-  toleranceSeconds = SIGNATURE_TOLERANCE_SECONDS,
-  nowSeconds = Math.floor(Date.now() / 1000),
-): boolean {
-  if (!signatureHeader || !webhookSecret) return false;
-  const parts = signatureHeader.split(',').map((part) => part.trim());
-  let timestamp: number | null = null;
-  const signatures: string[] = [];
-  for (const part of parts) {
-    const [key, value] = part.split('=');
-    if (key === 't' && value) timestamp = Number(value);
-    if (key === 'v1' && value) signatures.push(value);
-  }
-  if (!timestamp || !Number.isFinite(timestamp) || signatures.length === 0) return false;
-  if (Math.abs(nowSeconds - timestamp) > toleranceSeconds) return false;
-  const body = typeof payload === 'string' ? payload : payload.toString('utf8');
-  const expected = createHmac('sha256', webhookSecret)
-    .update(`${timestamp}.${body}`)
-    .digest('hex');
-  const expectedBuf = Buffer.from(expected, 'utf8');
-  return signatures.some((candidate) => {
-    const candidateBuf = Buffer.from(candidate, 'utf8');
-    return candidateBuf.length === expectedBuf.length && timingSafeEqual(candidateBuf, expectedBuf);
+export interface PaystackInitResult {
+  authorizationUrl: string;
+  accessCode: string;
+  reference: string;
+}
+
+export async function initializePaystackTransaction(
+  config: PaystackRuntimeConfig,
+  params: {
+    email: string;
+    amountMinor: number;
+    currency: PaystackCurrency;
+    reference: string;
+    callbackUrl: string;
+    channels?: string[];
+    metadata: Record<string, unknown>;
+  },
+): Promise<PaystackInitResult> {
+  const result = await paystackRequest<{
+    data?: { authorization_url?: string; access_code?: string; reference?: string };
+  }>(config, 'POST', '/transaction/initialize', {
+    email: params.email,
+    amount: Math.round(params.amountMinor),
+    currency: params.currency,
+    reference: params.reference,
+    callback_url: params.callbackUrl,
+    channels: params.channels ?? ['card', 'bank_transfer', 'ussd', 'mobile_money', 'bank'],
+    metadata: params.metadata,
   });
+  const data = result.data;
+  if (!data?.authorization_url) {
+    throw new PaystackApiError(502, 'paystack_initialize_invalid', 'Paystack did not return an authorization URL.');
+  }
+  return {
+    authorizationUrl: data.authorization_url,
+    accessCode: data.access_code || '',
+    reference: data.reference || params.reference,
+  };
 }
 
-export interface StripeEventEnvelope {
+export async function verifyPaystackTransaction(
+  config: PaystackRuntimeConfig,
+  reference: string,
+): Promise<NormalizedPaystackTransaction> {
+  const result = await paystackRequest<{ data?: Record<string, unknown> }>(
+    config,
+    'GET',
+    `/transaction/verify/${encodeURIComponent(reference)}`,
+  );
+  if (!result.data) {
+    throw new PaystackApiError(502, 'paystack_verify_invalid', 'Paystack did not return transaction details.');
+  }
+  return normalizePaystackTransaction(result.data);
+}
+
+export function verifyPaystackWebhookSignature(
+  rawBody: Buffer | string,
+  signatureHeader: string | undefined,
+  secret: string | undefined,
+): boolean {
+  if (!secret || !signatureHeader) return false;
+  const raw = typeof rawBody === 'string' ? Buffer.from(rawBody, 'utf8') : rawBody;
+  const computed = createHmac('sha512', secret).update(raw).digest('hex');
+  const provided = signatureHeader.trim().toLowerCase();
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(computed.toLowerCase(), 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export interface PaystackEventEnvelope {
   id: string;
-  type: string;
-  created?: number;
-  data: { object: Record<string, unknown> };
+  event: string;
+  data: Record<string, unknown>;
+  rawHash: string;
 }
 
-export function parseStripeEvent(
+export function parsePaystackWebhook(
   rawBody: Buffer | string,
   signatureHeader: string | undefined,
   webhookSecret: string | null,
-  nowSeconds = Math.floor(Date.now() / 1000),
-): StripeEventEnvelope {
+): PaystackEventEnvelope {
   if (!webhookSecret) {
-    throw new StripeApiError(503, 'billing_webhook_unconfigured', 'Stripe webhook secret is not configured.');
+    throw new PaystackApiError(503, 'billing_webhook_unconfigured', 'Paystack webhook secret is not configured.');
   }
-  if (!verifyStripeSignature(rawBody, signatureHeader, webhookSecret, SIGNATURE_TOLERANCE_SECONDS, nowSeconds)) {
-    throw new StripeApiError(400, 'invalid_webhook_signature', 'Stripe webhook signature verification failed.');
+  const raw = typeof rawBody === 'string' ? Buffer.from(rawBody, 'utf8') : rawBody;
+  if (!verifyPaystackWebhookSignature(raw, signatureHeader, webhookSecret)) {
+    throw new PaystackApiError(400, 'invalid_webhook_signature', 'Paystack webhook signature verification failed.');
   }
-  const body = typeof rawBody === 'string' ? rawBody : rawBody.toString('utf8');
-  let parsed: unknown;
+  const rawHash = createHash('sha256').update(raw).digest('hex');
+  let parsed: { event?: unknown; data?: unknown };
   try {
-    parsed = JSON.parse(body);
+    parsed = JSON.parse(raw.toString('utf8')) as { event?: unknown; data?: unknown };
   } catch {
-    throw new StripeApiError(400, 'invalid_webhook_payload', 'Stripe webhook payload is not valid JSON.');
+    throw new PaystackApiError(400, 'invalid_webhook_payload', 'Paystack webhook payload is not valid JSON.');
   }
-  const envelope = parsed as Partial<StripeEventEnvelope>;
-  if (
-    !envelope ||
-    typeof envelope.id !== 'string' ||
-    typeof envelope.type !== 'string' ||
-    !envelope.data ||
-    typeof envelope.data.object !== 'object' ||
-    envelope.data.object === null
-  ) {
-    throw new StripeApiError(400, 'invalid_webhook_event', 'Stripe webhook event shape is invalid.');
+  if (typeof parsed.event !== 'string' || !parsed.data || typeof parsed.data !== 'object') {
+    throw new PaystackApiError(400, 'invalid_webhook_event', 'Paystack webhook event shape is invalid.');
   }
-  return envelope as StripeEventEnvelope;
-}
-
-// --- Stripe catalog helpers -------------------------------------------------
-
-const stripePriceCache = new Map<string, string>();
-
-export async function ensureStripePrice(
-  config: StripeRuntimeConfig,
-  plan: TenantPlan,
-  interval: BillingInterval,
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<string> {
-  const price = getPlanPrice(plan, interval);
-  if (!price) {
-    throw new StripeApiError(422, 'plan_not_billable', 'This plan does not have a paid price.');
-  }
-  const envPrice = env[price.envKey]?.trim();
-  if (envPrice) return envPrice;
-  if (stripePriceCache.has(price.lookupKey)) return stripePriceCache.get(price.lookupKey)!;
-  const existing = await stripeRequest<{ data?: Array<{ id?: string }> }>(
-    config,
-    'GET',
-    '/prices',
-    { active: true, limit: 1, 'lookup_keys[]': price.lookupKey },
-  ).catch(() => ({ data: [] }));
-  const found = existing.data?.[0]?.id;
-  if (found) {
-    stripePriceCache.set(price.lookupKey, found);
-    return found;
-  }
-  const definition = BILLING_CATALOG[plan];
-  const product = await stripeRequest<{ id: string }>(
-    config,
-    'POST',
-    '/products',
-    {
-      name: `THREADGLASS ${definition.name}`,
-      description: definition.description,
-      metadata: { threadglass_plan: plan },
-    },
-    { idempotencyKey: `threadglass-product-${plan}` },
-  );
-  const created = await stripeRequest<{ id: string }>(
-    config,
-    'POST',
-    '/prices',
-    {
-      product: product.id,
-      unit_amount: price.amountCents,
-      currency: price.currency,
-      recurring: { interval },
-      lookup_key: price.lookupKey,
-      transfer_lookup_key: true,
-      metadata: { threadglass_plan: plan, threadglass_interval: interval },
-    },
-    { idempotencyKey: `threadglass-price-${price.lookupKey}-${price.amountCents}` },
-  );
-  stripePriceCache.set(price.lookupKey, created.id);
-  return created.id;
-}
-
-export async function ensureStripeCustomer(
-  db: Firestore,
-  config: StripeRuntimeConfig,
-  params: { tenantId: string; tenantName: string; email?: string | null; existingCustomerId?: string | null },
-): Promise<string> {
-  if (params.existingCustomerId) return params.existingCustomerId;
-  const customer = await stripeRequest<{ id: string }>(
-    config,
-    'POST',
-    '/customers',
-    {
-      name: `THREADGLASS · ${params.tenantName}`.slice(0, 120),
-      email: params.email || undefined,
-      description: `THREADGLASS workspace ${params.tenantId}`,
-      metadata: { tenantId: params.tenantId },
-    },
-    { idempotencyKey: `threadglass-customer-${params.tenantId}` },
-  );
-  await db.collection('billingCustomers').doc(customer.id).set(
-    { customerId: customer.id, tenantId: params.tenantId, updatedAt: FieldValue.serverTimestamp() },
-    { merge: true },
-  );
-  return customer.id;
-}
-
-export async function createCheckoutSession(
-  config: StripeRuntimeConfig,
-  env: NodeJS.ProcessEnv,
-  params: {
-    tenantId: string;
-    tenantSlug: string;
-    tenantName: string;
-    plan: TenantPlan;
-    interval: BillingInterval;
-    customerId: string;
-    email?: string | null;
-  },
-): Promise<{ id: string; url: string }> {
-  const priceId = await ensureStripePrice(config, params.plan, params.interval, env);
-  const definition = BILLING_CATALOG[params.plan];
-  const returnBase = `${config.appUrl}/?billing=success&tenant=${encodeURIComponent(params.tenantSlug || params.tenantId)}`;
-  const cancelUrl = `${config.appUrl}/?billing=canceled&tenant=${encodeURIComponent(params.tenantSlug || params.tenantId)}`;
-  const metadata = {
-    tenantId: params.tenantId,
-    plan: params.plan,
-    interval: params.interval,
+  return {
+    id: `pse_${rawHash.slice(0, 32)}`,
+    event: parsed.event,
+    data: parsed.data as Record<string, unknown>,
+    rawHash,
   };
-  const body: Record<string, unknown> = {
-    mode: 'subscription',
-    customer: params.customerId,
-    client_reference_id: params.tenantId,
-    line_items: [{ price: priceId, quantity: 1 }],
-    success_url: `${returnBase}&session_id={CHECKOUT_SESSION_ID}`,
-    cancel_url: cancelUrl,
-    allow_promotion_codes: true,
-    billing_address_collection: 'auto',
-    customer_update: { name: 'auto', address: 'auto' },
-    subscription_data: {
-      metadata,
-      ...(definition.trialDays > 0 ? { trial_period_days: definition.trialDays } : {}),
-    },
-    metadata,
-  };
-  const session = await stripeRequest<{ id?: string; url?: string }>(
-    config,
-    'POST',
-    '/checkout/sessions',
-    body,
-    { idempotencyKey: `threadglass-checkout-${params.tenantId}-${params.plan}-${params.interval}-${Math.floor(Date.now() / 60_000)}` },
-  );
-  if (!session.id || !session.url) {
-    throw new StripeApiError(502, 'checkout_session_invalid', 'Stripe did not return a checkout URL.');
-  }
-  return { id: session.id, url: session.url };
 }
 
-export async function createPortalSession(
-  config: StripeRuntimeConfig,
-  params: { customerId: string; returnUrl: string },
-): Promise<{ url: string }> {
-  const session = await stripeRequest<{ url?: string }>(config, 'POST', '/billing_portal/sessions', {
-    customer: params.customerId,
-    return_url: params.returnUrl,
-  });
-  if (!session.url) {
-    throw new StripeApiError(502, 'portal_session_invalid', 'Stripe did not return a billing portal URL.');
-  }
-  return { url: session.url };
-}
-
-export async function changeSubscriptionPlan(
-  config: StripeRuntimeConfig,
-  env: NodeJS.ProcessEnv,
-  params: {
-    subscriptionId: string;
-    tenantId: string;
-    plan: TenantPlan;
-    interval: BillingInterval;
-  },
-): Promise<Record<string, unknown>> {
-  const subscription = await stripeRequest<{
-    items?: { data?: Array<{ id?: string }> };
-  }>(config, 'GET', `/subscriptions/${encodeURIComponent(params.subscriptionId)}`);
-  const itemId = subscription.items?.data?.[0]?.id;
-  if (!itemId) {
-    throw new StripeApiError(422, 'subscription_item_missing', 'Stripe subscription has no billable item.');
-  }
-  const priceId = await ensureStripePrice(config, params.plan, params.interval, env);
-  return stripeRequest<Record<string, unknown>>(
-    config,
-    'POST',
-    `/subscriptions/${encodeURIComponent(params.subscriptionId)}`,
-    {
-      items: { 0: { id: itemId, price: priceId } },
-      proration_behavior: 'create_prorations',
-      cancel_at_period_end: false,
-      metadata: { tenantId: params.tenantId, plan: params.plan, interval: params.interval },
-    },
-    { idempotencyKey: `threadglass-change-${params.subscriptionId}-${params.plan}-${params.interval}-${Math.floor(Date.now() / 60_000)}` },
-  );
-}
-
-export async function cancelStripeSubscription(
-  config: StripeRuntimeConfig,
-  subscriptionId: string,
-  immediately = false,
-): Promise<Record<string, unknown>> {
-  if (immediately) {
-    return stripeRequest<Record<string, unknown>>(
-      config,
-      'DELETE',
-      `/subscriptions/${encodeURIComponent(subscriptionId)}`,
-      undefined,
-      { idempotencyKey: `threadglass-cancel-now-${subscriptionId}` },
-    );
-  }
-  return stripeRequest<Record<string, unknown>>(
-    config,
-    'POST',
-    `/subscriptions/${encodeURIComponent(subscriptionId)}`,
-    { cancel_at_period_end: true },
-  );
-}
-
-export async function resumeStripeSubscription(
-  config: StripeRuntimeConfig,
-  subscriptionId: string,
-): Promise<Record<string, unknown>> {
-  return stripeRequest<Record<string, unknown>>(
-    config,
-    'POST',
-    `/subscriptions/${encodeURIComponent(subscriptionId)}`,
-    { cancel_at_period_end: false },
-  );
-}
-
-// --- Billing state and webhook processor ------------------------------------
+// --- Billing state and ledgers ----------------------------------------------
 
 export async function getTenantBillingState(
   db: Firestore,
@@ -446,10 +229,7 @@ export async function getTenantBillingState(
 export async function readTenantBillingSnapshot(
   db: Firestore,
   tenantId: string,
-): Promise<{
-  tenant: Record<string, unknown> | null;
-  billing: TenantBillingState;
-}> {
+): Promise<{ tenant: Record<string, unknown> | null; billing: TenantBillingState }> {
   const [tenantSnap, billing] = await Promise.all([
     db.collection('tenants').doc(tenantId).get(),
     getTenantBillingState(db, tenantId),
@@ -483,15 +263,67 @@ export async function updateTenantBillingState(
   return next;
 }
 
-async function updateTenantPlan(
-  db: Firestore,
-  tenantId: string,
-  plan: TenantPlan,
-): Promise<void> {
+async function updateTenantPlan(db: Firestore, tenantId: string, plan: TenantPlan): Promise<void> {
   await db.collection('tenants').doc(tenantId).set(
     { plan, updatedAt: FieldValue.serverTimestamp() },
     { merge: true },
   );
+}
+
+/**
+ * Lazily applies expired trial/paid periods on access. Paystack one-time
+ * periods and app trials revert the workspace to Foundation unless a
+ * still-active Paystack subscription period remains.
+ */
+export async function expireBillingIfDue(
+  db: Firestore,
+  tenantId: string,
+): Promise<TenantBillingState> {
+  const billing = await getTenantBillingState(db, tenantId);
+  if (!billing.currentPeriodEnd) return billing;
+  const now = Date.now();
+  const endMs = Date.parse(billing.currentPeriodEnd);
+  if (!Number.isFinite(endMs) || endMs > now) return billing;
+  if (billing.provider !== 'paystack' && billing.provider !== 'trial') return billing;
+  if (billing.provider === 'paystack' && billing.paystackSubscriptionCode && billing.status !== 'canceled') {
+    // Paystack recurring subscription: allow a 3-day grace for renewal webhooks.
+    if (now < endMs + 3 * 86_400_000) return billing;
+  }
+  if (billing.status === 'past_due' && billing.graceUntil && Date.parse(billing.graceUntil) > now) {
+    return billing;
+  }
+  if (billing.status === 'canceled' && billing.plan === 'foundation') return billing;
+  if (billing.status === 'active' || billing.status === 'trialing' || billing.status === 'past_due' || billing.status === 'canceled') {
+    const expiredTrial = billing.status === 'trialing' || billing.provider === 'trial';
+    const next = await updateTenantBillingState(db, tenantId, {
+      status: 'canceled',
+      plan: 'foundation',
+      cancelAtPeriodEnd: false,
+      canceledAt: new Date().toISOString(),
+    });
+    await updateTenantPlan(db, tenantId, 'foundation');
+    const previousPlan = billing.plan;
+    await appendBillingEvent(db, {
+      tenantId,
+      type: expiredTrial ? 'subscription.trial_expired' : 'subscription.canceled',
+      source: 'system',
+      summary: expiredTrial
+        ? 'Trial ended; workspace reverted to Foundation.'
+        : 'Subscription period ended; workspace reverted to Foundation.',
+      data: { from: previousPlan, to: 'foundation' },
+    });
+    if (previousPlan !== 'foundation') {
+      await appendBillingEvent(db, {
+        tenantId,
+        type: 'plan.downgraded',
+        source: 'system',
+        summary: `Plan downgraded from ${previousPlan} to Foundation after period end.`,
+        data: { from: previousPlan, to: 'foundation' },
+      });
+    }
+    return next;
+  }
+  return billing;
 }
 
 export interface BillingLedgerInput {
@@ -520,6 +352,9 @@ export async function appendBillingEvent(
         .update(`${input.tenantId}|${input.type}|${createdAt}|${Math.random()}`)
         .digest('hex')
         .slice(0, 24)}`;
+  const cleanData = input.data
+    ? (JSON.parse(JSON.stringify(input.data)) as Record<string, unknown>)
+    : {};
   const record: BillingEventRecord = {
     id,
     tenantId: input.tenantId,
@@ -528,7 +363,7 @@ export async function appendBillingEvent(
     actorUid: input.actorUid ?? null,
     providerEventId: input.providerEventId ?? null,
     summary: input.summary.slice(0, 1000),
-    data: input.data ?? {},
+    data: cleanData,
     createdAt,
   };
   await db
@@ -578,7 +413,7 @@ export async function getUsageSnapshot(
 export async function listTenantInvoices(
   db: Firestore,
   tenantId: string,
-): Promise<NormalizedInvoice[]> {
+): Promise<NormalizedPaystackInvoice[]> {
   const snap = await db
     .collection('tenants')
     .doc(tenantId)
@@ -588,7 +423,7 @@ export async function listTenantInvoices(
     .get()
     .catch(() => null);
   if (!snap) return [];
-  return snap.docs.map((docSnap) => docSnap.data() as unknown as NormalizedInvoice);
+  return snap.docs.map((docSnap) => docSnap.data() as unknown as NormalizedPaystackInvoice);
 }
 
 export async function listTenantBillingEvents(
@@ -600,148 +435,33 @@ export async function listTenantBillingEvents(
     .doc(tenantId)
     .collection('billingEvents')
     .orderBy('createdAt', 'desc')
-    .limit(30)
+    .limit(100)
     .get()
     .catch(() => null);
   if (!snap) return [];
   return snap.docs.map((docSnap) => docSnap.data() as unknown as BillingEventRecord);
 }
 
-async function writeStripeEventState(
-  db: Firestore,
-  eventId: string,
-  patch: Record<string, unknown>,
-): Promise<void> {
-  await db.collection('stripeEvents').doc(eventId).set(
-    { ...patch, updatedAt: FieldValue.serverTimestamp() },
-    { merge: true },
-  );
-}
-
-function stringField(obj: Record<string, unknown>, key: string): string | null {
-  const value = obj[key];
-  if (typeof value === 'string' && value.trim()) return value.trim();
-  if (value && typeof value === 'object') {
-    const id = (value as { id?: unknown }).id;
-    if (typeof id === 'string' && id.trim()) return id.trim();
-  }
-  return null;
-}
-
-function metadataTenantId(obj: Record<string, unknown>): string | null {
-  const metadata = obj.metadata && typeof obj.metadata === 'object'
-    ? (obj.metadata as Record<string, unknown>)
-    : null;
-  const direct = metadata && typeof metadata.tenantId === 'string' ? metadata.tenantId : null;
-  if (direct) return direct;
-  const clientRef = typeof obj.client_reference_id === 'string' ? obj.client_reference_id : null;
-  if (clientRef) return clientRef;
-  const subscriptionDetails = obj.subscription_details as Record<string, unknown> | undefined;
-  const nested = subscriptionDetails?.metadata as Record<string, unknown> | undefined;
-  if (nested && typeof nested.tenantId === 'string') return nested.tenantId;
-  const parent = obj.parent as { subscription_details?: { metadata?: Record<string, unknown> } } | undefined;
-  const parentTenant = parent?.subscription_details?.metadata?.tenantId;
-  return typeof parentTenant === 'string' ? parentTenant : null;
-}
-
-async function resolveTenantForEvent(
-  db: Firestore,
-  event: StripeEventEnvelope,
-): Promise<string | null> {
-  const obj = event.data.object;
-  const direct = metadataTenantId(obj);
-  if (direct && /^[a-zA-Z0-9_-]{1,128}$/.test(direct)) return direct;
-  const customerId =
-    stringField(obj, 'customer') ??
-    (event.type.startsWith('customer.') ? stringField(obj, 'id') : null);
-  if (customerId) {
-    const snap = await db.collection('billingCustomers').doc(customerId).get();
-    const tenantId = snap.exists ? snap.data()?.tenantId : null;
-    if (typeof tenantId === 'string' && tenantId) return tenantId;
-  }
-  const subscriptionId = stringField(obj, 'subscription');
-  if (subscriptionId) {
-    const snap = await db.collection('billingSubscriptions').doc(subscriptionId).get();
-    const tenantId = snap.exists ? snap.data()?.tenantId : null;
-    if (typeof tenantId === 'string' && tenantId) return tenantId;
-  }
-  const chargeId = stringField(obj, 'charge');
-  if (chargeId) {
-    const snap = await db.collection('billingCharges').doc(chargeId).get();
-    const tenantId = snap.exists ? snap.data()?.tenantId : null;
-    if (typeof tenantId === 'string' && tenantId) return tenantId;
-  }
-  const invoiceId = stringField(obj, 'invoice');
-  if (invoiceId) {
-    const snap = await db.collection('billingInvoices').doc(invoiceId).get();
-    const tenantId = snap.exists ? snap.data()?.tenantId : null;
-    if (typeof tenantId === 'string' && tenantId) return tenantId;
-  }
-  return null;
-}
-
-function invoiceAmountFromEvent(obj: Record<string, unknown>): number {
-  if (typeof obj.amount_paid === 'number' && obj.amount_paid > 0) return obj.amount_paid;
-  if (typeof obj.amount_due === 'number') return obj.amount_due;
-  if (typeof obj.amount === 'number') return obj.amount;
-  return 0;
-}
-
-function mapSubscriptionEventTypes(
-  eventType: string,
-  normalized: NormalizedSubscription,
-  previous: TenantBillingState,
-): BillingEventType[] {
-  if (eventType === 'customer.subscription.created') {
-    const events: BillingEventType[] = ['subscription.created'];
-    if (normalized.status === 'active') events.push('subscription.activated');
-    return events;
-  }
-  if (eventType === 'customer.subscription.deleted') {
-    return ['subscription.canceled', 'subscription.deleted'];
-  }
-  if (eventType === 'customer.subscription.paused') return ['subscription.paused'];
-  if (eventType === 'customer.subscription.resumed') return ['subscription.resumed_from_pause'];
-  if (eventType === 'customer.subscription.trial_will_end') return ['subscription.trial_will_end'];
-  const events: BillingEventType[] = ['subscription.updated'];
-  if (normalized.status === 'paused' && previous.status !== 'paused') events.push('subscription.paused');
-  if (previous.status === 'paused' && (normalized.status === 'active' || normalized.status === 'trialing')) {
-    events.push('subscription.resumed_from_pause');
-  }
-  if (!previous.cancelAtPeriodEnd && normalized.cancelAtPeriodEnd) {
-    events.push('subscription.cancel_scheduled');
-  }
-  if (previous.cancelAtPeriodEnd && !normalized.cancelAtPeriodEnd) {
-    events.push('subscription.resumed');
-  }
-  if (previous.status !== 'active' && normalized.status === 'active') {
-    events.push('subscription.activated');
-  }
-  return events;
-}
-
 async function upsertInvoiceRecord(
   db: Firestore,
   tenantId: string,
-  invoice: NormalizedInvoice,
+  invoice: NormalizedPaystackInvoice,
 ): Promise<void> {
   if (!invoice.invoiceId) return;
+  const { original: _original, ...stored } = invoice;
   await Promise.all([
     db
       .collection('tenants')
       .doc(tenantId)
       .collection('invoices')
       .doc(invoice.invoiceId)
-      .set(
-        { ...invoice, tenantId, updatedAt: new Date().toISOString() },
-        { merge: true },
-      ),
+      .set({ ...stored, tenantId, updatedAt: new Date().toISOString() }, { merge: true }),
     db.collection('billingInvoices').doc(invoice.invoiceId).set(
       {
         invoiceId: invoice.invoiceId,
         tenantId,
-        customerId: invoice.customerId,
-        subscriptionId: invoice.subscriptionId,
+        customerCode: invoice.customerCode,
+        subscriptionCode: invoice.subscriptionCode,
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true },
@@ -749,376 +469,373 @@ async function upsertInvoiceRecord(
   ]);
 }
 
-async function applyStripeEvent(
+async function writePaystackEventState(
   db: Firestore,
-  event: StripeEventEnvelope,
-  tenantId: string,
-): Promise<{ outcome: string; ledgerTypes: BillingEventType[]; summary: string }> {
-  const obj = event.data.object;
-  const previous = await getTenantBillingState(db, tenantId);
-  const nowIso = new Date().toISOString();
-  const ledger: Array<{ type: BillingEventType; summary?: string; data?: Record<string, unknown> }> = [];
-  let outcome = 'processed';
-  let emailSummary: string | null = null;
-
-  const recordLedger = (
-    type: BillingEventType,
-    data: Record<string, unknown> = {},
-    summary?: string,
-  ): void => {
-    ledger.push({
-      type,
-      data,
-      summary: summary ?? summarizeBillingEventData(type, data),
-    });
-  };
-
-  switch (event.type) {
-    case 'checkout.session.completed':
-    case 'checkout.session.async_payment_succeeded': {
-      const customerId = stringField(obj, 'customer');
-      const subscriptionId = stringField(obj, 'subscription');
-      const metadata = (obj.metadata && typeof obj.metadata === 'object'
-        ? (obj.metadata as Record<string, unknown>)
-        : {});
-      const plan: TenantPlan | null =
-        metadata.plan === 'foundation' || metadata.plan === 'professional' || metadata.plan === 'enterprise'
-          ? metadata.plan
-          : null;
-      const interval: BillingInterval | null =
-        metadata.interval === 'month' || metadata.interval === 'year' ? metadata.interval : null;
-      const customerDetails = (obj.customer_details ?? {}) as Record<string, unknown>;
-      const email = typeof customerDetails.email === 'string' ? customerDetails.email : null;
-      if (customerId) {
-        await db.collection('billingCustomers').doc(customerId).set(
-          { customerId, tenantId, updatedAt: FieldValue.serverTimestamp() },
-          { merge: true },
-        );
-      }
-      if (subscriptionId) {
-        await db.collection('billingSubscriptions').doc(subscriptionId).set(
-          { subscriptionId, tenantId, updatedAt: FieldValue.serverTimestamp() },
-          { merge: true },
-        );
-      }
-      const nextPlan = plan ?? previous.plan;
-      await updateTenantBillingState(db, tenantId, {
-        provider: 'stripe',
-        status: previous.status === 'none' ? 'active' : previous.status,
-        plan: nextPlan,
-        interval: interval ?? previous.interval,
-        stripeCustomerId: customerId ?? previous.stripeCustomerId,
-        stripeSubscriptionId: subscriptionId ?? previous.stripeSubscriptionId,
-        billingEmail: email ?? previous.billingEmail,
-      });
-      if (plan && plan !== previous.plan) {
-        await updateTenantPlan(db, tenantId, plan);
-      }
-      recordLedger('checkout.session.completed', {
-        plan: nextPlan,
-        interval: interval ?? previous.interval ?? undefined,
-        amountCents: typeof obj.amount_total === 'number' ? obj.amount_total : undefined,
-      });
-      break;
-    }
-    case 'checkout.session.expired':
-      recordLedger('checkout.session.expired');
-      break;
-    case 'customer.subscription.created':
-    case 'customer.subscription.updated':
-    case 'customer.subscription.deleted':
-    case 'customer.subscription.paused':
-    case 'customer.subscription.resumed':
-    case 'customer.subscription.trial_will_end': {
-      const normalized = normalizeStripeSubscription(obj);
-      const isTrialWillEnd = event.type === 'customer.subscription.trial_will_end';
-      const isDeleted = event.type === 'customer.subscription.deleted';
-      const nextPlan = normalized.plan ?? previous.plan;
-      const nextInterval = normalized.interval ?? previous.interval;
-      const customerId = normalized.stripeCustomerId;
-      const subscriptionId = normalized.stripeSubscriptionId;
-      if (customerId) {
-        await db.collection('billingCustomers').doc(customerId).set(
-          { customerId, tenantId, updatedAt: FieldValue.serverTimestamp() },
-          { merge: true },
-        );
-      }
-      if (subscriptionId) {
-        await db.collection('billingSubscriptions').doc(subscriptionId).set(
-          { subscriptionId, tenantId, updatedAt: FieldValue.serverTimestamp() },
-          { merge: true },
-        );
-      }
-      if (isTrialWillEnd) {
-        await updateTenantBillingState(db, tenantId, {
-          provider: 'stripe',
-          plan: nextPlan,
-          interval: nextInterval,
-          trialEndsAt: normalized.trialEndsAt ?? previous.trialEndsAt,
-          stripeSubscriptionId: subscriptionId ?? previous.stripeSubscriptionId,
-          stripeCustomerId: customerId ?? previous.stripeCustomerId,
-        });
-        recordLedger('subscription.trial_will_end', {
-          plan: nextPlan,
-          trialEndsAt: normalized.trialEndsAt ?? undefined,
-        });
-        emailSummary = `THREADGLASS trial for workspace ${tenantId} (${nextPlan}) ends ${normalized.trialEndsAt ?? 'soon'}.`;
-        break;
-      }
-      const status: BillingStatus = isDeleted
-        ? 'canceled'
-        : event.type === 'customer.subscription.paused'
-          ? 'paused'
-          : normalized.status;
-      const patch: Partial<TenantBillingState> = {
-        provider: 'stripe',
-        status,
-        plan: isDeleted ? 'foundation' : nextPlan,
-        interval: nextInterval,
-        stripeCustomerId: customerId ?? previous.stripeCustomerId,
-        stripeSubscriptionId: subscriptionId ?? previous.stripeSubscriptionId,
-        priceId: normalized.priceId ?? previous.priceId,
-        currentPeriodStart: normalized.currentPeriodStart ?? previous.currentPeriodStart,
-        currentPeriodEnd: normalized.currentPeriodEnd ?? previous.currentPeriodEnd,
-        cancelAtPeriodEnd: isDeleted ? false : normalized.cancelAtPeriodEnd,
-        canceledAt: normalized.canceledAt ?? (isDeleted ? nowIso : previous.canceledAt),
-        trialEndsAt: normalized.trialEndsAt ?? previous.trialEndsAt,
-      };
-      await updateTenantBillingState(db, tenantId, patch);
-      if (isDeleted) {
-        if (nextPlan !== 'foundation') {
-          await updateTenantPlan(db, tenantId, 'foundation');
-          recordLedger('plan.downgraded', { from: nextPlan, to: 'foundation' });
-        }
-      } else if (normalized.plan && normalized.plan !== previous.plan) {
-        await updateTenantPlan(db, tenantId, normalized.plan);
-        recordLedger('plan.changed', { from: previous.plan, to: normalized.plan });
-      }
-      for (const type of mapSubscriptionEventTypes(event.type, { ...normalized, status }, previous)) {
-        recordLedger(type, {
-          plan: type === 'subscription.canceled' || type === 'subscription.deleted' ? previous.plan : nextPlan,
-          interval: nextInterval ?? undefined,
-          status,
-          currentPeriodEnd: patch.currentPeriodEnd ?? undefined,
-        });
-      }
-      if (isDeleted) {
-        emailSummary = `THREADGLASS subscription for workspace ${tenantId} was canceled and reverted to Foundation.`;
-      }
-      break;
-    }
-    case 'invoice.created':
-    case 'invoice.finalized':
-    case 'invoice.paid':
-    case 'invoice.payment_succeeded':
-    case 'invoice.payment_failed':
-    case 'invoice.payment_action_required':
-    case 'invoice.voided':
-    case 'invoice.marked_uncollectible':
-    case 'invoice.upcoming': {
-      const invoice = normalizeStripeInvoice(obj);
-      await upsertInvoiceRecord(db, tenantId, invoice);
-      const customerId = invoice.customerId ?? stringField(obj, 'customer');
-      const subscriptionId = invoice.subscriptionId ?? stringField(obj, 'subscription');
-      const invoicePatch: Partial<TenantBillingState> = {};
-      if (customerId) invoicePatch.stripeCustomerId = customerId;
-      if (subscriptionId) invoicePatch.stripeSubscriptionId = subscriptionId;
-      if (invoice.invoiceId) invoicePatch.lastInvoiceId = invoice.invoiceId;
-      if (invoice.customerEmail) invoicePatch.billingEmail = invoice.customerEmail;
-      const amount = invoice.amountPaid || invoice.amountDue;
-      if (event.type === 'invoice.paid' || event.type === 'invoice.payment_succeeded') {
-        invoicePatch.lastPaymentStatus = 'paid';
-        invoicePatch.status = previous.status === 'trialing' ? 'trialing' : 'active';
-        invoicePatch.graceUntil = null;
-        if (customerId) {
-          await db.collection('billingCustomers').doc(customerId).set(
-            { customerId, tenantId, updatedAt: FieldValue.serverTimestamp() },
-            { merge: true },
-          );
-        }
-        if (subscriptionId) {
-          await db.collection('billingSubscriptions').doc(subscriptionId).set(
-            { subscriptionId, tenantId, updatedAt: FieldValue.serverTimestamp() },
-            { merge: true },
-          );
-        }
-        if (previous.status !== 'active' && previous.status !== 'trialing') {
-          await updateTenantPlan(db, tenantId, previous.plan);
-        }
-        recordLedger(
-          event.type === 'invoice.payment_succeeded' ? 'invoice.payment_succeeded' : 'invoice.paid',
-          { invoiceId: invoice.invoiceId, amountCents: amount, status: invoice.status },
-        );
-        emailSummary = `THREADGLASS invoice ${invoice.number ?? invoice.invoiceId} paid for workspace ${tenantId}: ${amount} cents.`;
-      } else if (event.type === 'invoice.payment_failed') {
-        invoicePatch.lastPaymentStatus = 'failed';
-        invoicePatch.status = 'past_due';
-        invoicePatch.graceUntil = new Date(Date.now() + 7 * 86400_000).toISOString();
-        recordLedger('invoice.payment_failed', {
-          invoiceId: invoice.invoiceId,
-          amountCents: amount,
-          attemptCount: invoice.attemptCount,
-        });
-        emailSummary = `THREADGLASS invoice ${invoice.number ?? invoice.invoiceId} payment failed for workspace ${tenantId} (${amount} cents). Update payment details.`;
-      } else if (event.type === 'invoice.payment_action_required') {
-        invoicePatch.lastPaymentStatus = 'action_required';
-        invoicePatch.status = 'past_due';
-        recordLedger('invoice.payment_action_required', {
-          invoiceId: invoice.invoiceId,
-          amountCents: amount,
-        });
-        emailSummary = `THREADGLASS invoice ${invoice.number ?? invoice.invoiceId} requires payment authentication for workspace ${tenantId}.`;
-      } else {
-        const ledgerType: BillingEventType =
-          event.type === 'invoice.finalized'
-            ? 'invoice.finalized'
-            : event.type === 'invoice.voided'
-              ? 'invoice.voided'
-              : event.type === 'invoice.marked_uncollectible'
-                ? 'invoice.marked_uncollectible'
-                : event.type === 'invoice.upcoming'
-                  ? 'invoice.upcoming'
-                  : 'invoice.created';
-        recordLedger(ledgerType, {
-          invoiceId: invoice.invoiceId,
-          amountCents: amount,
-          status: invoice.status,
-        });
-      }
-      if (Object.keys(invoicePatch).length > 0) {
-        await updateTenantBillingState(db, tenantId, invoicePatch);
-      }
-      break;
-    }
-    case 'payment_method.attached':
-    case 'payment_method.updated':
-    case 'payment_method.detached': {
-      if (event.type === 'payment_method.detached') {
-        await updateTenantBillingState(db, tenantId, { paymentMethod: null });
-        recordLedger('payment_method.detached');
-      } else {
-        const method = normalizePaymentMethod(obj);
-        if (method) {
-          await updateTenantBillingState(db, tenantId, { paymentMethod: method });
-        }
-        recordLedger(event.type === 'payment_method.attached' ? 'payment_method.attached' : 'payment_method.updated', {
-          brand: method?.brand,
-          last4: method?.last4,
-        });
-      }
-      break;
-    }
-    case 'customer.updated': {
-      const email = typeof obj.email === 'string' ? obj.email : null;
-      if (email) await updateTenantBillingState(db, tenantId, { billingEmail: email });
-      recordLedger('customer.updated', { hasEmail: Boolean(email) });
-      break;
-    }
-    case 'customer.deleted': {
-      await updateTenantBillingState(db, tenantId, {
-        status: 'canceled',
-        canceledAt: nowIso,
-        cancelAtPeriodEnd: false,
-      });
-      recordLedger('customer.deleted');
-      break;
-    }
-    case 'charge.succeeded': {
-      const chargeId = stringField(obj, 'id');
-      if (chargeId) {
-        await db.collection('billingCharges').doc(chargeId).set(
-          {
-            chargeId,
-            tenantId,
-            customerId: stringField(obj, 'customer'),
-            amountCents: typeof obj.amount === 'number' ? obj.amount : null,
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true },
-        );
-      }
-      recordLedger('charge.succeeded', {
-        chargeId: chargeId ?? undefined,
-        amountCents: typeof obj.amount === 'number' ? obj.amount : undefined,
-      });
-      break;
-    }
-    case 'charge.refunded':
-    case 'refund.created': {
-      recordLedger('refund.created', {
-        amountCents: typeof obj.amount === 'number' ? obj.amount : invoiceAmountFromEvent(obj),
-        chargeId: stringField(obj, 'charge') ?? stringField(obj, 'id') ?? undefined,
-      });
-      break;
-    }
-    case 'charge.dispute.created':
-    case 'charge.dispute.closed': {
-      recordLedger(event.type === 'charge.dispute.created' ? 'dispute.created' : 'dispute.closed', {
-        amountCents: typeof obj.amount === 'number' ? obj.amount : undefined,
-        status: typeof obj.status === 'string' ? obj.status : undefined,
-      });
-      if (event.type === 'charge.dispute.created') {
-        emailSummary = `THREADGLASS payment dispute opened for workspace ${tenantId}.`;
-      }
-      break;
-    }
-    default:
-      outcome = 'ignored';
-      break;
-  }
-
-  for (const entry of ledger) {
-    await appendBillingEvent(db, {
-      tenantId,
-      type: entry.type,
-      source: 'stripe',
-      providerEventId: event.id,
-      summary: entry.summary ?? summarizeBillingEventData(entry.type, entry.data),
-      data: { stripeEventType: event.type, ...entry.data },
-    });
-  }
-  if (emailSummary) {
-    emailNotifier.enqueue('billing_event', emailSummary);
-  }
-  return {
-    outcome,
-    ledgerTypes: ledger.map((entry) => entry.type),
-    summary: ledger[0]?.summary ?? `${event.type} processed`,
-  };
+  eventId: string,
+  patch: Record<string, unknown>,
+): Promise<void> {
+  await db.collection('paystackEvents').doc(eventId).set(
+    { ...patch, updatedAt: FieldValue.serverTimestamp() },
+    { merge: true },
+  );
 }
 
-const KNOWN_STRIPE_EVENT_TYPES: Record<string, true> = {
-  'checkout.session.completed': true,
-  'checkout.session.async_payment_succeeded': true,
-  'checkout.session.expired': true,
-  'customer.subscription.created': true,
-  'customer.subscription.updated': true,
-  'customer.subscription.deleted': true,
-  'customer.subscription.paused': true,
-  'customer.subscription.resumed': true,
-  'customer.subscription.trial_will_end': true,
-  'invoice.created': true,
-  'invoice.finalized': true,
-  'invoice.paid': true,
-  'invoice.payment_succeeded': true,
+// --- Transaction storage and fulfillment ------------------------------------
+
+export interface BillingTransactionRecord {
+  reference: string;
+  tenantId: string;
+  plan: TenantPlan;
+  interval: BillingInterval;
+  currency: PaystackCurrency;
+  amountMinor: number;
+  kind: 'checkout' | 'renewal' | 'change';
+  fromPlan?: TenantPlan | null;
+  status: 'pending' | 'success' | 'failed' | 'abandoned' | 'verification_failed';
+  createdBy: string;
+  email: string;
+  authorizationUrl?: string | null;
+  accessCode?: string | null;
+  channel?: string | null;
+  gatewayResponse?: string | null;
+  paidAt?: string | null;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export async function saveBillingTransaction(
+  db: Firestore,
+  record: BillingTransactionRecord,
+): Promise<void> {
+  await db.collection('billingTransactions').doc(record.reference).set(
+    {
+      ...record,
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true },
+  );
+}
+
+function periodDays(interval: BillingInterval): number {
+  return interval === 'year' ? 365 : 30;
+}
+
+function addPeriod(fromIso: string | null, interval: BillingInterval, nowMs = Date.now()): string {
+  const baseMs = fromIso ? Date.parse(fromIso) : NaN;
+  const start = Number.isFinite(baseMs) && baseMs > nowMs ? baseMs : nowMs;
+  return new Date(start + periodDays(interval) * 86_400_000).toISOString();
+}
+
+export interface FulfillResult {
+  activated: boolean;
+  alreadyProcessed: boolean;
+  tenantId: string;
+  reason?: string;
+  plan?: TenantPlan;
+}
+
+export async function fulfillPaystackTransaction(
+  db: Firestore,
+  reference: string,
+  transaction: NormalizedPaystackTransaction,
+  actor?: { uid?: string | null; source?: 'paystack' | 'app' | 'system' },
+): Promise<FulfillResult> {
+  const txRef = db.collection('billingTransactions').doc(reference);
+  const txSnap = await txRef.get();
+  if (!txSnap.exists) {
+    return { activated: false, alreadyProcessed: false, tenantId: '', reason: 'transaction_not_found' };
+  }
+  const expected = txSnap.data() as BillingTransactionRecord;
+  const tenantId = expected.tenantId;
+  if (expected.status === 'success') {
+    return { activated: true, alreadyProcessed: true, tenantId, plan: expected.plan };
+  }
+  if (transaction.status !== 'success') {
+    await txRef.set(
+      {
+        status: transaction.status === 'abandoned' ? 'abandoned' : transaction.status === 'failed' ? 'failed' : 'pending',
+        channel: transaction.channel,
+        gatewayResponse: transaction.gatewayResponse,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+    return { activated: false, alreadyProcessed: false, tenantId, reason: `transaction_${transaction.status}` };
+  }
+  if (
+    transaction.amountMinor < expected.amountMinor ||
+    transaction.currency !== expected.currency
+  ) {
+    await txRef.set(
+      {
+        status: 'verification_failed',
+        channel: transaction.channel,
+        gatewayResponse: transaction.gatewayResponse,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+    await appendBillingEvent(db, {
+      tenantId,
+      type: 'checkout.verification_failed',
+      source: actor?.source ?? 'paystack',
+      actorUid: actor?.uid ?? null,
+      providerEventId: reference,
+      summary: `Paystack amount/currency mismatch (expected ${expected.amountMinor} ${expected.currency}, got ${transaction.amountMinor} ${transaction.currency}).`,
+      data: { reference, expected: expected.amountMinor, received: transaction.amountMinor, currency: transaction.currency },
+    });
+    return { activated: false, alreadyProcessed: false, tenantId, reason: 'amount_or_currency_mismatch' };
+  }
+  const paidAt = transaction.paidAt ?? new Date().toISOString();
+  const now = new Date().toISOString();
+  const previous = await getTenantBillingState(db, tenantId);
+  const isRenewal = expected.kind === 'renewal';
+  const periodStart = isRenewal && previous.currentPeriodEnd && Date.parse(previous.currentPeriodEnd) > Date.now()
+    ? previous.currentPeriodEnd
+    : paidAt;
+  const currentPeriodEnd = isRenewal
+    ? addPeriod(previous.currentPeriodEnd, expected.interval)
+    : addPeriod(periodStart, expected.interval);
+  const paymentMethod = normalizePaymentMethod({
+    authorization: {
+      last4: transaction.cardLast4,
+      bank: transaction.cardBank,
+      card_type: transaction.cardBrand,
+      exp_month: transaction.cardExpMonth,
+      exp_year: transaction.cardExpYear,
+      channel: transaction.channel,
+    },
+  });
+  await txRef.set(
+    {
+      status: 'success',
+      channel: transaction.channel,
+      gatewayResponse: transaction.gatewayResponse,
+      paidAt,
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true },
+  );
+  if (transaction.customerCode) {
+    await db.collection('billingCustomers').doc(transaction.customerCode).set(
+      {
+        customerCode: transaction.customerCode,
+        tenantId,
+        email: transaction.customerEmail,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+  }
+  const nextState = await updateTenantBillingState(db, tenantId, {
+    provider: 'paystack',
+    status: 'active',
+    plan: expected.plan,
+    interval: expected.interval,
+    paystackCustomerCode: transaction.customerCode ?? previous.paystackCustomerCode,
+    paystackCustomerEmail: transaction.customerEmail ?? previous.paystackCustomerEmail,
+    paystackPlanCode: transaction.planCode ?? previous.paystackPlanCode,
+    paystackReference: reference,
+    currentPeriodStart: periodStart,
+    currentPeriodEnd,
+    cancelAtPeriodEnd: false,
+    canceledAt: null,
+    trialEndsAt: null,
+    trialUsed: true,
+    billingEmail: transaction.customerEmail ?? previous.billingEmail,
+    paymentMethod: paymentMethod ?? previous.paymentMethod,
+    lastPaymentStatus: 'paid',
+    graceUntil: null,
+  });
+  await updateTenantPlan(db, tenantId, expected.plan);
+  const invoice: NormalizedPaystackInvoice = {
+    invoiceId: `inv_${reference}`,
+    number: reference,
+    subscriptionCode: previous.paystackSubscriptionCode,
+    customerCode: transaction.customerCode,
+    customerEmail: transaction.customerEmail,
+    status: 'paid',
+    amountDue: expected.amountMinor,
+    amountPaid: transaction.amountMinor,
+    amountRemaining: 0,
+    currency: expected.currency,
+    createdAt: now,
+    dueDate: now,
+    paidAt,
+    periodStart,
+    periodEnd: currentPeriodEnd,
+    hostedInvoiceUrl: null,
+    invoicePdf: null,
+    attemptCount: 1,
+    nextPaymentAttempt: null,
+    billingReason: expected.kind === 'renewal' ? 'renewal' : expected.kind === 'change' ? 'plan_change' : 'checkout',
+    description: `THREADGLASS ${BILLING_CATALOG[expected.plan].name} (${expected.interval === 'year' ? 'annual' : 'monthly'})`,
+    paymentReference: reference,
+    original: {},
+  };
+  await upsertInvoiceRecord(db, tenantId, invoice);
+  const eventData = {
+    reference,
+    plan: expected.plan,
+    interval: expected.interval,
+    amountMinor: transaction.amountMinor,
+    currency: expected.currency,
+    channel: transaction.channel,
+  };
+  const record = (type: BillingEventType, summary?: string, data: Record<string, unknown> = {}) =>
+    appendBillingEvent(db, {
+      tenantId,
+      type,
+      source: actor?.source ?? 'paystack',
+      actorUid: actor?.uid ?? null,
+      providerEventId: `${reference}:${type}`,
+      summary: summary ?? summarizeBillingEventData(type, { ...eventData, ...data }),
+      data: { ...eventData, ...data },
+    });
+  await record('payment.succeeded');
+  if (isRenewal) {
+    await record('subscription.renewed');
+    await record('invoice.paid');
+  } else if (expected.kind === 'change') {
+    await record('subscription.updated', `Plan changed to ${expected.plan} (${expected.interval}) via Paystack.`, {
+      plan: expected.plan,
+      from: expected.fromPlan ?? previous.plan,
+    });
+    if (expected.fromPlan && expected.fromPlan !== expected.plan) {
+      await record('plan.changed', `Plan changed from ${expected.fromPlan} to ${expected.plan}.`, {
+        from: expected.fromPlan,
+        to: expected.plan,
+      });
+    }
+    await record('invoice.paid');
+  } else {
+    await record('checkout.completed');
+    await record('subscription.created');
+    await record('subscription.activated');
+    await record('invoice.paid');
+  }
+  if (expected.fromPlan && expected.fromPlan !== expected.plan && expected.kind !== 'change') {
+    await record('plan.changed', `Plan changed from ${expected.fromPlan} to ${expected.plan}.`, {
+      from: expected.fromPlan,
+      to: expected.plan,
+    });
+  }
+  emailNotifier.enqueue(
+    'billing_event',
+    `THREADGLASS Paystack payment received for workspace ${tenantId}: ${expected.plan} (${expected.interval}), ${transaction.amountMinor} minor units ${expected.currency}. Valid until ${nextState.currentPeriodEnd}.`,
+  );
+  return { activated: true, alreadyProcessed: false, tenantId, plan: expected.plan };
+}
+
+export function createPaystackReference(tenantId: string): string {
+  const suffix = createHash('sha256')
+    .update(`${tenantId}|${Date.now()}|${Math.random()}`)
+    .digest('hex')
+    .slice(0, 12)
+    .toUpperCase();
+  return `TG-${tenantId.slice(0, 12).replace(/[^a-zA-Z0-9]/g, '').toUpperCase()}-${suffix}`;
+}
+
+// --- Webhook processing ------------------------------------------------------
+
+const KNOWN_PAYSTACK_EVENTS: Record<string, true> = {
+  'charge.success': true,
+  'charge.failed': true,
+  'subscription.create': true,
+  'subscription.not_renew': true,
+  'subscription.disable': true,
+  'subscription.enable': true,
+  'invoice.create': true,
+  'invoice.update': true,
   'invoice.payment_failed': true,
-  'invoice.payment_action_required': true,
-  'invoice.voided': true,
-  'invoice.marked_uncollectible': true,
-  'invoice.upcoming': true,
-  'payment_method.attached': true,
-  'payment_method.updated': true,
-  'payment_method.detached': true,
-  'customer.updated': true,
-  'customer.deleted': true,
-  'charge.succeeded': true,
-  'charge.refunded': true,
-  'refund.created': true,
-  'charge.dispute.created': true,
-  'charge.dispute.closed': true,
+  'invoice.payment_required': true,
+  'refund.processed': true,
+  'refund.pending': true,
+  'refund.failed': true,
+  'charge.dispute.create': true,
+  'charge.dispute.resolve': true,
 };
 
-export interface StripeProcessResult {
+async function resolveTenantForPaystackEvent(
+  db: Firestore,
+  event: PaystackEventEnvelope,
+): Promise<string | null> {
+  const data = event.data;
+  const metadata =
+    data.metadata && typeof data.metadata === 'object' && !Array.isArray(data.metadata)
+      ? (data.metadata as Record<string, unknown>)
+      : {};
+  const direct =
+    typeof metadata.tenantId === 'string'
+      ? metadata.tenantId
+      : typeof metadata.tenant_id === 'string'
+        ? metadata.tenant_id
+        : null;
+  if (direct && /^[a-zA-Z0-9_-]{1,128}$/.test(direct)) return direct;
+  const reference =
+    typeof data.reference === 'string'
+      ? data.reference
+      : data.transaction && typeof data.transaction === 'object'
+        ? String((data.transaction as Record<string, unknown>).reference || '') || null
+        : null;
+  if (reference) {
+    const tx = await db.collection('billingTransactions').doc(reference).get();
+    const tenantId = tx.exists ? tx.data()?.tenantId : null;
+    if (typeof tenantId === 'string' && tenantId) return tenantId;
+  }
+  const customer =
+    data.customer && typeof data.customer === 'object'
+      ? (data.customer as Record<string, unknown>)
+      : {};
+  const customerCode =
+    typeof customer.customer_code === 'string'
+      ? customer.customer_code
+      : typeof data.customer === 'string'
+        ? data.customer
+        : null;
+  if (customerCode) {
+    const snap = await db.collection('billingCustomers').doc(customerCode).get();
+    const tenantId = snap.exists ? snap.data()?.tenantId : null;
+    if (typeof tenantId === 'string' && tenantId) return tenantId;
+  }
+  const subscriptionCode =
+    typeof data.subscription_code === 'string'
+      ? data.subscription_code
+      : data.subscription && typeof data.subscription === 'object'
+        ? String((data.subscription as Record<string, unknown>).subscription_code || '') || null
+        : typeof data.subscription === 'string'
+          ? data.subscription
+          : null;
+  if (subscriptionCode) {
+    const snap = await db.collection('billingSubscriptions').doc(subscriptionCode).get();
+    const tenantId = snap.exists ? snap.data()?.tenantId : null;
+    if (typeof tenantId === 'string' && tenantId) return tenantId;
+  }
+  const invoiceCode =
+    typeof data.invoice_code === 'string'
+      ? data.invoice_code
+      : typeof data.invoice === 'string'
+        ? data.invoice
+        : data.invoice && typeof data.invoice === 'object'
+          ? String((data.invoice as Record<string, unknown>).invoice_code || '') || null
+          : null;
+  if (invoiceCode) {
+    const snap = await db.collection('billingInvoices').doc(invoiceCode).get();
+    const tenantId = snap.exists ? snap.data()?.tenantId : null;
+    if (typeof tenantId === 'string' && tenantId) return tenantId;
+  }
+  return null;
+}
+
+function paystackInvoiceFromEvent(data: Record<string, unknown>): NormalizedPaystackInvoice {
+  const rawInvoice =
+    data.invoice && typeof data.invoice === 'object'
+      ? { ...(data as Record<string, unknown>), ...(data.invoice as Record<string, unknown>) }
+      : data;
+  return normalizePaystackInvoice(rawInvoice);
+}
+
+export interface PaystackProcessResult {
   received: boolean;
   duplicate: boolean;
   tenantId: string | null;
@@ -1126,11 +843,11 @@ export interface StripeProcessResult {
   ledgerTypes: BillingEventType[];
 }
 
-export async function processStripeEvent(
+export async function processPaystackEvent(
   db: Firestore,
-  event: StripeEventEnvelope,
-): Promise<StripeProcessResult> {
-  const eventRef = db.collection('stripeEvents').doc(event.id);
+  event: PaystackEventEnvelope,
+): Promise<PaystackProcessResult> {
+  const eventRef = db.collection('paystackEvents').doc(event.id);
   let claimed = false;
   let duplicate = false;
   await db.runTransaction(async (tx) => {
@@ -1152,9 +869,9 @@ export async function processStripeEvent(
       eventRef,
       {
         id: event.id,
-        type: event.type,
+        event: event.event,
         status: 'processing',
-        providerCreatedAt: typeof event.created === 'number' ? new Date(event.created * 1000).toISOString() : null,
+        rawHash: event.rawHash,
         updatedAtMs: Date.now(),
         updatedAt: FieldValue.serverTimestamp(),
       },
@@ -1165,39 +882,33 @@ export async function processStripeEvent(
     return { received: true, duplicate: true, tenantId: null, outcome: 'duplicate', ledgerTypes: [] };
   }
   try {
-    if (!Object.prototype.hasOwnProperty.call(KNOWN_STRIPE_EVENT_TYPES, event.type)) {
-      await writeStripeEventState(db, event.id, {
-        status: 'ignored',
-        outcome: 'ignored',
-      });
+    if (!Object.prototype.hasOwnProperty.call(KNOWN_PAYSTACK_EVENTS, event.event)) {
+      await writePaystackEventState(db, event.id, { status: 'ignored', outcome: 'ignored' });
       return { received: true, duplicate: false, tenantId: null, outcome: 'ignored', ledgerTypes: [] };
     }
-    const tenantId = await resolveTenantForEvent(db, event);
+    const tenantId = await resolveTenantForPaystackEvent(db, event);
     if (!tenantId) {
-      await writeStripeEventState(db, event.id, {
-        status: 'unresolved',
-        outcome: 'tenant_not_found',
-      });
+      await writePaystackEventState(db, event.id, { status: 'unresolved', outcome: 'tenant_not_found' });
       return { received: true, duplicate: false, tenantId: null, outcome: 'tenant_not_found', ledgerTypes: [] };
     }
-    const applied = await applyStripeEvent(db, event, tenantId);
-    await writeStripeEventState(db, event.id, {
-      status: applied.outcome === 'ignored' ? 'ignored' : 'processed',
+    const result = await applyPaystackEvent(db, event, tenantId);
+    await writePaystackEventState(db, event.id, {
+      status: result.outcome === 'ignored' ? 'ignored' : 'processed',
       tenantId,
-      outcome: applied.outcome,
-      ledgerTypes: applied.ledgerTypes,
-      summary: applied.summary,
+      outcome: result.outcome,
+      ledgerTypes: result.ledgerTypes,
+      summary: result.summary,
     });
     return {
       received: true,
       duplicate: false,
       tenantId,
-      outcome: applied.outcome,
-      ledgerTypes: applied.ledgerTypes,
+      outcome: result.outcome,
+      ledgerTypes: result.ledgerTypes,
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    await writeStripeEventState(db, event.id, {
+    await writePaystackEventState(db, event.id, {
       status: 'failed',
       lastError: message.slice(0, 300),
     }).catch(() => undefined);
@@ -1205,6 +916,408 @@ export async function processStripeEvent(
   }
 }
 
-export function mapStripeStatusForClient(status: unknown): BillingStatus {
-  return mapStripeSubscriptionStatus(status);
+async function applyPaystackEvent(
+  db: Firestore,
+  event: PaystackEventEnvelope,
+  tenantId: string,
+): Promise<{ outcome: string; ledgerTypes: BillingEventType[]; summary: string }> {
+  const data = event.data;
+  const previous = await getTenantBillingState(db, tenantId);
+  const nowIso = new Date().toISOString();
+  const ledger: Array<{ type: BillingEventType; summary?: string; data?: Record<string, unknown> }> = [];
+  let outcome = 'processed';
+  let emailSummary: string | null = null;
+  const recordLedger = (type: BillingEventType, payload: Record<string, unknown> = {}, summary?: string) => {
+    ledger.push({ type, data: payload, summary: summary ?? summarizeBillingEventData(type, payload) });
+  };
+
+  switch (event.event) {
+    case 'charge.success': {
+      const tx = normalizePaystackTransaction(data);
+      const metadata =
+        data.metadata && typeof data.metadata === 'object' && !Array.isArray(data.metadata)
+          ? (data.metadata as Record<string, unknown>)
+          : {};
+      const reference = tx.reference || (typeof metadata.reference === 'string' ? metadata.reference : '');
+      const txSnap = reference ? await db.collection('billingTransactions').doc(reference).get() : null;
+      if (txSnap?.exists) {
+        const fulfilled = await fulfillPaystackTransaction(db, reference, tx, {
+          uid: null,
+          source: 'paystack',
+        });
+        if (!fulfilled.activated) {
+          recordLedger('checkout.verification_failed', {
+            reference,
+            reason: fulfilled.reason ?? 'verification_failed',
+            amountMinor: tx.amountMinor,
+            currency: tx.currency,
+          });
+          outcome = fulfilled.reason ?? 'verification_failed';
+        } else if (fulfilled.alreadyProcessed) {
+          outcome = 'duplicate_transaction';
+        } else {
+          recordLedger('payment.succeeded', {
+            reference,
+            amountMinor: tx.amountMinor,
+            currency: tx.currency,
+            channel: tx.channel,
+          });
+          emailSummary = `THREADGLASS Paystack payment verified for workspace ${tenantId}: ${fulfilled.plan ?? previous.plan} (${tx.amountMinor} ${tx.currency}).`;
+        }
+      } else {
+        // Renewal or subscription charge that was not created through our
+        // checkout initializer: verify against current plan/interval.
+        const plan = metadata.plan === 'professional' || metadata.plan === 'enterprise'
+          ? metadata.plan
+          : previous.plan;
+        const interval =
+          normalizeBillingInterval(metadata.interval) ?? previous.interval ?? 'month';
+        if (!BILLING_CATALOG[plan].paid) {
+          outcome = 'ignored_non_billable_charge';
+          break;
+        }
+        const expectedMinor = getPlanPrice(plan, interval)?.amountCents
+          ? Math.round(
+              getPlanPrice(plan, interval)!.amountCents *
+                (transactionCurrencyRate(tx.currency)),
+            )
+          : tx.amountMinor;
+        if (tx.amountMinor < expectedMinor || tx.currency !== normalizePaystackCurrency(data.currency)) {
+          recordLedger('checkout.verification_failed', {
+            reference,
+            reason: 'amount_or_currency_mismatch',
+            amountMinor: tx.amountMinor,
+            currency: tx.currency,
+          });
+          outcome = 'amount_or_currency_mismatch';
+          break;
+        }
+        const syntheticRef = reference || createPaystackReference(tenantId);
+        await saveBillingTransaction(db, {
+          reference: syntheticRef,
+          tenantId,
+          plan,
+          interval,
+          currency: tx.currency,
+          amountMinor: tx.amountMinor,
+          kind: previous.currentPeriodEnd ? 'renewal' : 'checkout',
+          status: 'pending',
+          createdBy: 'paystack-webhook',
+          email: tx.customerEmail ?? previous.billingEmail ?? '',
+          createdAt: nowIso,
+        });
+        const fulfilled = await fulfillPaystackTransaction(db, syntheticRef, tx, {
+          uid: null,
+          source: 'paystack',
+        });
+        recordLedger('payment.succeeded', {
+          reference: syntheticRef,
+          amountMinor: tx.amountMinor,
+          currency: tx.currency,
+          channel: tx.channel,
+        });
+        outcome = fulfilled.activated ? 'processed' : fulfilled.reason ?? 'verification_failed';
+      }
+      break;
+    }
+    case 'charge.failed': {
+      const tx = normalizePaystackTransaction(data);
+      const metadata =
+        data.metadata && typeof data.metadata === 'object' && !Array.isArray(data.metadata)
+          ? (data.metadata as Record<string, unknown>)
+          : {};
+      const reference = tx.reference || (typeof metadata.reference === 'string' ? metadata.reference : '');
+      if (reference) {
+        await db.collection('billingTransactions').doc(reference).set(
+          {
+            status: 'failed',
+            channel: tx.channel,
+            gatewayResponse: tx.gatewayResponse,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+      }
+      const txSnap = reference ? await db.collection('billingTransactions').doc(reference).get() : null;
+      const kind = txSnap?.exists ? (txSnap.data() as BillingTransactionRecord).kind : 'checkout';
+      if (kind !== 'checkout' && previous.status === 'active') {
+        await updateTenantBillingState(db, tenantId, {
+          status: 'past_due',
+          lastPaymentStatus: 'failed',
+          graceUntil: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+        });
+      } else {
+        await updateTenantBillingState(db, tenantId, { lastPaymentStatus: 'failed' });
+      }
+      recordLedger('payment.failed', {
+        reference,
+        amountMinor: tx.amountMinor,
+        currency: tx.currency,
+        reason: tx.gatewayResponse,
+      });
+      if (kind !== 'checkout') {
+        recordLedger('invoice.payment_failed', {
+          reference,
+          amountMinor: tx.amountMinor,
+          currency: tx.currency,
+        });
+      }
+      emailSummary = `THREADGLASS Paystack payment failed for workspace ${tenantId} (${tx.amountMinor} ${tx.currency}): ${tx.gatewayResponse || 'declined'}.`;
+      break;
+    }
+    case 'subscription.create': {
+      const subscriptionCode =
+        typeof data.subscription_code === 'string' ? data.subscription_code : null;
+      const customer =
+        data.customer && typeof data.customer === 'object'
+          ? (data.customer as Record<string, unknown>)
+          : {};
+      const customerCode =
+        typeof customer.customer_code === 'string' ? customer.customer_code : previous.paystackCustomerCode;
+      const planObj =
+        data.plan && typeof data.plan === 'object' ? (data.plan as Record<string, unknown>) : {};
+      const planCode = typeof planObj.plan_code === 'string' ? planObj.plan_code : previous.paystackPlanCode;
+      const interval = normalizeBillingInterval(planObj.interval) ?? previous.interval;
+      const statusRaw = String(data.status || 'active');
+      const status = mapPaystackSubscriptionStatus(statusRaw);
+      const nextPayment = typeof data.next_payment_date === 'string' ? data.next_payment_date : null;
+      if (subscriptionCode) {
+        await db.collection('billingSubscriptions').doc(subscriptionCode).set(
+          {
+            subscriptionCode,
+            tenantId,
+            customerCode,
+            planCode,
+            status,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+      }
+      if (customerCode) {
+        await db.collection('billingCustomers').doc(customerCode).set(
+          {
+            customerCode,
+            tenantId,
+            email: typeof customer.email === 'string' ? customer.email : previous.paystackCustomerEmail,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+      }
+      await updateTenantBillingState(db, tenantId, {
+        provider: 'paystack',
+        status,
+        paystackSubscriptionCode: subscriptionCode ?? previous.paystackSubscriptionCode,
+        paystackPlanCode: planCode ?? previous.paystackPlanCode,
+        paystackCustomerCode: customerCode ?? previous.paystackCustomerCode,
+        paystackCustomerEmail:
+          typeof customer.email === 'string' ? customer.email : previous.paystackCustomerEmail,
+        interval: interval ?? previous.interval,
+        currentPeriodEnd:
+          nextPayment && Number.isFinite(Date.parse(nextPayment))
+            ? new Date(nextPayment).toISOString()
+            : previous.currentPeriodEnd,
+      });
+      recordLedger('subscription.created', { plan: previous.plan, interval: interval ?? undefined });
+      recordLedger('subscription.activated', { plan: previous.plan, interval: interval ?? undefined });
+      break;
+    }
+    case 'subscription.not_renew': {
+      await updateTenantBillingState(db, tenantId, { cancelAtPeriodEnd: true });
+      recordLedger('subscription.cancel_scheduled', {
+        currentPeriodEnd: previous.currentPeriodEnd ?? undefined,
+      });
+      break;
+    }
+    case 'subscription.disable': {
+      const status = 'canceled';
+      await updateTenantBillingState(db, tenantId, {
+        status,
+        cancelAtPeriodEnd: false,
+        canceledAt: nowIso,
+      });
+      const subscriptionCode =
+        typeof data.subscription_code === 'string' ? data.subscription_code : previous.paystackSubscriptionCode;
+      if (subscriptionCode) {
+        await db.collection('billingSubscriptions').doc(subscriptionCode).set(
+          { status: 'disabled', disabledAt: nowIso, updatedAt: FieldValue.serverTimestamp() },
+          { merge: true },
+        );
+      }
+      recordLedger('subscription.canceled', { plan: previous.plan });
+      recordLedger('subscription.disabled', { subscriptionCode: subscriptionCode ?? undefined });
+      const periodEndMs = previous.currentPeriodEnd ? Date.parse(previous.currentPeriodEnd) : NaN;
+      if (!Number.isFinite(periodEndMs) || periodEndMs <= Date.now()) {
+        await updateTenantPlan(db, tenantId, 'foundation');
+        await updateTenantBillingState(db, tenantId, { plan: 'foundation' });
+        recordLedger('plan.downgraded', { from: previous.plan, to: 'foundation' });
+      }
+      emailSummary = `THREADGLASS Paystack subscription disabled for workspace ${tenantId}.`;
+      break;
+    }
+    case 'subscription.enable': {
+      const status = mapPaystackSubscriptionStatus(data.status || 'active');
+      await updateTenantBillingState(db, tenantId, {
+        status: status === 'canceled' ? 'active' : status,
+        cancelAtPeriodEnd: false,
+        canceledAt: null,
+      });
+      recordLedger('subscription.resumed', { plan: previous.plan });
+      break;
+    }
+    case 'invoice.create':
+    case 'invoice.update':
+    case 'invoice.payment_required':
+    case 'invoice.payment_failed': {
+      const invoice = paystackInvoiceFromEvent(data);
+      let status = invoice.status;
+      if (event.event === 'invoice.payment_failed') status = 'failed';
+      const normalized = { ...invoice, status } as NormalizedPaystackInvoice;
+      if (normalized.invoiceId) await upsertInvoiceRecord(db, tenantId, normalized);
+      const amountMinor = normalized.amountPaid || normalized.amountDue;
+      if (event.event === 'invoice.payment_failed' || status === 'failed') {
+        await updateTenantBillingState(db, tenantId, {
+          lastPaymentStatus: 'failed',
+          lastInvoiceId: normalized.invoiceId || previous.lastInvoiceId,
+          status: 'past_due',
+          graceUntil: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+        });
+        recordLedger('invoice.payment_failed', {
+          invoiceId: normalized.invoiceId,
+          amountMinor,
+          currency: normalized.currency,
+        });
+        emailSummary = `THREADGLASS invoice ${normalized.number ?? normalized.invoiceId} payment failed for workspace ${tenantId} (${amountMinor} ${normalized.currency}).`;
+      } else if (status === 'paid') {
+        const interval = previous.interval ?? 'month';
+        const periodEnd =
+          normalized.periodEnd && Number.isFinite(Date.parse(normalized.periodEnd))
+            ? new Date(normalized.periodEnd).toISOString()
+            : addPeriod(previous.currentPeriodEnd, interval);
+        const customerCode = normalized.customerCode ?? previous.paystackCustomerCode;
+        const subscriptionCode = normalized.subscriptionCode ?? previous.paystackSubscriptionCode;
+        if (customerCode) {
+          await db.collection('billingCustomers').doc(customerCode).set(
+            { customerCode, tenantId, email: normalized.customerEmail, updatedAt: FieldValue.serverTimestamp() },
+            { merge: true },
+          );
+        }
+        if (subscriptionCode) {
+          await db.collection('billingSubscriptions').doc(subscriptionCode).set(
+            { subscriptionCode, tenantId, customerCode, updatedAt: FieldValue.serverTimestamp() },
+            { merge: true },
+          );
+        }
+        await updateTenantBillingState(db, tenantId, {
+          provider: 'paystack',
+          status: 'active',
+          cancelAtPeriodEnd: false,
+          canceledAt: null,
+          trialEndsAt: null,
+          trialUsed: true,
+          lastInvoiceId: normalized.invoiceId || previous.lastInvoiceId,
+          lastPaymentStatus: 'paid',
+          graceUntil: null,
+          paystackCustomerCode: customerCode,
+          paystackSubscriptionCode: subscriptionCode,
+          paystackCustomerEmail: normalized.customerEmail ?? previous.paystackCustomerEmail,
+          billingEmail: normalized.customerEmail ?? previous.billingEmail,
+          currentPeriodEnd: periodEnd,
+          paystackReference: normalized.paymentReference ?? previous.paystackReference,
+        });
+        await updateTenantPlan(db, tenantId, previous.plan);
+        recordLedger('invoice.paid', {
+          invoiceId: normalized.invoiceId,
+          amountMinor,
+          currency: normalized.currency,
+        });
+        recordLedger('invoice.payment_succeeded', {
+          invoiceId: normalized.invoiceId,
+          amountMinor,
+          currency: normalized.currency,
+        });
+        recordLedger('subscription.renewed', {
+          plan: previous.plan,
+          interval,
+          amountMinor,
+          currency: normalized.currency,
+        });
+        emailSummary = `THREADGLASS invoice ${normalized.number ?? normalized.invoiceId} paid for workspace ${tenantId}: ${amountMinor} ${normalized.currency}.`;
+      } else if (event.event === 'invoice.update' || event.event === 'invoice.create') {
+        recordLedger('invoice.created', {
+          invoiceId: normalized.invoiceId,
+          amountMinor: normalized.amountDue,
+          currency: normalized.currency,
+          status: normalized.status,
+        });
+        await updateTenantBillingState(db, tenantId, {
+          lastInvoiceId: normalized.invoiceId || previous.lastInvoiceId,
+        });
+      }
+      break;
+    }
+    case 'refund.processed':
+    case 'refund.pending':
+    case 'refund.failed': {
+      const status = event.event === 'refund.failed' ? 'failed' : event.event === 'refund.pending' ? 'pending' : 'processed';
+      recordLedger('refund.created', {
+        amountMinor: typeof data.amount === 'number' ? data.amount : undefined,
+        currency: normalizePaystackCurrency(data.currency),
+        status,
+        reference: typeof data.reference === 'string' ? data.reference : undefined,
+      });
+      break;
+    }
+    case 'charge.dispute.create':
+    case 'charge.dispute.resolve': {
+      const isOpen = event.event === 'charge.dispute.create';
+      recordLedger(isOpen ? 'dispute.created' : 'dispute.closed', {
+        amountMinor: typeof data.amount === 'number' ? data.amount : undefined,
+        currency: normalizePaystackCurrency(data.currency),
+        status: typeof data.resolution === 'string' ? data.resolution : typeof data.status === 'string' ? data.status : undefined,
+      });
+      if (isOpen) {
+        emailSummary = `THREADGLASS Paystack payment dispute opened for workspace ${tenantId}.`;
+      }
+      break;
+    }
+    default:
+      outcome = 'ignored';
+      break;
+  }
+
+  for (const entry of ledger) {
+    await appendBillingEvent(db, {
+      tenantId,
+      type: entry.type,
+      source: 'paystack',
+      providerEventId: event.id,
+      summary: entry.summary ?? summarizeBillingEventData(entry.type, entry.data),
+      data: { paystackEvent: event.event, ...entry.data },
+    });
+  }
+  if (emailSummary) {
+    emailNotifier.enqueue('billing_event', emailSummary);
+  }
+  return {
+    outcome,
+    ledgerTypes: ledger.map((entry) => entry.type),
+    summary: ledger[0]?.summary ?? `${event.event} processed`,
+  };
+}
+
+function transactionCurrencyRate(currency: PaystackCurrency): number {
+  switch (currency) {
+    case 'NGN':
+      return 1580;
+    case 'GHS':
+      return 15.2;
+    case 'KES':
+      return 129;
+    case 'ZAR':
+      return 18.4;
+    default:
+      return 1;
+  }
 }

@@ -2,7 +2,8 @@ import { auth } from './client';
 import type {
   BillingEventRecord,
   BillingInterval,
-  NormalizedInvoice,
+  NormalizedPaystackInvoice,
+  PaystackCurrency,
   PlanUsageEvaluation,
   PlanUsageSnapshot,
   TenantBillingState,
@@ -52,21 +53,41 @@ export interface BillingSummaryResponse {
   usage: PlanUsageSnapshot;
   evaluation: PlanUsageEvaluation;
   canManageBilling: boolean;
-  stripe: {
+  trialAvailable: boolean;
+  trialDays: number;
+  paystack: {
     configured: boolean;
+    mode: 'live' | 'test' | 'unconfigured';
     webhookConfigured: boolean;
+    publicKey: string | null;
   };
-  invoices: NormalizedInvoice[];
+  currencies: Array<{ code: PaystackCurrency; symbol: string; label: string; rateFromUsd: number; minorFactor: number }>;
+  invoices: NormalizedPaystackInvoice[];
   events: BillingEventRecord[];
 }
 
 export interface BillingPlansResponse {
   currency: string;
+  currencies: Array<{ code: PaystackCurrency; symbol: string; label: string; rateFromUsd: number; minorFactor: number }>;
   plans: Array<Record<string, unknown>>;
   provider: {
+    name: 'paystack';
     configured: boolean;
+    mode: 'live' | 'test' | 'unconfigured';
     webhookConfigured: boolean;
+    publicKey: string | null;
   };
+}
+
+export interface PaystackCheckoutResponse {
+  mode: 'checkout' | 'renewal' | 'change';
+  provider: 'paystack';
+  reference: string;
+  url: string;
+  amountMinor: number;
+  currency: PaystackCurrency;
+  kind: 'checkout' | 'renewal' | 'change';
+  changed?: boolean;
 }
 
 export async function getBillingSummary(tenantId: string): Promise<BillingSummaryResponse> {
@@ -93,21 +114,12 @@ export async function createBillingCheckout(params: {
   tenantId: string;
   plan: Exclude<TenantPlan, 'foundation'>;
   interval: BillingInterval;
+  currency?: PaystackCurrency;
   email?: string;
-}): Promise<
-  | { mode: 'checkout'; sessionId: string; url: string }
-  | { mode: 'updated'; subscriptionId: string }
-> {
+}): Promise<PaystackCheckoutResponse> {
   return billingRequest('/api/v1/billing/checkout', {
     method: 'POST',
     body: JSON.stringify(params),
-  });
-}
-
-export async function openBillingPortal(tenantId: string): Promise<{ url: string }> {
-  return billingRequest('/api/v1/billing/portal', {
-    method: 'POST',
-    body: JSON.stringify({ tenantId }),
   });
 }
 
@@ -115,8 +127,36 @@ export async function changeBillingPlan(params: {
   tenantId: string;
   plan: Exclude<TenantPlan, 'foundation'>;
   interval: BillingInterval;
-}): Promise<{ changed: boolean; subscriptionId: string; pendingWebhookSync: boolean }> {
+  currency?: PaystackCurrency;
+}): Promise<PaystackCheckoutResponse> {
   return billingRequest('/api/v1/billing/subscription/change', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function startBillingTrial(params: {
+  tenantId: string;
+  plan: Exclude<TenantPlan, 'foundation'>;
+  interval: BillingInterval;
+}): Promise<{ started: boolean; plan: TenantPlan; interval: BillingInterval; trialEndsAt: string }> {
+  return billingRequest('/api/v1/billing/trial', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function verifyBillingPayment(params: {
+  tenantId: string;
+  reference: string;
+}): Promise<{
+  status: string;
+  activated: boolean;
+  alreadyProcessed?: boolean;
+  plan?: TenantPlan;
+  reason?: string;
+}> {
+  return billingRequest('/api/v1/billing/verify', {
     method: 'POST',
     body: JSON.stringify(params),
   });
@@ -139,8 +179,8 @@ export async function resumeBillingSubscription(tenantId: string): Promise<{ res
   });
 }
 
-export async function getBillingInvoices(tenantId: string): Promise<NormalizedInvoice[]> {
-  const data = await billingRequest<{ invoices: NormalizedInvoice[] }>(
+export async function getBillingInvoices(tenantId: string): Promise<NormalizedPaystackInvoice[]> {
+  const data = await billingRequest<{ invoices: NormalizedPaystackInvoice[] }>(
     `/api/v1/billing/invoices?tenantId=${encodeURIComponent(tenantId)}`,
   );
   return data.invoices ?? [];

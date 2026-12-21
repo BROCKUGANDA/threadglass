@@ -16,36 +16,42 @@ import {
   DEFAULT_NEW_TENANT_PLAN,
   getPlanEntitlements,
   isTenantPlan,
+  type TenantPlan,
 } from './src/engine/plans.ts';
 import {
   BILLING_CATALOG,
   BILLING_PLAN_ORDER,
   DEFAULT_TENANT_BILLING_STATE,
+  PAYSTACK_CURRENCIES,
   computeQuote,
+  computeRetainedValueCreditUsdCents,
+  convertUsdCentsToMinor,
   evaluatePlanUsage,
   getEffectivePlan,
   getPlanPrice,
+  normalizeBillingInterval,
+  normalizePaystackCurrency,
   type TenantBillingState,
 } from './src/engine/billing.ts';
 import {
-  StripeApiError,
+  PaystackApiError,
   appendBillingEvent,
-  cancelStripeSubscription,
-  changeSubscriptionPlan,
-  createCheckoutSession,
-  createPortalSession,
-  ensureStripeCustomer,
+  createPaystackReference,
+  expireBillingIfDue,
+  fulfillPaystackTransaction,
   getTenantBillingState,
   getUsageSnapshot,
-  isStripeConfigured,
+  initializePaystackTransaction,
+  isPaystackConfigured,
   listTenantBillingEvents,
   listTenantInvoices,
-  parseStripeEvent,
-  processStripeEvent,
-  readStripeConfig,
-  resumeStripeSubscription,
+  parsePaystackWebhook,
+  processPaystackEvent,
+  readPaystackConfig,
+  saveBillingTransaction,
   saveUsageSnapshot,
   updateTenantBillingState,
+  verifyPaystackTransaction,
 } from './server/billing.ts';
 import firebaseConfig from './firebase-applet-config.json' with { type: 'json' };
 import { configureSharedEmailQueue, emailNotifier } from './server/emailNotifier.ts';
@@ -259,10 +265,12 @@ async function getTenantBillingContext(tenantId: string): Promise<{
 } | null> {
   const db = getAdminFirestore();
   if (!db) return null;
+  const billing = await expireBillingIfDue(db, tenantId).catch(async () =>
+    getTenantBillingState(db, tenantId),
+  );
   const snap = await db.collection('tenants').doc(tenantId).get();
   if (!snap.exists) return null;
   const record = snap.data() as Record<string, unknown>;
-  const billing = await getTenantBillingState(db, tenantId);
   const storedPlan = normalizeStoredPlan(record.plan);
   return {
     record,
@@ -298,8 +306,8 @@ async function loadTenantUsageSnapshot(
   };
 }
 
-function stripeRouteError(res: Response, error: unknown): Response {
-  if (error instanceof StripeApiError) {
+function billingRouteError(res: Response, error: unknown): Response {
+  if (error instanceof PaystackApiError) {
     const status = error.status === 400 || error.status === 422 ? error.status : error.status === 404 ? 404 : 503;
     return res.status(status).json({ error: error.message, code: error.code });
   }
@@ -882,8 +890,8 @@ async function startServer() {
     next();
   });
 
-  // Stripe webhooks are authenticated by HMAC signature, not browser origin,
-  // and need the raw request body for signature verification.
+  // Paystack webhooks are authenticated by HMAC-SHA512 signature, not browser
+  // origin, and need the raw request body for signature verification.
   app.post(
     '/api/v1/billing/webhook',
     express.raw({ type: 'application/json', limit: '512kb' }),
@@ -898,19 +906,21 @@ async function startServer() {
       ) {
         return;
       }
-      const stripeConfig = readStripeConfig(process.env);
+      const paystackConfig = readPaystackConfig(process.env);
       let event;
       try {
         const rawBody = Buffer.isBuffer(req.body)
           ? req.body
           : Buffer.from(typeof req.body === 'string' ? req.body : '');
-        event = parseStripeEvent(
+        event = parsePaystackWebhook(
           rawBody,
-          typeof req.headers['stripe-signature'] === 'string' ? req.headers['stripe-signature'] : undefined,
-          stripeConfig.webhookSecret,
+          typeof req.headers['x-paystack-signature'] === 'string'
+            ? req.headers['x-paystack-signature']
+            : undefined,
+          paystackConfig.webhookSecret,
         );
       } catch (error) {
-        if (error instanceof StripeApiError) {
+        if (error instanceof PaystackApiError) {
           return res.status(error.status).json({ error: error.message, code: error.code });
         }
         throw error;
@@ -923,7 +933,7 @@ async function startServer() {
           retryable: true,
         });
       }
-      const result = await processStripeEvent(db, event);
+      const result = await processPaystackEvent(db, event);
       return res.json({ received: true, duplicate: result.duplicate, outcome: result.outcome });
     }),
   );
@@ -1865,6 +1875,7 @@ Analyst question: ${safeQuery}`;
     tenantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
     plan: z.enum(['professional', 'enterprise']),
     interval: z.enum(['month', 'year']).default('month'),
+    currency: z.enum(['USD', 'NGN', 'GHS', 'KES', 'ZAR']).default('USD'),
     email: z.string().trim().email().max(254).optional(),
   });
   const BillingTenantActionSchema = z.object({
@@ -1875,6 +1886,16 @@ Analyst question: ${safeQuery}`;
     tenantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
     plan: z.enum(['professional', 'enterprise']),
     interval: z.enum(['month', 'year']).default('month'),
+    currency: z.enum(['USD', 'NGN', 'GHS', 'KES', 'ZAR']).default('USD'),
+  });
+  const BillingTrialSchema = z.object({
+    tenantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+    plan: z.enum(['professional', 'enterprise']),
+    interval: z.enum(['month', 'year']).default('month'),
+  });
+  const BillingVerifySchema = z.object({
+    tenantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
+    reference: z.string().trim().min(4).max(160),
   });
   const BillingUsageSchema = z.object({
     tenantId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/),
@@ -2337,31 +2358,177 @@ Analyst question: ${safeQuery}`;
     }),
   );
 
-  // --- Commercial billing & subscription lifecycle -------------------------
+  // --- Commercial billing & subscription lifecycle (Paystack) --------------
+  const initiatePaystackCheckout = async (
+    db: Firestore,
+    caller: { uid: string; email: string | null },
+    tenantId: string,
+    context: {
+      record: Record<string, unknown>;
+      storedPlan: TenantPlan;
+      effectivePlan: TenantPlan;
+      billing: TenantBillingState;
+    },
+    input: {
+      plan: 'professional' | 'enterprise';
+      interval: 'month' | 'year';
+      currency?: string;
+      email?: string;
+    },
+  ) => {
+    const config = readPaystackConfig(process.env);
+    if (!isPaystackConfigured(config)) {
+      throw new PaystackApiError(
+        503,
+        'billing_not_configured',
+        'Paystack billing is not configured on this deployment. Set PAYSTACK_SECRET_KEY and PAYSTACK_WEBHOOK_SECRET.',
+      );
+    }
+    const currency = normalizePaystackCurrency(input.currency);
+    const nowMs = Date.now();
+    const activePaid =
+      context.billing.provider === 'paystack' &&
+      ['active', 'past_due'].includes(context.billing.status) &&
+      Boolean(context.billing.currentPeriodEnd && Date.parse(context.billing.currentPeriodEnd) > nowMs);
+    const activeTrial =
+      context.billing.provider === 'trial' &&
+      context.billing.status === 'trialing' &&
+      Boolean(context.billing.currentPeriodEnd && Date.parse(context.billing.currentPeriodEnd) > nowMs);
+    const samePlan = context.storedPlan === input.plan && context.billing.interval === input.interval;
+    let kind: 'checkout' | 'renewal' | 'change';
+    if (activeTrial) kind = 'checkout';
+    else if (activePaid) kind = samePlan ? 'renewal' : 'change';
+    else kind = 'checkout';
+    const baseUsdCents = getPlanPrice(input.plan, input.interval)?.amountCents ?? 0;
+    let chargeUsdCents = baseUsdCents;
+    if (kind === 'change' && activePaid) {
+      const credit = computeRetainedValueCreditUsdCents({
+        currentPlan: context.storedPlan,
+        currentInterval: context.billing.interval ?? input.interval,
+        currentPeriodEnd: context.billing.currentPeriodEnd,
+        nowMs,
+      });
+      chargeUsdCents = Math.max(100, baseUsdCents - credit);
+    }
+    let amountMinor = convertUsdCentsToMinor(chargeUsdCents, currency);
+    if (amountMinor < 100) amountMinor = 100;
+    const email = (input.email || caller.email || context.billing.billingEmail || '').trim();
+    if (!email) {
+      throw new PaystackApiError(422, 'billing_email_required', 'A billing email is required to initialize Paystack checkout.');
+    }
+    const reference = createPaystackReference(tenantId);
+    const slug = typeof context.record.slug === 'string' ? context.record.slug : tenantId;
+    const callbackUrl = `${config.appUrl}/?billing=success&tenant=${encodeURIComponent(slug)}&reference=${encodeURIComponent(reference)}`;
+    const metadata = {
+      tenantId,
+      plan: input.plan,
+      interval: input.interval,
+      currency,
+      kind,
+      fromPlan: kind === 'change' ? context.storedPlan : undefined,
+      reference,
+      custom_fields: [
+        {
+          display_name: 'Workspace',
+          variable_name: 'workspace',
+          value: typeof context.record.name === 'string' ? context.record.name : tenantId,
+        },
+        {
+          display_name: 'Plan',
+          variable_name: 'plan',
+          value: `${BILLING_CATALOG[input.plan].name} (${input.interval})`,
+        },
+      ],
+    };
+    await saveBillingTransaction(db, {
+      reference,
+      tenantId,
+      plan: input.plan,
+      interval: input.interval,
+      currency,
+      amountMinor,
+      kind,
+      fromPlan: context.storedPlan,
+      status: 'pending',
+      createdBy: caller.uid,
+      email,
+      createdAt: new Date(nowMs).toISOString(),
+    });
+    const init = await initializePaystackTransaction(config, {
+      email,
+      amountMinor,
+      currency,
+      reference,
+      callbackUrl,
+      metadata,
+    });
+    await db.collection('billingTransactions').doc(reference).set(
+      {
+        authorizationUrl: init.authorizationUrl,
+        accessCode: init.accessCode,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+    await updateTenantBillingState(db, tenantId, { billingEmail: email });
+    await appendBillingEvent(db, {
+      tenantId,
+      type: 'checkout.initialized',
+      source: 'app',
+      actorUid: caller.uid,
+      summary: `Paystack checkout initialized for ${BILLING_CATALOG[input.plan].name} (${input.interval}) — ${amountMinor} minor units ${currency}.`,
+      data: {
+        reference,
+        kind,
+        plan: input.plan,
+        interval: input.interval,
+        amountMinor,
+        currency,
+        from: context.storedPlan,
+      },
+    });
+    return {
+      mode: kind,
+      provider: 'paystack',
+      reference,
+      url: init.authorizationUrl,
+      amountMinor,
+      currency,
+      kind,
+    };
+  };
+
   app.get(
     '/api/v1/billing/plans',
     asyncHandler(async (_req: Request, res: Response) => {
-      const config = readStripeConfig(process.env);
+      const config = readPaystackConfig(process.env);
       const plans = BILLING_PLAN_ORDER.map((plan) => {
         const definition = BILLING_CATALOG[plan];
-        const monthlyPrice = getPlanPrice(plan, 'month');
-        const annualPrice = getPlanPrice(plan, 'year');
         return {
           ...definition,
           monthlyQuote: computeQuote(plan, 'month'),
           annualQuote: computeQuote(plan, 'year'),
-          envPriceConfigured: {
-            month: Boolean(monthlyPrice && process.env[monthlyPrice.envKey]),
-            year: Boolean(annualPrice && process.env[annualPrice.envKey]),
-          },
+          quotesByCurrency: Object.fromEntries(
+            Object.keys(PAYSTACK_CURRENCIES).map((currency) => [
+              currency,
+              {
+                month: computeQuote(plan, 'month', 0, currency as keyof typeof PAYSTACK_CURRENCIES),
+                year: computeQuote(plan, 'year', 0, currency as keyof typeof PAYSTACK_CURRENCIES),
+              },
+            ]),
+          ),
         };
       });
       return res.json({
         currency: 'usd',
+        currencies: Object.values(PAYSTACK_CURRENCIES),
         plans,
         provider: {
-          configured: isStripeConfigured(config),
+          name: 'paystack',
+          configured: isPaystackConfigured(config),
+          mode: config.mode,
           webhookConfigured: Boolean(config.webhookSecret),
+          publicKey: config.publicKey,
         },
       });
     }),
@@ -2391,7 +2558,16 @@ Analyst question: ${safeQuery}`;
         canManageBilling ? listTenantBillingEvents(db, tenantId) : Promise.resolve([]),
       ]);
       const evaluation = evaluatePlanUsage(context.effectivePlan, usage);
-      const config = readStripeConfig(process.env);
+      const config = readPaystackConfig(process.env);
+      const nowMs = Date.now();
+      const hasActivePaid =
+        context.billing.provider === 'paystack' &&
+        ['active', 'past_due'].includes(context.billing.status) &&
+        Boolean(context.billing.currentPeriodEnd && Date.parse(context.billing.currentPeriodEnd) > nowMs);
+      const hasActiveTrial =
+        context.billing.provider === 'trial' &&
+        context.billing.status === 'trialing' &&
+        Boolean(context.billing.currentPeriodEnd && Date.parse(context.billing.currentPeriodEnd) > nowMs);
       return res.json({
         tenantId,
         tenantName: typeof context.record.name === 'string' ? context.record.name : tenantId,
@@ -2402,10 +2578,15 @@ Analyst question: ${safeQuery}`;
         usage,
         evaluation,
         canManageBilling,
-        stripe: {
-          configured: isStripeConfigured(config),
+        trialAvailable: !context.billing.trialUsed && !hasActivePaid && !hasActiveTrial && context.effectivePlan === 'foundation',
+        trialDays: 14,
+        paystack: {
+          configured: isPaystackConfigured(config),
+          mode: config.mode,
           webhookConfigured: Boolean(config.webhookSecret),
+          publicKey: config.publicKey,
         },
+        currencies: Object.values(PAYSTACK_CURRENCIES),
         invoices,
         events,
       });
@@ -2469,6 +2650,71 @@ Analyst question: ${safeQuery}`;
   );
 
   app.post(
+    '/api/v1/billing/trial',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, billingApiRateLimiter, `billing:${req.ip || 'local'}`, 'Too many billing requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const parsed = BillingTrialSchema.safeParse(req.body ?? {});
+      if (!parsed.success) return res.status(400).json({ error: 'Invalid trial request', details: parsed.error.issues });
+      const db = getAdminFirestore();
+      if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
+      const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
+      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
+        return res.status(403).json({ error: 'Workspace owner membership is required to manage billing.', code: 'billing_admin_required' });
+      }
+      const context = await getTenantBillingContext(parsed.data.tenantId);
+      if (!context) return res.status(404).json({ error: 'Tenant not found' });
+      if (context.billing.trialUsed) {
+        return res.status(409).json({ error: 'The 14-day trial has already been used on this workspace.', code: 'trial_already_used' });
+      }
+      if (context.effectivePlan !== 'foundation') {
+        return res.status(409).json({ error: 'A paid plan or active trial already applies to this workspace.', code: 'subscription_active' });
+      }
+      const now = new Date();
+      const trialEndsAt = new Date(now.getTime() + 14 * 86_400_000).toISOString();
+      await updateTenantBillingState(db, parsed.data.tenantId, {
+        provider: 'trial',
+        status: 'trialing',
+        plan: parsed.data.plan,
+        interval: parsed.data.interval,
+        trialUsed: true,
+        trialEndsAt,
+        currentPeriodStart: now.toISOString(),
+        currentPeriodEnd: trialEndsAt,
+        cancelAtPeriodEnd: false,
+        canceledAt: null,
+        graceUntil: null,
+        lastPaymentStatus: null,
+        paystackReference: null,
+      });
+      await db.collection('tenants').doc(parsed.data.tenantId).set(
+        { plan: parsed.data.plan, updatedAt: FieldValue.serverTimestamp() },
+        { merge: true },
+      );
+      await appendBillingEvent(db, {
+        tenantId: parsed.data.tenantId,
+        type: 'subscription.trial_started',
+        source: 'app',
+        actorUid: caller.uid,
+        summary: `14-day trial started on ${BILLING_CATALOG[parsed.data.plan].name} (${parsed.data.interval}).`,
+        data: { plan: parsed.data.plan, interval: parsed.data.interval, trialEndsAt, from: context.storedPlan },
+      });
+      if (context.storedPlan !== parsed.data.plan) {
+        await appendBillingEvent(db, {
+          tenantId: parsed.data.tenantId,
+          type: 'plan.changed',
+          source: 'app',
+          actorUid: caller.uid,
+          summary: `Plan changed from ${context.storedPlan} to ${parsed.data.plan} for trial.`,
+          data: { from: context.storedPlan, to: parsed.data.plan },
+        });
+      }
+      return res.status(201).json({ started: true, plan: parsed.data.plan, interval: parsed.data.interval, trialEndsAt });
+    }),
+  );
+
+  app.post(
     '/api/v1/billing/checkout',
     asyncHandler(async (req: Request, res: Response) => {
       if (!(await enforceRateLimit(res, billingApiRateLimiter, `billing:${req.ip || 'local'}`, 'Too many billing requests.'))) return;
@@ -2484,116 +2730,88 @@ Analyst question: ${safeQuery}`;
       }
       const context = await getTenantBillingContext(parsed.data.tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found' });
-      const config = readStripeConfig(process.env);
-      if (!isStripeConfigured(config)) {
-        return res.status(503).json({
-          error: 'Stripe billing is not configured on this deployment. Contact AI AZIMARA to enable self-serve billing or provision a plan.',
-          code: 'billing_not_configured',
-          retryable: true,
-        });
-      }
       try {
-        const activeSubscription =
-          context.billing.stripeSubscriptionId &&
-          ['active', 'trialing', 'past_due'].includes(context.billing.status);
-        if (activeSubscription) {
-          await changeSubscriptionPlan(config, process.env, {
-            subscriptionId: context.billing.stripeSubscriptionId!,
-            tenantId: parsed.data.tenantId,
-            plan: parsed.data.plan,
-            interval: parsed.data.interval,
-          });
-          await updateTenantBillingState(db, parsed.data.tenantId, {
-            provider: 'stripe',
-            plan: parsed.data.plan,
-            interval: parsed.data.interval,
-            cancelAtPeriodEnd: false,
-          });
-          await appendBillingEvent(db, {
-            tenantId: parsed.data.tenantId,
-            type: 'subscription.change_requested',
-            source: 'app',
-            actorUid: caller.uid,
-            summary: `Plan change requested: ${context.effectivePlan} → ${parsed.data.plan} (${parsed.data.interval}).`,
-            data: { from: context.effectivePlan, to: parsed.data.plan, interval: parsed.data.interval },
-          });
-          return res.json({ mode: 'updated', subscriptionId: context.billing.stripeSubscriptionId });
-        }
-        const customerId = await ensureStripeCustomer(db, config, {
-          tenantId: parsed.data.tenantId,
-          tenantName: typeof context.record.name === 'string' ? context.record.name : parsed.data.tenantId,
-          email: caller.email || parsed.data.email || undefined,
-          existingCustomerId: context.billing.stripeCustomerId,
-        });
-        await updateTenantBillingState(db, parsed.data.tenantId, {
-          provider: 'stripe',
-          stripeCustomerId: customerId,
-          billingEmail: caller.email || parsed.data.email || context.billing.billingEmail,
-        });
-        const session = await createCheckoutSession(config, process.env, {
-          tenantId: parsed.data.tenantId,
-          tenantSlug: typeof context.record.slug === 'string' ? context.record.slug : parsed.data.tenantId,
-          tenantName: typeof context.record.name === 'string' ? context.record.name : parsed.data.tenantId,
+        const result = await initiatePaystackCheckout(db, caller, parsed.data.tenantId, context, {
           plan: parsed.data.plan,
           interval: parsed.data.interval,
-          customerId,
-          email: caller.email || parsed.data.email,
+          currency: parsed.data.currency,
+          email: parsed.data.email,
         });
-        await appendBillingEvent(db, {
-          tenantId: parsed.data.tenantId,
-          type: 'checkout.session.created',
-          source: 'app',
-          actorUid: caller.uid,
-          summary: `Checkout session created for ${parsed.data.plan} (${parsed.data.interval}).`,
-          data: { plan: parsed.data.plan, interval: parsed.data.interval, sessionId: session.id },
-        });
-        return res.json({ mode: 'checkout', sessionId: session.id, url: session.url });
+        return res.json(result);
       } catch (error) {
-        return stripeRouteError(res, error);
+        return billingRouteError(res, error);
       }
     }),
   );
 
   app.post(
-    '/api/v1/billing/portal',
+    '/api/v1/billing/verify',
     asyncHandler(async (req: Request, res: Response) => {
       if (!(await enforceRateLimit(res, billingApiRateLimiter, `billing:${req.ip || 'local'}`, 'Too many billing requests.'))) return;
       const caller = await requireVerifiedCaller(req, res);
       if (!caller) return;
-      const parsed = z.object({ tenantId: BillingTenantActionSchema.shape.tenantId }).safeParse(req.body ?? {});
-      if (!parsed.success) return res.status(400).json({ error: 'Invalid billing portal request', details: parsed.error.issues });
+      const parsed = BillingVerifySchema.safeParse(req.body ?? {});
+      if (!parsed.success) return res.status(400).json({ error: 'Invalid verification request', details: parsed.error.issues });
       const db = getAdminFirestore();
       if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
       const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
-        return res.status(403).json({ error: 'Workspace owner membership is required to manage billing.', code: 'billing_admin_required' });
+      if (!caller.platformAdmin && membership?.status !== 'active') {
+        return res.status(403).json({ error: 'Active tenant membership is required.', code: 'tenant_membership_required' });
       }
-      const context = await getTenantBillingContext(parsed.data.tenantId);
-      if (!context) return res.status(404).json({ error: 'Tenant not found' });
-      const config = readStripeConfig(process.env);
-      if (!isStripeConfigured(config)) {
-        return res.status(503).json({ error: 'Stripe billing is not configured on this deployment.', code: 'billing_not_configured', retryable: true });
+      const txSnap = await db.collection('billingTransactions').doc(parsed.data.reference).get();
+      if (!txSnap.exists || txSnap.data()?.tenantId !== parsed.data.tenantId) {
+        return res.status(404).json({ error: 'Billing transaction not found for this workspace.', code: 'transaction_not_found' });
       }
-      if (!context.billing.stripeCustomerId) {
-        return res.status(409).json({ error: 'No Stripe customer exists for this workspace yet. Start a plan checkout first.', code: 'billing_customer_missing' });
+      const config = readPaystackConfig(process.env);
+      if (!isPaystackConfigured(config)) {
+        return res.status(503).json({ error: 'Paystack billing is not configured on this deployment.', code: 'billing_not_configured', retryable: true });
       }
       try {
-        const slug = typeof context.record.slug === 'string' ? context.record.slug : parsed.data.tenantId;
-        const session = await createPortalSession(config, {
-          customerId: context.billing.stripeCustomerId,
-          returnUrl: `${config.appUrl}/?tenant=${encodeURIComponent(slug)}&billing=portal`,
-        });
-        await appendBillingEvent(db, {
-          tenantId: parsed.data.tenantId,
-          type: 'portal.session.created',
-          source: 'app',
-          actorUid: caller.uid,
-          summary: 'Billing portal session opened.',
-          data: {},
-        });
-        return res.json({ url: session.url });
+        const verified = await verifyPaystackTransaction(config, parsed.data.reference);
+        if (verified.status === 'success') {
+          const fulfilled = await fulfillPaystackTransaction(db, parsed.data.reference, verified, {
+            uid: caller.uid,
+            source: 'app',
+          });
+          return res.json({
+            status: verified.status,
+            activated: fulfilled.activated,
+            alreadyProcessed: fulfilled.alreadyProcessed,
+            tenantId: parsed.data.tenantId,
+            plan: fulfilled.plan,
+            reason: fulfilled.reason,
+          });
+        }
+        const nextStatus =
+          verified.status === 'abandoned' ? 'abandoned' : verified.status === 'failed' ? 'failed' : 'pending';
+        await db.collection('billingTransactions').doc(parsed.data.reference).set(
+          {
+            status: nextStatus,
+            channel: verified.channel,
+            gatewayResponse: verified.gatewayResponse,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+        if (verified.status === 'failed' || verified.status === 'abandoned') {
+          await appendBillingEvent(db, {
+            tenantId: parsed.data.tenantId,
+            type: verified.status === 'failed' ? 'payment.failed' : 'checkout.canceled',
+            source: 'app',
+            actorUid: caller.uid,
+            providerEventId: `verify:${parsed.data.reference}:${verified.status}`,
+            summary: `Paystack verification reported ${verified.status} for ${parsed.data.reference}.`,
+            data: {
+              reference: parsed.data.reference,
+              amountMinor: verified.amountMinor,
+              currency: verified.currency,
+              reason: verified.gatewayResponse,
+            },
+          });
+        }
+        return res.json({ status: verified.status, activated: false });
       } catch (error) {
-        return stripeRouteError(res, error);
+        return billingRouteError(res, error);
       }
     }),
   );
@@ -2614,33 +2832,27 @@ Analyst question: ${safeQuery}`;
       }
       const context = await getTenantBillingContext(parsed.data.tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found' });
-      const config = readStripeConfig(process.env);
-      if (!context.billing.stripeSubscriptionId || !isStripeConfigured(config)) {
-        return res.status(409).json({ error: 'No active Stripe subscription. Use checkout to start a paid plan.', code: 'subscription_missing' });
+      const nowMs = Date.now();
+      const activePaid =
+        context.billing.provider === 'paystack' &&
+        ['active', 'past_due'].includes(context.billing.status) &&
+        Boolean(context.billing.currentPeriodEnd && Date.parse(context.billing.currentPeriodEnd) > nowMs);
+      const activeTrial =
+        context.billing.provider === 'trial' &&
+        context.billing.status === 'trialing' &&
+        Boolean(context.billing.currentPeriodEnd && Date.parse(context.billing.currentPeriodEnd) > nowMs);
+      if (!activePaid && !activeTrial) {
+        return res.status(409).json({ error: 'No active paid subscription or trial. Use checkout to start a plan.', code: 'subscription_missing' });
       }
       try {
-        await changeSubscriptionPlan(config, process.env, {
-          subscriptionId: context.billing.stripeSubscriptionId,
-          tenantId: parsed.data.tenantId,
+        const result = await initiatePaystackCheckout(db, caller, parsed.data.tenantId, context, {
           plan: parsed.data.plan,
           interval: parsed.data.interval,
+          currency: parsed.data.currency,
         });
-        await updateTenantBillingState(db, parsed.data.tenantId, {
-          plan: parsed.data.plan,
-          interval: parsed.data.interval,
-          cancelAtPeriodEnd: false,
-        });
-        await appendBillingEvent(db, {
-          tenantId: parsed.data.tenantId,
-          type: 'subscription.change_requested',
-          source: 'app',
-          actorUid: caller.uid,
-          summary: `Subscription plan change requested: ${context.effectivePlan} → ${parsed.data.plan} (${parsed.data.interval}).`,
-          data: { from: context.effectivePlan, to: parsed.data.plan, interval: parsed.data.interval },
-        });
-        return res.json({ changed: true, subscriptionId: context.billing.stripeSubscriptionId, pendingWebhookSync: true });
+        return res.json({ changed: true, ...result });
       } catch (error) {
-        return stripeRouteError(res, error);
+        return billingRouteError(res, error);
       }
     }),
   );
@@ -2661,62 +2873,51 @@ Analyst question: ${safeQuery}`;
       }
       const context = await getTenantBillingContext(parsed.data.tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found' });
-      const config = readStripeConfig(process.env);
-      const immediately = parsed.data.immediately === true;
-      const hasStripeSubscription = Boolean(
-        context.billing.stripeSubscriptionId && isStripeConfigured(config),
-      );
-      try {
-        if (hasStripeSubscription && context.billing.stripeSubscriptionId) {
-          await cancelStripeSubscription(config, context.billing.stripeSubscriptionId, immediately);
-        } else if (context.effectivePlan === 'foundation' && !context.billing.stripeSubscriptionId) {
-          return res.status(409).json({ error: 'No active paid subscription to cancel.', code: 'subscription_missing' });
-        }
-        const nowIso = new Date().toISOString();
-        const effectiveImmediate = immediately || !hasStripeSubscription;
-        if (effectiveImmediate) {
-          await updateTenantBillingState(db, parsed.data.tenantId, {
-            status: 'canceled',
-            plan: 'foundation',
-            interval: null,
-            cancelAtPeriodEnd: false,
-            canceledAt: nowIso,
-          });
-          await db.collection('tenants').doc(parsed.data.tenantId).set(
-            { plan: 'foundation', updatedAt: FieldValue.serverTimestamp() },
-            { merge: true },
-          );
-          await appendBillingEvent(db, {
-            tenantId: parsed.data.tenantId,
-            type: 'subscription.canceled',
-            source: 'app',
-            actorUid: caller.uid,
-            summary: 'Subscription canceled immediately; workspace reverted to Foundation.',
-            data: { from: context.effectivePlan, to: 'foundation' },
-          });
-          await appendBillingEvent(db, {
-            tenantId: parsed.data.tenantId,
-            type: 'plan.downgraded',
-            source: 'app',
-            actorUid: caller.uid,
-            summary: `Plan downgraded from ${context.effectivePlan} to Foundation.`,
-            data: { from: context.effectivePlan, to: 'foundation' },
-          });
-        } else {
-          await updateTenantBillingState(db, parsed.data.tenantId, { cancelAtPeriodEnd: true });
-          await appendBillingEvent(db, {
-            tenantId: parsed.data.tenantId,
-            type: 'subscription.cancel_scheduled',
-            source: 'app',
-            actorUid: caller.uid,
-            summary: `Subscription cancellation scheduled for period end (${context.billing.currentPeriodEnd ?? 'end of billing period'}).`,
-            data: { currentPeriodEnd: context.billing.currentPeriodEnd },
-          });
-        }
-        return res.json({ canceled: true, immediately: effectiveImmediate, cancelAtPeriodEnd: !effectiveImmediate });
-      } catch (error) {
-        return stripeRouteError(res, error);
+      if (context.effectivePlan === 'foundation') {
+        return res.status(409).json({ error: 'No active paid subscription or trial to cancel.', code: 'subscription_missing' });
       }
+      const immediately = parsed.data.immediately === true;
+      const nowIso = new Date().toISOString();
+      if (immediately) {
+        await updateTenantBillingState(db, parsed.data.tenantId, {
+          status: 'canceled',
+          plan: 'foundation',
+          interval: null,
+          cancelAtPeriodEnd: false,
+          canceledAt: nowIso,
+        });
+        await db.collection('tenants').doc(parsed.data.tenantId).set(
+          { plan: 'foundation', updatedAt: FieldValue.serverTimestamp() },
+          { merge: true },
+        );
+        await appendBillingEvent(db, {
+          tenantId: parsed.data.tenantId,
+          type: 'subscription.canceled',
+          source: 'app',
+          actorUid: caller.uid,
+          summary: 'Subscription canceled immediately; workspace reverted to Foundation.',
+          data: { from: context.effectivePlan, to: 'foundation' },
+        });
+        await appendBillingEvent(db, {
+          tenantId: parsed.data.tenantId,
+          type: 'plan.downgraded',
+          source: 'app',
+          actorUid: caller.uid,
+          summary: `Plan downgraded from ${context.effectivePlan} to Foundation.`,
+          data: { from: context.effectivePlan, to: 'foundation' },
+        });
+      } else {
+        await updateTenantBillingState(db, parsed.data.tenantId, { cancelAtPeriodEnd: true });
+        await appendBillingEvent(db, {
+          tenantId: parsed.data.tenantId,
+          type: 'subscription.cancel_scheduled',
+          source: 'app',
+          actorUid: caller.uid,
+          summary: `Subscription cancellation scheduled for period end (${context.billing.currentPeriodEnd ?? 'end of billing period'}).`,
+          data: { currentPeriodEnd: context.billing.currentPeriodEnd },
+        });
+      }
+      return res.json({ canceled: true, immediately, cancelAtPeriodEnd: !immediately });
     }),
   );
 
@@ -2736,29 +2937,20 @@ Analyst question: ${safeQuery}`;
       }
       const context = await getTenantBillingContext(parsed.data.tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found' });
-      const config = readStripeConfig(process.env);
-      if (!context.billing.stripeSubscriptionId || !isStripeConfigured(config)) {
-        if (context.billing.cancelAtPeriodEnd && context.billing.provider !== 'stripe') {
-          await updateTenantBillingState(db, parsed.data.tenantId, { cancelAtPeriodEnd: false });
-          return res.json({ resumed: true });
-        }
-        return res.status(409).json({ error: 'No resumable Stripe subscription found.', code: 'subscription_missing' });
+      const periodEndMs = context.billing.currentPeriodEnd ? Date.parse(context.billing.currentPeriodEnd) : NaN;
+      if (!context.billing.cancelAtPeriodEnd || !Number.isFinite(periodEndMs) || periodEndMs <= Date.now()) {
+        return res.status(409).json({ error: 'No scheduled cancellation to resume.', code: 'subscription_missing' });
       }
-      try {
-        await resumeStripeSubscription(config, context.billing.stripeSubscriptionId);
-        await updateTenantBillingState(db, parsed.data.tenantId, { cancelAtPeriodEnd: false });
-        await appendBillingEvent(db, {
-          tenantId: parsed.data.tenantId,
-          type: 'subscription.resumed',
-          source: 'app',
-          actorUid: caller.uid,
-          summary: 'Subscription renewal resumed.',
-          data: { plan: context.effectivePlan, interval: context.billing.interval },
-        });
-        return res.json({ resumed: true });
-      } catch (error) {
-        return stripeRouteError(res, error);
-      }
+      await updateTenantBillingState(db, parsed.data.tenantId, { cancelAtPeriodEnd: false });
+      await appendBillingEvent(db, {
+        tenantId: parsed.data.tenantId,
+        type: 'subscription.resumed',
+        source: 'app',
+        actorUid: caller.uid,
+        summary: 'Subscription renewal resumed.',
+        data: { plan: context.effectivePlan, interval: context.billing.interval },
+      });
+      return res.json({ resumed: true });
     }),
   );
 

@@ -152,3 +152,12 @@ After the initial hardening pass, the remaining audit backlog was addressed:
 - **Multi-instance rate limiting + email queue:** API limiters use Firestore transactions (`rateLimits`) with bounded in-memory fallback; the email notifier persists events to `emailEvents`, reserves the hourly Resend budget in `emailState/budget`, and shares pause state via `emailState/control` when Admin Firestore is configured.
 - **Firestore Emulator rule suite:** added `tests/firestore.rules.emu.mjs` (9 emulator-backed tests) and `npm run test:rules` / `npm run test:all`; rules deploy config targets the named database.
 - **Residuals intentionally remaining:** provider billing/checkout is still an external commercial process (plans are server-assigned entitlements, not payment collection); authenticated analyst per-tenant in-flight dedupe remains per-instance (rate limits are shared); legacy local device workspaces/personas remain demo-only and cannot write protected cloud collections directly.
+
+---
+
+## Billing provider cutover — Paystack (2026-12-21)
+
+- Replaced the interim Stripe integration with **Paystack** (matching the rest of AI AZIMARA): Paystack transaction initialization/verification, HMAC-SHA512 webhook verification, `paystackEvents` idempotency, transaction/invoice/customer/subscription mappings, multi-currency quotes (USD, NGN, GHS, KES, ZAR), 14-day trials, renewal/upgrade proration, cancel/resume, refunds and disputes.
+- Billing API: `GET /billing/plans`, `GET /billing/summary`, `POST /billing/usage`, `POST /billing/trial`, `POST /billing/checkout`, `POST /billing/verify`, `POST /billing/subscription/change|cancel|resume`, `GET /billing/invoices`, `GET /billing/events`, `POST /billing/webhook` (raw HMAC-SHA512), plus admin plan override.
+- Frontend: Billing & Plan UI now speaks Paystack with currency selector, trial/pay actions, renewal/upgrade, cancellation/resume, invoices and billing event ledger. Stripe references were removed from the codebase, env template, README and llms.txt.
+- Deployed live on Render `threadglass` with Paystack keys; `PAYSTACK_SECRET_KEY`, `PAYSTACK_PUBLIC_KEY`, `PAYSTACK_WEBHOOK_SECRET` configured in Render env.

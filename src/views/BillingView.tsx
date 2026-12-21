@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -22,24 +22,28 @@ import { NORTHSTAR_WORKSPACE } from '../engine/seed';
 import {
   BILLING_CATALOG,
   BILLING_PLAN_ORDER,
+  PAYSTACK_CURRENCIES,
   billingStatusTone,
   computeQuote,
   evaluatePlanUsage,
+  formatCurrencyMinor,
   formatUsd,
   type BillingInterval,
   type BillingStatus,
+  type PaystackCurrency,
   type PlanUsageEvaluation,
 } from '../engine/billing';
 import type { TenantPlan } from '../engine/plans';
 import {
   cancelBillingSubscription,
-  changeBillingPlan,
   createBillingCheckout,
   getBillingSummary,
-  openBillingPortal,
   reportBillingUsage,
   resumeBillingSubscription,
+  startBillingTrial,
+  verifyBillingPayment,
   type BillingSummaryResponse,
+  type PaystackCheckoutResponse,
 } from '../firebase/billingApi';
 
 const STATUS_LABELS: Record<BillingStatus, string> = {
@@ -98,8 +102,10 @@ export const BillingView: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [interval, setInterval] = useState<BillingInterval>('month');
+  const [currency, setCurrency] = useState<PaystackCurrency>('USD');
   const [busy, setBusy] = useState<string | null>(null);
   const [returnBanner, setReturnBanner] = useState<string | null>(null);
+  const verifiedRef = useRef<string | null>(null);
 
   const isLocalTenant =
     activeTenant.id === NORTHSTAR_WORKSPACE.id ||
@@ -135,24 +141,60 @@ export const BillingView: React.FC = () => {
   }, [loadSummary]);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (!user || isLocalTenant) return;
+    let timer: number | undefined;
+    if (typeof window === 'undefined') return undefined;
     const params = new URLSearchParams(window.location.search);
     const billingParam = params.get('billing');
+    const reference = params.get('reference');
+    if (billingParam === 'success' && reference) {
+      const verifyKey = `${activeTenant.id}:${reference}`;
+      if (verifiedRef.current === verifyKey) return undefined;
+      verifiedRef.current = verifyKey;
+      setReturnBanner('Verifying your Paystack payment…');
+      void verifyBillingPayment({ tenantId: activeTenant.id, reference })
+        .then((result) => {
+          if (result.activated) {
+            setReturnBanner(
+              result.alreadyProcessed
+                ? 'Paystack payment already confirmed. Your plan is active.'
+                : `Paystack payment confirmed. Your workspace is now on ${BILLING_CATALOG[result.plan ?? activeTenant.plan].name}.`,
+            );
+          } else if (result.status === 'failed') {
+            setReturnBanner('Paystack reported that the payment failed. No plan change was made.');
+          } else if (result.status === 'abandoned') {
+            setReturnBanner('The Paystack checkout was abandoned. No payment was taken.');
+          } else {
+            setReturnBanner('Payment is still pending with Paystack. This page will refresh shortly.');
+            timer = window.setTimeout(() => void loadSummary(true), 3000);
+          }
+        })
+        .catch((err) => {
+          setReturnBanner(
+            err instanceof Error
+              ? `Payment verification pending: ${err.message}`
+              : 'Payment verification is pending.',
+          );
+        })
+        .finally(() => {
+          void loadSummary(true);
+        });
+      return () => {
+        if (timer) window.clearTimeout(timer);
+      };
+    }
     if (billingParam === 'success') {
-      setReturnBanner('Checkout completed. Stripe is confirming your subscription — this page will refresh automatically.');
-      const timer = window.setTimeout(() => void loadSummary(true), 2000);
-      return () => window.clearTimeout(timer);
+      setReturnBanner('Paystack checkout completed. Confirming your subscription…');
+      timer = window.setTimeout(() => void loadSummary(true), 2000);
+      return () => {
+        if (timer) window.clearTimeout(timer);
+      };
     }
     if (billingParam === 'canceled') {
-      setReturnBanner('Checkout was canceled. No payment was taken.');
-    }
-    if (billingParam === 'portal') {
-      setReturnBanner('Returned from the secure Stripe billing portal.');
-      const timer = window.setTimeout(() => void loadSummary(true), 800);
-      return () => window.clearTimeout(timer);
+      setReturnBanner('Paystack checkout was canceled. No payment was taken.');
     }
     return undefined;
-  }, [loadSummary]);
+  }, [activeTenant.id, activeTenant.plan, isLocalTenant, loadSummary, user]);
 
   useEffect(() => {
     if (!user || isLocalTenant || !summary?.tenantId) return;
@@ -191,12 +233,23 @@ export const BillingView: React.FC = () => {
   const status: BillingStatus = billing?.status ?? 'none';
   const statusTone = billingStatusTone(status);
   const canManageBilling = Boolean(summary?.canManageBilling);
-  const stripeConfigured = summary?.stripe.configured ?? false;
-  const stripeWebhookConfigured = summary?.stripe.webhookConfigured ?? false;
-  const hasActiveSubscription = Boolean(
-    billing?.stripeSubscriptionId &&
-      ['active', 'trialing', 'past_due'].includes(status),
-  );
+  const paystackConfigured = summary?.paystack.configured ?? false;
+  const paystackMode = summary?.paystack.mode ?? 'unconfigured';
+  const paystackWebhookConfigured = summary?.paystack.webhookConfigured ?? false;
+  const trialAvailable = Boolean(summary?.trialAvailable);
+  const trialDays = summary?.trialDays ?? 14;
+  const periodEndMs = billing?.currentPeriodEnd ? Date.parse(billing.currentPeriodEnd) : NaN;
+  const activePaid =
+    billing?.provider === 'paystack' &&
+    ['active', 'past_due'].includes(status) &&
+    Number.isFinite(periodEndMs) &&
+    periodEndMs > Date.now();
+  const activeTrial =
+    billing?.provider === 'trial' &&
+    status === 'trialing' &&
+    Number.isFinite(periodEndMs) &&
+    periodEndMs > Date.now();
+  const hasActiveAccess = activePaid || activeTrial;
   const planIndex = BILLING_PLAN_ORDER.indexOf(effectivePlan);
   const periodDaysLeft = daysUntil(billing?.currentPeriodEnd);
   const trialDaysLeft = daysUntil(billing?.trialEndsAt);
@@ -225,6 +278,58 @@ export const BillingView: React.FC = () => {
     }
   };
 
+  const beginCheckout = (target: Exclude<TenantPlan, 'foundation'>) => {
+    if (!summary || !canManageBilling) {
+      showToast('error', 'Sign in with a cloud workspace owner account to pay with Paystack.');
+      return;
+    }
+    if (!paystackConfigured) {
+      showToast(
+        'info',
+        `Paystack billing is not configured on this deployment (${paystackMode}). Set PAYSTACK_SECRET_KEY and PAYSTACK_WEBHOOK_SECRET or contact AI AZIMARA.`,
+      );
+      return;
+    }
+    void runAction(
+      `pay-${target}`,
+      async () => {
+        const result: PaystackCheckoutResponse = await createBillingCheckout({
+          tenantId: activeTenant.id,
+          plan: target,
+          interval,
+          currency,
+          email: user?.email ?? undefined,
+        });
+        if (result.url) {
+          window.location.assign(result.url);
+          return;
+        }
+        showToast('error', 'Paystack did not return a checkout URL.');
+      },
+      'Could not initialize Paystack checkout.',
+    );
+  };
+
+  const beginTrial = (target: Exclude<TenantPlan, 'foundation'>) => {
+    if (!summary || !canManageBilling) {
+      showToast('error', 'Sign in with a cloud workspace owner account to start a trial.');
+      return;
+    }
+    void runAction(
+      `trial-${target}`,
+      async () => {
+        const result = await startBillingTrial({
+          tenantId: activeTenant.id,
+          plan: target,
+          interval,
+        });
+        showToast('success', `${trialDays}-day trial started. Access ends ${formatDate(result.trialEndsAt)}.`);
+        await loadSummary(true);
+      },
+      'Could not start the trial.',
+    );
+  };
+
   const handleSelectPlan = (target: TenantPlan) => {
     if (!summary || !canManageBilling) {
       showToast('error', 'Sign in with a cloud workspace owner account to change plans.');
@@ -235,66 +340,21 @@ export const BillingView: React.FC = () => {
       const confirmed =
         typeof window === 'undefined' ||
         window.confirm(
-          'Downgrade this workspace to Foundation? Paid features (AI Analyst, higher limits) will be removed at the end of the current period or immediately for manual plans.',
+          'Downgrade this workspace to Foundation? Paid features (AI Analyst, higher limits) end at the close of the current period, or immediately if you choose an immediate cancel in support.',
         );
       if (!confirmed) return;
       void runAction(
         'downgrade',
         async () => {
           await cancelBillingSubscription(activeTenant.id, false);
-          showToast('success', 'Downgrade processed. Paid features end according to your billing period.');
+          showToast('success', 'Downgrade scheduled. Paid features remain until the period ends.');
           await loadSummary(true);
         },
         'Could not downgrade the workspace plan.',
       );
       return;
     }
-    if (!stripeConfigured) {
-      showToast(
-        'info',
-        'Self-serve Stripe checkout is not configured on this deployment. Contact AI AZIMARA to activate paid billing or provision a plan.',
-      );
-      return;
-    }
-    void runAction(
-      `plan-${target}`,
-      async () => {
-        if (hasActiveSubscription && billing?.stripeSubscriptionId) {
-          await changeBillingPlan({
-            tenantId: activeTenant.id,
-            plan: target,
-            interval,
-          });
-          showToast('success', 'Plan change submitted to Stripe. Waiting for subscription confirmation.');
-          window.setTimeout(() => void loadSummary(true), 1500);
-          return;
-        }
-        const result = await createBillingCheckout({
-          tenantId: activeTenant.id,
-          plan: target,
-          interval,
-          email: user?.email ?? undefined,
-        });
-        if ('url' in result && result.url) {
-          window.location.assign(result.url);
-          return;
-        }
-        showToast('success', 'Subscription updated in Stripe. Refreshing billing state.');
-        window.setTimeout(() => void loadSummary(true), 1200);
-      },
-      'Could not start the plan change.',
-    );
-  };
-
-  const openPortal = () => {
-    void runAction(
-      'portal',
-      async () => {
-        const result = await openBillingPortal(activeTenant.id);
-        window.location.assign(result.url);
-      },
-      'Could not open the billing portal.',
-    );
+    beginCheckout(target);
   };
 
   const toggleCancelAtPeriodEnd = () => {
@@ -314,19 +374,14 @@ export const BillingView: React.FC = () => {
     const confirmed =
       typeof window === 'undefined' ||
       window.confirm(
-        'Cancel this workspace subscription? For Stripe subscriptions it ends at the close of the current billing period; manual plans downgrade immediately.',
+        'Cancel the renewal of this workspace subscription? Paid access continues until the end of the current billing period.',
       );
     if (!confirmed) return;
     void runAction(
       'cancel',
       async () => {
-        const result = await cancelBillingSubscription(activeTenant.id, false);
-        showToast(
-          'success',
-          result.cancelAtPeriodEnd
-            ? 'Subscription cancellation scheduled for period end.'
-            : 'Subscription canceled.',
-        );
+        await cancelBillingSubscription(activeTenant.id, false);
+        showToast('success', 'Subscription cancellation scheduled for period end.');
         await loadSummary(true);
       },
       'Could not cancel the subscription.',
@@ -342,18 +397,20 @@ export const BillingView: React.FC = () => {
 
   const invoices = summary?.invoices ?? [];
   const events = summary?.events ?? [];
+  const currencies = summary?.currencies ?? Object.values(PAYSTACK_CURRENCIES);
 
   return (
     <div className="space-y-6 max-w-6xl mx-auto pb-16">
       <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
         <div className="space-y-1.5 min-w-0">
           <div className="text-[11px] font-mono uppercase tracking-[0.14em] text-[#E99A65]">
-            Commercialization
+            Commercialization · Paystack
           </div>
           <h1 className="text-2xl font-display font-semibold text-[#E9E7DF]">Billing &amp; Plan</h1>
           <p className="text-xs text-[#A3B1AC] leading-relaxed max-w-2xl">
-            Manage your workspace plan, entitlements, usage limits, invoices and subscription lifecycle.
-            Changes are enforced server-side and recorded in the billing event ledger.
+            Manage your workspace plan, Paystack payments, entitlements, usage limits, invoices and
+            subscription lifecycle. Plan changes are enforced server-side and recorded in the billing event
+            ledger.
           </p>
         </div>
         <button
@@ -379,8 +436,8 @@ export const BillingView: React.FC = () => {
           <div className="flex items-start gap-3 min-w-0">
             <Lock className="w-4 h-4 text-[#E99A65] shrink-0 mt-0.5" />
             <div className="text-xs text-[#A3B1AC] leading-relaxed">
-              Sign in and select a cloud workspace to manage billing, checkout, invoices and plan changes.
-              The synthetic NORTHSTAR workspace is a local demonstration and cannot be billed.
+              Sign in and select a cloud workspace to manage billing, Paystack checkout, invoices and plan
+              changes. The synthetic NORTHSTAR workspace is a local demonstration and cannot be billed.
             </div>
           </div>
         </div>
@@ -390,7 +447,8 @@ export const BillingView: React.FC = () => {
         <div className="rounded-xl border border-[#293638] bg-[#11191B] p-5 flex items-start gap-3">
           <Lock className="w-4 h-4 text-[#86C7CF] shrink-0 mt-0.5" />
           <div className="text-xs text-[#A3B1AC] leading-relaxed">
-            This is the local synthetic workspace ({activeTenant.name}). Billing actions are available on cloud workspaces created from the Setup Wizard or Administration page.
+            This is the local synthetic workspace ({activeTenant.name}). Billing actions are available on cloud
+            workspaces created from the Setup Wizard or Administration page.
           </div>
         </div>
       )}
@@ -402,13 +460,13 @@ export const BillingView: React.FC = () => {
         </div>
       )}
 
-      {summary && !stripeConfigured && (
+      {summary && !paystackConfigured && (
         <div className="rounded-xl border border-[#E99A65]/40 bg-[#E99A65]/10 p-4 text-xs text-[#F5D3B8] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-2 leading-relaxed">
             <AlertTriangle className="w-4 h-4 text-[#E99A65] shrink-0 mt-0.5" />
             <span>
-              Self-serve Stripe billing is not configured on this deployment yet. Plan entitlements are still
-              enforced; contact AI AZIMARA to enable checkout or provision paid plans.
+              Paystack is not configured on this deployment yet. Plan entitlements and the 14-day trial are still
+              enforced; contact AI AZIMARA to activate live Paystack checkout.
             </span>
           </div>
           <a
@@ -422,12 +480,12 @@ export const BillingView: React.FC = () => {
         </div>
       )}
 
-      {summary && stripeConfigured && !stripeWebhookConfigured && (
+      {summary && paystackConfigured && !paystackWebhookConfigured && (
         <div className="rounded-xl border border-[#E99A65]/40 bg-[#E99A65]/10 p-4 text-xs text-[#F5D3B8] flex items-start gap-2">
           <AlertTriangle className="w-4 h-4 text-[#E99A65] shrink-0 mt-0.5" />
           <span>
-            Stripe checkout is configured, but STRIPE_WEBHOOK_SECRET is missing. Subscription state will not
-            update synchronously until webhook verification is configured.
+            Paystack checkout is configured, but PAYSTACK_WEBHOOK_SECRET is missing. Payment confirmation falls
+            back to on-return verification; configure the webhook for reliable renewal and failure events.
           </span>
         </div>
       )}
@@ -463,6 +521,12 @@ export const BillingView: React.FC = () => {
 
           <div className="space-y-2 text-xs text-[#A3B1AC]">
             <div className="flex items-center justify-between gap-3">
+              <span>Payment provider</span>
+              <span className="text-[#E9E7DF]">
+                Paystack {summary ? `(${paystackMode})` : ''}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-3">
               <span>Billing interval</span>
               <span className="text-[#E9E7DF]">
                 {billing?.interval ? (billing.interval === 'year' ? 'Annual' : 'Monthly') : '—'}
@@ -485,9 +549,9 @@ export const BillingView: React.FC = () => {
             </div>
             <div className="flex items-center justify-between gap-3">
               <span>Payment method</span>
-              <span className="text-[#E9E7DF]">
+              <span className="text-[#E9E7DF] truncate max-w-[190px]" title={billing?.paymentMethod?.bank ?? undefined}>
                 {billing?.paymentMethod
-                  ? `${billing.paymentMethod.brand.toUpperCase()} ···· ${billing.paymentMethod.last4}`
+                  ? `${billing.paymentMethod.brand.toUpperCase()} ···· ${billing.paymentMethod.last4}${billing.paymentMethod.bank ? ` · ${billing.paymentMethod.bank}` : ''}`
                   : '—'}
               </span>
             </div>
@@ -497,6 +561,14 @@ export const BillingView: React.FC = () => {
                 {billing?.billingEmail ?? '—'}
               </span>
             </div>
+            {billing?.paystackCustomerCode && (
+              <div className="flex items-center justify-between gap-3">
+                <span>Paystack customer</span>
+                <span className="font-mono text-[11px] text-[#E9E7DF] truncate max-w-[170px]">
+                  {billing.paystackCustomerCode}
+                </span>
+              </div>
+            )}
           </div>
 
           {billing?.cancelAtPeriodEnd && (
@@ -506,20 +578,15 @@ export const BillingView: React.FC = () => {
           )}
 
           <div className="flex flex-wrap gap-2 pt-1">
-            {summary && (
+            {summary && effectivePlan !== 'foundation' && (
               <button
                 type="button"
-                onClick={openPortal}
-                disabled={busy !== null || !canManageBilling || !billing?.stripeCustomerId || !stripeConfigured}
-                title={
-                  !billing?.stripeCustomerId
-                    ? 'Start a paid plan or contact AI AZIMARA before opening the portal.'
-                    : undefined
-                }
+                onClick={() => beginCheckout(effectivePlan as Exclude<TenantPlan, 'foundation'>)}
+                disabled={busy !== null || !canManageBilling || !paystackConfigured}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-[#E99A65] text-[#0B1012] text-xs font-semibold hover:bg-[#e58a4d] disabled:opacity-40"
               >
-                {busy === 'portal' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CreditCard className="w-3.5 h-3.5" />}
-                Manage payment method
+                {busy?.startsWith('pay-') ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CreditCard className="w-3.5 h-3.5" />}
+                {activeTrial ? 'Convert with Paystack' : 'Renew with Paystack'}
               </button>
             )}
             {summary && effectivePlan !== 'foundation' && (
@@ -536,7 +603,7 @@ export const BillingView: React.FC = () => {
                 ) : (
                   <XCircle className="w-3.5 h-3.5" />
                 )}
-                {billing?.cancelAtPeriodEnd ? 'Resume subscription' : 'Cancel subscription'}
+                {billing?.cancelAtPeriodEnd ? 'Resume renewal' : 'Cancel renewal'}
               </button>
             )}
             {summary && !canManageBilling && (
@@ -631,40 +698,59 @@ export const BillingView: React.FC = () => {
           <div>
             <h2 className="text-lg font-display font-semibold text-[#E9E7DF]">Plans</h2>
             <p className="text-xs text-[#A3B1AC] mt-1">
-              Upgrade, downgrade or switch billing interval. Paid plans include a 14-day trial at first checkout.
+              Upgrade, downgrade or select billing currency. Paid plans are settled through Paystack; first-time
+              workspaces can start a {trialDays}-day trial.
             </p>
           </div>
-          <div className="inline-flex rounded-md border border-[#293638] bg-[#0B1012] p-1 self-start">
-            {(['month', 'year'] as BillingInterval[]).map((option) => (
-              <button
-                key={option}
-                type="button"
-                onClick={() => setInterval(option)}
-                className={`px-3 py-1.5 rounded text-[11px] font-medium transition-colors ${
-                  interval === option ? 'bg-[#182326] text-[#E9E7DF]' : 'text-[#A3B1AC] hover:text-[#E9E7DF]'
-                }`}
-              >
-                {option === 'month' ? 'Monthly' : 'Annual · save 17%'}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2 self-start">
+            <select
+              value={currency}
+              onChange={(e) => setCurrency(e.target.value as PaystackCurrency)}
+              aria-label="Settlement currency"
+              className="px-2.5 py-2 rounded-md border border-[#293638] bg-[#0B1012] text-[11px] text-[#E9E7DF]"
+            >
+              {currencies.map((c) => (
+                <option key={c.code} value={c.code}>
+                  {c.code} · {c.label}
+                </option>
+              ))}
+            </select>
+            <div className="inline-flex rounded-md border border-[#293638] bg-[#0B1012] p-1">
+              {(['month', 'year'] as BillingInterval[]).map((option) => (
+                <button
+                  key={option}
+                  type="button"
+                  onClick={() => setInterval(option)}
+                  className={`px-3 py-1.5 rounded text-[11px] font-medium transition-colors ${
+                    interval === option ? 'bg-[#182326] text-[#E9E7DF]' : 'text-[#A3B1AC] hover:text-[#E9E7DF]'
+                  }`}
+                >
+                  {option === 'month' ? 'Monthly' : 'Annual · save 17%'}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
         <div className="grid md:grid-cols-3 gap-4">
           {BILLING_PLAN_ORDER.map((plan) => {
             const definition = BILLING_CATALOG[plan];
-            const quote = computeQuote(plan, interval);
+            const quote = computeQuote(plan, interval, 0, currency);
             const current = plan === effectivePlan;
             const higher = BILLING_PLAN_ORDER.indexOf(plan) > planIndex;
+            const isPaid = plan !== 'foundation';
+            const canTrialThis = isPaid && trialAvailable && !current;
             const ctaLabel = current
               ? 'Current plan'
               : plan === 'foundation'
                 ? 'Downgrade to Foundation'
-                : higher
-                  ? hasActiveSubscription
-                    ? `Switch to ${definition.name}`
-                    : `Start 14-day trial`
-                  : `Switch to ${definition.name}`;
+                : canTrialThis
+                  ? `Start ${trialDays}-day trial`
+                  : hasActiveAccess
+                    ? higher || storedPlan !== plan
+                      ? `Switch to ${definition.name} with Paystack`
+                      : `Renew ${definition.name} with Paystack`
+                    : `Pay with Paystack`;
             const disabledReason = current
               ? 'Current plan'
               : !user || isLocalTenant
@@ -673,8 +759,8 @@ export const BillingView: React.FC = () => {
                   ? 'Loading billing state'
                   : !canManageBilling
                     ? 'Owner membership required'
-                    : plan !== 'foundation' && !stripeConfigured
-                      ? 'Stripe checkout not configured'
+                    : isPaid && !canTrialThis && !paystackConfigured
+                      ? 'Paystack checkout not configured'
                       : null;
             return (
               <div
@@ -702,7 +788,7 @@ export const BillingView: React.FC = () => {
                 <div>
                   <div className="flex items-baseline gap-1.5 flex-wrap">
                     <span className="text-2xl font-display font-semibold text-[#E9E7DF]">
-                      {definition.paid ? formatUsd(quote.totalCents) : '$0'}
+                      {definition.paid ? formatCurrencyMinor(quote.totalMinor, currency) : formatUsd(0)}
                     </span>
                     {definition.paid && (
                       <span className="text-xs text-[#A3B1AC]">/{interval === 'year' ? 'year' : 'month'}</span>
@@ -710,11 +796,13 @@ export const BillingView: React.FC = () => {
                   </div>
                   {definition.paid && interval === 'year' && (
                     <div className="text-[11px] text-[#BCE4D3] mt-1">
-                      {formatUsd(quote.monthlyEquivalentCents)}/mo equivalent · save 17%
+                      {formatCurrencyMinor(Math.round(quote.totalMinor / 12), currency)}/mo equivalent · save 17%
                     </div>
                   )}
-                  {definition.trialDays > 0 && (
-                    <div className="text-[11px] text-[#A3B1AC] mt-1">{definition.trialDays}-day free trial</div>
+                  {definition.paid && (
+                    <div className="text-[11px] text-[#A3B1AC] mt-1">
+                      {definition.trialDays}-day trial available once per workspace
+                    </div>
                   )}
                 </div>
 
@@ -732,22 +820,52 @@ export const BillingView: React.FC = () => {
                 <div className="space-y-1.5">
                   <button
                     type="button"
-                    onClick={() => handleSelectPlan(plan)}
+                    onClick={() => {
+                      if (canTrialThis) {
+                        beginTrial(plan as Exclude<TenantPlan, 'foundation'>);
+                        return;
+                      }
+                      handleSelectPlan(plan);
+                    }}
                     disabled={current || disabledReason !== null || busy !== null}
                     title={disabledReason ?? undefined}
                     className={`w-full inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-md text-xs font-semibold transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
-                      plan === 'professional'
+                      plan === 'professional' && !canTrialThis
                         ? 'bg-[#E99A65] text-[#0B1012] hover:bg-[#e58a4d]'
-                        : 'border border-[#293638] text-[#E9E7DF] hover:border-[#86C7CF]/60'
+                        : plan === 'professional' && canTrialThis
+                          ? 'bg-[#E99A65] text-[#0B1012] hover:bg-[#e58a4d]'
+                          : 'border border-[#293638] text-[#E9E7DF] hover:border-[#86C7CF]/60'
                     }`}
                   >
-                    {busy === `plan-${plan}` || busy === 'downgrade' ? (
+                    {busy === `trial-${plan}` || busy === `pay-${plan}` || busy === 'downgrade' ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     ) : plan === 'foundation' && !current ? (
                       <ArrowUpRight className="w-3.5 h-3.5" />
                     ) : null}
                     {ctaLabel}
                   </button>
+                  {canTrialThis && (
+                    <button
+                      type="button"
+                      onClick={() => beginCheckout(plan as Exclude<TenantPlan, 'foundation'>)}
+                      disabled={!paystackConfigured || busy !== null}
+                      className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-md border border-[#293638] text-[11px] font-medium text-[#E9E7DF] hover:border-[#86C7CF]/60 disabled:opacity-40"
+                    >
+                      {busy === `pay-${plan}` ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CreditCard className="w-3.5 h-3.5" />}
+                      Pay with Paystack now
+                    </button>
+                  )}
+                  {!canTrialThis && isPaid && current && hasActiveAccess && (
+                    <button
+                      type="button"
+                      onClick={() => beginCheckout(plan as Exclude<TenantPlan, 'foundation'>)}
+                      disabled={!paystackConfigured || busy !== null || !canManageBilling}
+                      className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-md border border-[#293638] text-[11px] font-medium text-[#E9E7DF] hover:border-[#86C7CF]/60 disabled:opacity-40"
+                    >
+                      {busy === `pay-${plan}` ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CreditCard className="w-3.5 h-3.5" />}
+                      {activeTrial ? 'Convert with Paystack' : `Renew with Paystack`}
+                    </button>
+                  )}
                   {disabledReason && disabledReason !== 'Current plan' && (
                     <div className="text-[10px] text-[#A3B1AC] text-center">{disabledReason}</div>
                   )}
@@ -770,7 +888,7 @@ export const BillingView: React.FC = () => {
             </div>
             {invoices.length === 0 ? (
               <div className="text-xs text-[#A3B1AC] rounded-lg border border-[#293638] bg-[#0B1012] p-4">
-                No invoices yet. Invoices appear here automatically after Stripe checkout or subscription renewal.
+                No invoices yet. Paid invoices appear here automatically after Paystack checkout or renewal.
               </div>
             ) : (
               <div className="overflow-x-auto -mx-1">
@@ -781,16 +899,18 @@ export const BillingView: React.FC = () => {
                       <th className="py-2 px-1">Date</th>
                       <th className="py-2 px-1">Amount</th>
                       <th className="py-2 px-1">Status</th>
-                      <th className="py-2 px-1 text-right">Document</th>
+                      <th className="py-2 px-1 text-right">Reference</th>
                     </tr>
                   </thead>
                   <tbody>
                     {invoices.map((invoice) => (
                       <tr key={invoice.invoiceId} className="border-b border-[#293638]/60 last:border-0">
-                        <td className="py-2.5 px-1 font-mono text-[#E9E7DF]">{invoice.number ?? invoice.invoiceId}</td>
+                        <td className="py-2.5 px-1 font-mono text-[#E9E7DF]">
+                          {invoice.number ?? invoice.invoiceId}
+                        </td>
                         <td className="py-2.5 px-1 text-[#A3B1AC]">{formatDate(invoice.createdAt)}</td>
                         <td className="py-2.5 px-1 text-[#E9E7DF] tabular-nums">
-                          {formatUsd(invoice.amountPaid || invoice.amountDue)}
+                          {formatCurrencyMinor(invoice.amountPaid || invoice.amountDue, invoice.currency)}
                         </td>
                         <td className="py-2.5 px-1">
                           <span
@@ -799,7 +919,7 @@ export const BillingView: React.FC = () => {
                                 ? STATUS_STYLES.success
                                 : invoice.status === 'open'
                                   ? STATUS_STYLES.warning
-                                  : invoice.status === 'void' || invoice.status === 'uncollectible'
+                                  : invoice.status === 'void' || invoice.status === 'uncollectible' || invoice.status === 'failed'
                                     ? STATUS_STYLES.danger
                                     : STATUS_STYLES.neutral
                             }`}
@@ -807,25 +927,9 @@ export const BillingView: React.FC = () => {
                             {invoice.status}
                           </span>
                         </td>
-                        <td className="py-2.5 px-1 text-right whitespace-nowrap">
-                          {invoice.hostedInvoiceUrl ? (
-                            <a
-                              href={invoice.hostedInvoiceUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-[#86C7CF] hover:underline"
-                            >
-                              View <ExternalLink className="w-3 h-3" />
-                            </a>
-                          ) : invoice.invoicePdf ? (
-                            <a
-                              href={invoice.invoicePdf}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-[#86C7CF] hover:underline"
-                            >
-                              PDF <ExternalLink className="w-3 h-3" />
-                            </a>
+                        <td className="py-2.5 px-1 text-right whitespace-nowrap font-mono text-[10px] text-[#86C7CF]">
+                          {invoice.paymentReference ? (
+                            <span title={invoice.paymentReference}>{invoice.paymentReference}</span>
                           ) : (
                             <span className="text-[#A3B1AC]">—</span>
                           )}
@@ -848,7 +952,7 @@ export const BillingView: React.FC = () => {
             </div>
             {events.length === 0 ? (
               <div className="text-xs text-[#A3B1AC] rounded-lg border border-[#293638] bg-[#0B1012] p-4">
-                Billing events will appear as subscriptions, invoices, payments and plan changes occur.
+                Billing events will appear as Paystack checkouts, invoices, payments and plan changes occur.
               </div>
             ) : (
               <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1">

@@ -13,26 +13,49 @@ export type BillingStatus =
   | 'incomplete_expired'
   | 'paused';
 
+export type PaystackCurrency = 'USD' | 'NGN' | 'GHS' | 'KES' | 'ZAR';
+
+export interface PaystackCurrencyDef {
+  code: PaystackCurrency;
+  symbol: string;
+  label: string;
+  rateFromUsd: number;
+  minorFactor: number;
+}
+
+export const PAYSTACK_CURRENCIES: Record<PaystackCurrency, PaystackCurrencyDef> = {
+  USD: { code: 'USD', symbol: '$', label: 'US Dollar (USD)', rateFromUsd: 1, minorFactor: 100 },
+  NGN: { code: 'NGN', symbol: '₦', label: 'Nigerian Naira (NGN)', rateFromUsd: 1580, minorFactor: 100 },
+  GHS: { code: 'GHS', symbol: 'GH₵', label: 'Ghanaian Cedi (GHS)', rateFromUsd: 15.2, minorFactor: 100 },
+  KES: { code: 'KES', symbol: 'KSh', label: 'Kenyan Shilling (KES)', rateFromUsd: 129, minorFactor: 100 },
+  ZAR: { code: 'ZAR', symbol: 'R', label: 'South African Rand (ZAR)', rateFromUsd: 18.4, minorFactor: 100 },
+};
+
 export interface PaymentMethodSummary {
   brand: string;
   last4: string;
   expMonth: number;
   expYear: number;
+  bank?: string | null;
+  channel?: string | null;
 }
 
 export interface TenantBillingState {
-  provider: 'stripe' | 'manual' | 'none';
+  provider: 'paystack' | 'trial' | 'manual' | 'none';
   status: BillingStatus;
   plan: TenantPlan;
   interval: BillingInterval | null;
-  stripeCustomerId: string | null;
-  stripeSubscriptionId: string | null;
-  priceId: string | null;
+  paystackCustomerCode: string | null;
+  paystackCustomerEmail: string | null;
+  paystackSubscriptionCode: string | null;
+  paystackPlanCode: string | null;
+  paystackReference: string | null;
   currentPeriodStart: string | null;
   currentPeriodEnd: string | null;
   cancelAtPeriodEnd: boolean;
   canceledAt: string | null;
   trialEndsAt: string | null;
+  trialUsed: boolean;
   billingEmail: string | null;
   paymentMethod: PaymentMethodSummary | null;
   lastInvoiceId: string | null;
@@ -46,8 +69,6 @@ export interface BillingPlanPrice {
   interval: BillingInterval;
   amountCents: number;
   currency: 'usd';
-  lookupKey: string;
-  envKey: string;
 }
 
 export interface BillingPlanDefinition {
@@ -163,14 +184,17 @@ export const DEFAULT_TENANT_BILLING_STATE: TenantBillingState = {
   status: 'none',
   plan: 'foundation',
   interval: null,
-  stripeCustomerId: null,
-  stripeSubscriptionId: null,
-  priceId: null,
+  paystackCustomerCode: null,
+  paystackCustomerEmail: null,
+  paystackSubscriptionCode: null,
+  paystackPlanCode: null,
+  paystackReference: null,
   currentPeriodStart: null,
   currentPeriodEnd: null,
   cancelAtPeriodEnd: false,
   canceledAt: null,
   trialEndsAt: null,
+  trialUsed: false,
   billingEmail: null,
   paymentMethod: null,
   lastInvoiceId: null,
@@ -180,20 +204,25 @@ export const DEFAULT_TENANT_BILLING_STATE: TenantBillingState = {
 };
 
 export const BILLING_EVENT_TYPES = [
-  'checkout.session.created',
-  'checkout.session.completed',
-  'checkout.session.expired',
-  'portal.session.created',
+  'checkout.initialized',
+  'checkout.completed',
+  'checkout.verification_failed',
+  'checkout.expired',
+  'checkout.canceled',
   'subscription.created',
   'subscription.updated',
   'subscription.activated',
   'subscription.change_requested',
+  'subscription.renewed',
   'subscription.cancel_scheduled',
   'subscription.resumed',
   'subscription.canceled',
+  'subscription.disabled',
   'subscription.paused',
   'subscription.resumed_from_pause',
+  'subscription.trial_started',
   'subscription.trial_will_end',
+  'subscription.trial_expired',
   'subscription.deleted',
   'invoice.created',
   'invoice.finalized',
@@ -204,20 +233,18 @@ export const BILLING_EVENT_TYPES = [
   'invoice.payment_action_required',
   'invoice.voided',
   'invoice.marked_uncollectible',
-  'payment_method.attached',
-  'payment_method.updated',
+  'payment.succeeded',
+  'payment.failed',
+  'payment_method.saved',
   'payment_method.detached',
   'customer.updated',
-  'customer.deleted',
   'plan.changed',
   'plan.downgraded',
   'plan.comp_override',
   'usage.reported',
   'usage.limit_warning',
   'usage.limit_exceeded',
-  'charge.succeeded',
   'refund.created',
-  'charge.refunded',
   'dispute.created',
   'dispute.closed',
   'billing.sync',
@@ -229,7 +256,7 @@ export interface BillingEventRecord {
   id: string;
   tenantId: string;
   type: BillingEventType;
-  source: 'stripe' | 'app' | 'admin' | 'system';
+  source: 'paystack' | 'app' | 'admin' | 'system';
   actorUid: string | null;
   providerEventId: string | null;
   summary: string;
@@ -240,10 +267,12 @@ export interface BillingEventRecord {
 export interface BillingQuote {
   plan: TenantPlan;
   interval: BillingInterval;
-  currency: 'usd';
+  currency: PaystackCurrency;
+  fxRate: number;
   baseCents: number;
   discountCents: number;
   totalCents: number;
+  totalMinor: number;
   monthlyEquivalentCents: number;
   annualSavingsPercent: number;
   discountPercent: number;
@@ -277,9 +306,17 @@ export function isBillingInterval(value: unknown): value is BillingInterval {
   return value === 'month' || value === 'year';
 }
 
+export function isPaystackCurrency(value: unknown): value is PaystackCurrency {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(PAYSTACK_CURRENCIES, value.toUpperCase());
+}
+
+export function normalizePaystackCurrency(value: unknown): PaystackCurrency {
+  return isPaystackCurrency(value) ? (String(value).toUpperCase() as PaystackCurrency) : 'USD';
+}
+
 export function normalizeBillingInterval(value: unknown): BillingInterval | null {
   if (value === 'monthly') return 'month';
-  if (value === 'yearly' || value === 'annual') return 'year';
+  if (value === 'yearly' || value === 'annual' || value === 'annually') return 'year';
   return isBillingInterval(value) ? value : null;
 }
 
@@ -308,8 +345,6 @@ export function getPlanPrice(
     interval,
     amountCents: definition.prices[interval],
     currency: 'usd',
-    lookupKey: `threadglass_${plan}_${interval}`,
-    envKey: `STRIPE_PRICE_${plan.toUpperCase()}_${interval.toUpperCase()}`,
   };
 }
 
@@ -322,10 +357,26 @@ export function formatUsd(cents: number): string {
   }).format(safe / 100);
 }
 
+export function formatCurrencyMinor(amountMinor: number, currency: string = 'USD'): string {
+  const code = normalizePaystackCurrency(currency);
+  const def = PAYSTACK_CURRENCIES[code];
+  const safe = Number.isFinite(amountMinor) ? amountMinor : 0;
+  try {
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: code,
+      maximumFractionDigits: def.minorFactor === 100 ? 2 : 0,
+    }).format(safe / def.minorFactor);
+  } catch {
+    return `${def.symbol}${(safe / def.minorFactor).toFixed(2)}`;
+  }
+}
+
 export function computeQuote(
   plan: TenantPlan,
   interval: BillingInterval,
   discountPercent = 0,
+  currency: PaystackCurrency = 'USD',
 ): BillingQuote {
   const definition = BILLING_CATALOG[plan];
   const baseCents = definition.prices[interval];
@@ -337,35 +388,65 @@ export function computeQuote(
     interval === 'year' && monthlyTwelve > 0
       ? Math.max(0, Math.round(((monthlyTwelve - baseCents) / monthlyTwelve) * 100))
       : 0;
+  const cur = PAYSTACK_CURRENCIES[currency] ?? PAYSTACK_CURRENCIES.USD;
+  const totalMinor = Math.max(0, Math.round(totalCents * cur.rateFromUsd));
   return {
     plan,
     interval,
-    currency: 'usd',
+    currency: cur.code,
+    fxRate: cur.rateFromUsd,
     baseCents,
     discountCents,
     totalCents,
+    totalMinor,
     monthlyEquivalentCents: interval === 'year' ? Math.round(totalCents / 12) : totalCents,
     annualSavingsPercent,
     discountPercent: pct,
   };
 }
 
-export function mapStripeSubscriptionStatus(status: unknown): BillingStatus {
+/**
+ * Paystack charges in minor units. This converts a USD-cent price to the
+ * selected settlement currency, rounding to a whole minor unit.
+ */
+export function convertUsdCentsToMinor(
+  usdCents: number,
+  currency: PaystackCurrency,
+): number {
+  const cur = PAYSTACK_CURRENCIES[currency] ?? PAYSTACK_CURRENCIES.USD;
+  return Math.max(0, Math.round(usdCents * cur.rateFromUsd));
+}
+
+export function computeRetainedValueCreditUsdCents(params: {
+  currentPlan: TenantPlan;
+  currentInterval: BillingInterval;
+  currentPeriodEnd: string | null;
+  nowMs?: number;
+}): number {
+  if (!BILLING_CATALOG[params.currentPlan].paid || !params.currentPeriodEnd) return 0;
+  const endMs = Date.parse(params.currentPeriodEnd);
+  if (!Number.isFinite(endMs)) return 0;
+  const now = params.nowMs ?? Date.now();
+  const remainingMs = endMs - now;
+  if (remainingMs <= 0) return 0;
+  const periodMs = (params.currentInterval === 'year' ? 365 : 30) * 86_400_000;
+  const priceUsdCents = BILLING_CATALOG[params.currentPlan].prices[params.currentInterval];
+  return Math.min(priceUsdCents, Math.round((priceUsdCents * remainingMs) / periodMs));
+}
+
+export function mapPaystackSubscriptionStatus(status: unknown): BillingStatus {
   switch (String(status || '').toLowerCase()) {
     case 'active':
-      return 'active';
     case 'trialing':
-      return 'trialing';
+      return 'active';
+    case 'non-renewing':
+      return 'active';
     case 'past_due':
       return 'past_due';
+    case 'disabled':
+    case 'cancelled':
     case 'canceled':
       return 'canceled';
-    case 'unpaid':
-      return 'unpaid';
-    case 'incomplete':
-      return 'incomplete';
-    case 'incomplete_expired':
-      return 'incomplete_expired';
     case 'paused':
       return 'paused';
     default:
@@ -378,25 +459,34 @@ export function isBillingStatusEntitled(
   currentPeriodEnd: string | null,
   nowMs = Date.now(),
 ): boolean {
-  if (status === 'active' || status === 'trialing' || status === 'past_due') return true;
-  if (status === 'canceled' && currentPeriodEnd) {
-    const endMs = Date.parse(currentPeriodEnd);
-    return Number.isFinite(endMs) && endMs > nowMs;
-  }
+  const endMs = currentPeriodEnd ? Date.parse(currentPeriodEnd) : NaN;
+  const hasValidEnd = Number.isFinite(endMs);
+  if (status === 'trialing') return hasValidEnd && endMs > nowMs;
+  if (status === 'active' || status === 'past_due') return hasValidEnd ? endMs > nowMs : true;
+  if (status === 'canceled') return hasValidEnd && endMs > nowMs;
   return false;
 }
 
 /**
- * A tenant with no Stripe billing record (legacy or admin-provisioned) keeps
- * its stored plan. Once Stripe owns the subscription, non-entitled statuses
- * fall back to Foundation.
+ * Manual/legacy tenants keep their stored plan. Paystack and trial tenants are
+ * entitled only while billing status and period window allow it.
  */
 export function getEffectivePlan(
   plan: TenantPlan,
-  billing: Pick<TenantBillingState, 'provider' | 'status' | 'currentPeriodEnd'> | null | undefined,
+  billing:
+    | (Pick<TenantBillingState, 'provider' | 'status' | 'currentPeriodEnd'> & {
+        graceUntil?: string | null;
+      })
+    | null
+    | undefined,
   nowMs = Date.now(),
 ): TenantPlan {
-  if (!billing || billing.provider !== 'stripe' || billing.status === 'none') return plan;
+  if (!billing || billing.provider === 'none' || billing.provider === 'manual') return plan;
+  if (billing.status === 'none') return plan;
+  if (billing.status === 'past_due' && billing.graceUntil) {
+    const graceMs = Date.parse(billing.graceUntil);
+    if (Number.isFinite(graceMs) && graceMs > nowMs) return plan;
+  }
   if (isBillingStatusEntitled(billing.status, billing.currentPeriodEnd, nowMs)) return plan;
   return 'foundation';
 }
@@ -458,19 +548,10 @@ export function billingStatusTone(
   return 'neutral';
 }
 
-function unixToIso(value: unknown): string | null {
-  const num = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(num) || num <= 0) return null;
-  return new Date(num * 1000).toISOString();
-}
-
-function stringId(value: unknown): string | null {
-  if (typeof value === 'string' && value.trim()) return value.trim();
-  if (value && typeof value === 'object') {
-    const id = (value as { id?: unknown }).id;
-    if (typeof id === 'string' && id.trim()) return id.trim();
-  }
-  return null;
+function isoFromDateLike(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
 function readPlan(value: unknown): TenantPlan | null {
@@ -479,66 +560,95 @@ function readPlan(value: unknown): TenantPlan | null {
     : null;
 }
 
-export interface NormalizedSubscription {
-  stripeCustomerId: string | null;
-  stripeSubscriptionId: string | null;
-  status: BillingStatus;
-  plan: TenantPlan | null;
-  interval: BillingInterval | null;
-  priceId: string | null;
-  currentPeriodStart: string | null;
-  currentPeriodEnd: string | null;
-  cancelAtPeriodEnd: boolean;
-  canceledAt: string | null;
-  trialEndsAt: string | null;
-  metadata: Record<string, string>;
+export interface NormalizedPaystackTransaction {
+  reference: string;
+  status: 'success' | 'failed' | 'abandoned' | 'pending' | 'reversed' | 'unknown';
+  amountMinor: number;
+  currency: PaystackCurrency;
+  channel: string;
+  gatewayResponse: string;
+  paidAt: string | null;
+  customerCode: string | null;
+  customerEmail: string | null;
+  cardBrand: string | null;
+  cardLast4: string | null;
+  cardExpMonth: number;
+  cardExpYear: number;
+  cardBank: string | null;
+  planCode: string | null;
+  metadata: Record<string, unknown>;
 }
 
-export function normalizeStripeSubscription(raw: Record<string, unknown>): NormalizedSubscription {
-  const metadataRaw = raw.metadata && typeof raw.metadata === 'object'
-    ? (raw.metadata as Record<string, unknown>)
-    : {};
-  const metadata: Record<string, string> = {};
-  for (const [key, value] of Object.entries(metadataRaw)) {
-    if (typeof value === 'string') metadata[key] = value;
+export function normalizePaystackTransaction(raw: Record<string, unknown>): NormalizedPaystackTransaction {
+  const statusRaw = String(raw.status || '').toLowerCase();
+  const status: NormalizedPaystackTransaction['status'] =
+    statusRaw === 'success' ||
+    statusRaw === 'failed' ||
+    statusRaw === 'abandoned' ||
+    statusRaw === 'pending' ||
+    statusRaw === 'reversed'
+      ? statusRaw
+      : 'unknown';
+  const auth = (raw.authorization && typeof raw.authorization === 'object'
+    ? (raw.authorization as Record<string, unknown>)
+    : {});
+  const customer = (raw.customer && typeof raw.customer === 'object'
+    ? (raw.customer as Record<string, unknown>)
+    : {});
+  const metadataRaw = raw.metadata;
+  let metadata: Record<string, unknown> = {};
+  if (metadataRaw && typeof metadataRaw === 'object' && !Array.isArray(metadataRaw)) {
+    metadata = metadataRaw as Record<string, unknown>;
+  } else if (typeof metadataRaw === 'string' && metadataRaw.trim()) {
+    try {
+      const parsed = JSON.parse(metadataRaw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) metadata = parsed;
+    } catch {
+      metadata = {};
+    }
   }
-  const items = (raw.items as { data?: Array<Record<string, unknown>> } | undefined)?.data ?? [];
-  const firstItem = items[0] ?? {};
-  const price = (firstItem.price ?? {}) as Record<string, unknown>;
-  const recurring = (price.recurring ?? {}) as Record<string, unknown>;
-  const plan =
-    readPlan(metadata.plan) ??
-    readPlan(price.metadata && (price.metadata as Record<string, unknown>).threadglass_plan);
-  const interval =
-    normalizeBillingInterval(metadata.interval) ??
-    normalizeBillingInterval(recurring.interval);
-  const status = mapStripeSubscriptionStatus(raw.status);
+  const plan = (raw.plan && typeof raw.plan === 'object' ? raw.plan : {}) as Record<string, unknown>;
   return {
-    stripeCustomerId: stringId(raw.customer),
-    stripeSubscriptionId: typeof raw.id === 'string' ? raw.id : null,
+    reference: String(raw.reference || ''),
     status,
-    plan,
-    interval,
-    priceId: typeof price.id === 'string' ? price.id : null,
-    currentPeriodStart: unixToIso(raw.current_period_start ?? firstItem.current_period_start),
-    currentPeriodEnd: unixToIso(raw.current_period_end ?? firstItem.current_period_end),
-    cancelAtPeriodEnd: Boolean(raw.cancel_at_period_end),
-    canceledAt: unixToIso(raw.canceled_at),
-    trialEndsAt: unixToIso(raw.trial_end),
+    amountMinor: Number(raw.amount) || 0,
+    currency: normalizePaystackCurrency(raw.currency),
+    channel: String(raw.channel || 'card'),
+    gatewayResponse: String(raw.gateway_response || ''),
+    paidAt: isoFromDateLike(raw.paid_at),
+    customerCode: typeof customer.customer_code === 'string' ? customer.customer_code : null,
+    customerEmail: typeof customer.email === 'string' ? customer.email : null,
+    cardBrand:
+      typeof auth.card_type === 'string'
+        ? auth.card_type
+        : typeof auth.brand === 'string'
+          ? auth.brand
+          : null,
+    cardLast4: typeof auth.last4 === 'string' ? auth.last4 : null,
+    cardExpMonth: Number(auth.exp_month) || 0,
+    cardExpYear: Number(auth.exp_year) || 0,
+    cardBank: typeof auth.bank === 'string' ? auth.bank : null,
+    planCode:
+      typeof plan.plan_code === 'string'
+        ? plan.plan_code
+        : typeof raw.plan === 'string'
+          ? raw.plan
+          : null,
     metadata,
   };
 }
 
-export interface NormalizedInvoice {
+export interface NormalizedPaystackInvoice {
   invoiceId: string;
-  customerId: string | null;
-  subscriptionId: string | null;
   number: string | null;
-  status: 'draft' | 'open' | 'paid' | 'void' | 'uncollectible' | 'unknown';
+  subscriptionCode: string | null;
+  customerCode: string | null;
+  customerEmail: string | null;
+  status: 'draft' | 'open' | 'paid' | 'void' | 'uncollectible' | 'failed' | 'unknown';
   amountDue: number;
   amountPaid: number;
   amountRemaining: number;
-  currency: string;
+  currency: PaystackCurrency;
   createdAt: string | null;
   dueDate: string | null;
   paidAt: string | null;
@@ -550,62 +660,91 @@ export interface NormalizedInvoice {
   nextPaymentAttempt: string | null;
   billingReason: string | null;
   description: string | null;
-  customerEmail: string | null;
+  paymentReference: string | null;
+  original: Record<string, unknown>;
 }
 
-export function normalizeStripeInvoice(raw: Record<string, unknown>): NormalizedInvoice {
-  const statusRaw = String(raw.status || 'unknown').toLowerCase();
-  const status: NormalizedInvoice['status'] =
-    statusRaw === 'draft' ||
-    statusRaw === 'open' ||
-    statusRaw === 'paid' ||
-    statusRaw === 'void' ||
-    statusRaw === 'uncollectible'
-      ? statusRaw
-      : 'unknown';
-  const lines = (raw.lines as { data?: Array<Record<string, unknown>> } | undefined)?.data ?? [];
-  const firstLine = lines[0] ?? {};
-  const period = (firstLine.period ?? {}) as Record<string, unknown>;
-  const subscriptionDetails = (raw.parent as { subscription_details?: Record<string, unknown> } | undefined)
-    ?.subscription_details;
-  const subscriptionId =
-    stringId(raw.subscription) ??
-    stringId(subscriptionDetails?.subscription) ??
-    null;
+export function normalizePaystackInvoice(raw: Record<string, unknown>): NormalizedPaystackInvoice {
+  const statusRaw = String(raw.status || '').toLowerCase();
+  const paidAt = isoFromDateLike(raw.paid_at);
+  const isPaid = Boolean(paidAt) || statusRaw === 'paid' || statusRaw === 'success' || Number(raw.paid) === 1;
+  const isFailed = statusRaw === 'failed' || statusRaw === 'payment_failed';
+  const status: NormalizedPaystackInvoice['status'] =
+    isPaid ? 'paid' : isFailed ? 'failed' : statusRaw === 'draft' ? 'draft' : statusRaw === 'void' ? 'void' : 'open';
+  const customer = (raw.customer && typeof raw.customer === 'object'
+    ? (raw.customer as Record<string, unknown>)
+    : {});
+  const amountDue = Number(raw.amount) || 0;
+  const amountPaid = isPaid ? Number(raw.amount_paid ?? raw.amount) || amountDue : Number(raw.amount_paid) || 0;
   return {
-    invoiceId: typeof raw.id === 'string' ? raw.id : '',
-    customerId: stringId(raw.customer),
-    subscriptionId,
-    number: typeof raw.number === 'string' ? raw.number : null,
+    invoiceId: String(raw.invoice_code || raw.id || ''),
+    number: typeof raw.invoice_code === 'string' ? raw.invoice_code : null,
+    subscriptionCode: typeof raw.subscription === 'string'
+      ? raw.subscription
+      : raw.subscription && typeof raw.subscription === 'object'
+        ? String((raw.subscription as Record<string, unknown>).subscription_code || '') || null
+        : null,
+    customerCode:
+      typeof customer.customer_code === 'string'
+        ? customer.customer_code
+        : typeof raw.customer === 'string'
+          ? raw.customer
+          : null,
+    customerEmail:
+      typeof customer.email === 'string'
+        ? customer.email
+        : typeof raw.email === 'string'
+          ? raw.email
+          : null,
     status,
-    amountDue: Number(raw.amount_due) || 0,
-    amountPaid: Number(raw.amount_paid) || 0,
-    amountRemaining: Number(raw.amount_remaining) || 0,
-    currency: String(raw.currency || 'usd').toLowerCase(),
-    createdAt: unixToIso(raw.created),
-    dueDate: unixToIso(raw.due_date),
-    paidAt: unixToIso(raw.status_transitions && (raw.status_transitions as Record<string, unknown>).paid_at),
-    periodStart: unixToIso(raw.period_start ?? period.start),
-    periodEnd: unixToIso(raw.period_end ?? period.end),
-    hostedInvoiceUrl: typeof raw.hosted_invoice_url === 'string' ? raw.hosted_invoice_url : null,
-    invoicePdf: typeof raw.invoice_pdf === 'string' ? raw.invoice_pdf : null,
+    amountDue,
+    amountPaid,
+    amountRemaining: Math.max(0, amountDue - amountPaid),
+    currency: normalizePaystackCurrency(raw.currency),
+    createdAt: isoFromDateLike(raw.created_at) ?? isoFromDateLike(raw.createdAt),
+    dueDate: isoFromDateLike(raw.next_payment_date) ?? isoFromDateLike(raw.due_date),
+    paidAt,
+    periodStart: isoFromDateLike(raw.period_start) ?? isoFromDateLike(raw.created_at),
+    periodEnd: isoFromDateLike(raw.next_payment_date),
+    hostedInvoiceUrl: null,
+    invoicePdf: null,
     attemptCount: Number(raw.attempt_count) || 0,
-    nextPaymentAttempt: unixToIso(raw.next_payment_attempt),
-    billingReason: typeof raw.billing_reason === 'string' ? raw.billing_reason : null,
+    nextPaymentAttempt: isoFromDateLike(raw.next_payment_date),
+    billingReason: typeof raw.description === 'string' ? raw.description : null,
     description: typeof raw.description === 'string' ? raw.description : null,
-    customerEmail: typeof raw.customer_email === 'string' ? raw.customer_email : null,
+    paymentReference: typeof raw.transaction === 'string'
+      ? raw.transaction
+      : raw.transaction && typeof raw.transaction === 'object'
+        ? String((raw.transaction as Record<string, unknown>).reference || '') || null
+        : typeof raw.reference === 'string'
+          ? raw.reference
+          : null,
+    original: raw,
   };
 }
 
 export function normalizePaymentMethod(raw: Record<string, unknown>): PaymentMethodSummary | null {
-  const card = (raw.card ?? {}) as Record<string, unknown>;
-  const last4 = typeof card.last4 === 'string' ? card.last4 : null;
-  if (!last4) return null;
+  const auth = (raw.authorization && typeof raw.authorization === 'object'
+    ? (raw.authorization as Record<string, unknown>)
+    : raw);
+  const last4 = typeof auth.last4 === 'string' ? auth.last4 : null;
+  const bank = typeof auth.bank === 'string' ? auth.bank : null;
+  const brand =
+    typeof auth.card_type === 'string'
+      ? auth.card_type
+      : typeof auth.brand === 'string'
+        ? auth.brand
+        : typeof auth.channel === 'string'
+          ? auth.channel
+          : null;
+  if (!last4 && !bank && !brand) return null;
   return {
-    brand: typeof card.brand === 'string' ? card.brand : 'card',
-    last4,
-    expMonth: Number(card.exp_month) || 0,
-    expYear: Number(card.exp_year) || 0,
+    brand: brand || 'paystack',
+    last4: last4 || '••••',
+    expMonth: Number(auth.exp_month) || 0,
+    expYear: Number(auth.exp_year) || 0,
+    bank,
+    channel: typeof auth.channel === 'string' ? auth.channel : null,
   };
 }
 
@@ -613,52 +752,81 @@ export function summarizeBillingEventData(
   type: BillingEventType,
   details: Record<string, unknown> = {},
 ): string {
-  const amount =
-    typeof details.amountCents === 'number' ? ` ${formatUsd(details.amountCents)}` : '';
+  const amountMinor = typeof details.amountMinor === 'number' ? details.amountMinor : undefined;
+  const currency = typeof details.currency === 'string' ? details.currency : 'USD';
+  const amount = amountMinor !== undefined ? ` ${formatCurrencyMinor(amountMinor, currency)}` : '';
   const plan = typeof details.plan === 'string' ? ` (${details.plan})` : '';
   switch (type) {
-    case 'checkout.session.created':
-      return `Checkout session created${plan}.`;
-    case 'checkout.session.completed':
-      return `Checkout completed${plan}${amount}.`;
+    case 'checkout.initialized':
+      return `Paystack checkout initialized${plan}${amount}.`;
+    case 'checkout.completed':
+      return `Paystack checkout completed${plan}${amount}.`;
+    case 'checkout.verification_failed':
+      return 'Paystack payment verification failed.';
+    case 'checkout.expired':
+    case 'checkout.canceled':
+      return 'Paystack checkout was canceled or expired.';
     case 'subscription.created':
       return `Subscription created${plan}.`;
     case 'subscription.activated':
       return `Subscription activated${plan}.`;
     case 'subscription.updated':
       return `Subscription updated${plan}.`;
+    case 'subscription.change_requested':
+      return `Plan change submitted to Paystack${plan}.`;
+    case 'subscription.renewed':
+      return `Subscription renewed${plan}${amount}.`;
     case 'subscription.cancel_scheduled':
       return 'Subscription cancellation scheduled for period end.';
     case 'subscription.resumed':
       return 'Subscription renewal resumed.';
     case 'subscription.canceled':
-      return 'Subscription canceled; workspace reverted to Foundation.';
+      return 'Subscription canceled.';
+    case 'subscription.disabled':
+      return 'Paystack subscription disabled.';
     case 'subscription.paused':
       return 'Subscription paused.';
     case 'subscription.resumed_from_pause':
       return 'Subscription resumed from pause.';
+    case 'subscription.trial_started':
+      return `14-day trial started${plan}.`;
     case 'subscription.trial_will_end':
       return 'Subscription trial ends within 3 days.';
+    case 'subscription.trial_expired':
+      return 'Trial expired; workspace reverted to Foundation.';
+    case 'subscription.deleted':
+      return 'Subscription record deleted.';
     case 'invoice.paid':
     case 'invoice.payment_succeeded':
       return `Invoice paid${amount}.`;
     case 'invoice.payment_failed':
-      return `Invoice payment failed${amount}.`;
+      return `Payment failed for invoice${amount}.`;
     case 'invoice.finalized':
       return `Invoice finalized${amount}.`;
-    case 'invoice.voided':
-      return 'Invoice voided.';
+    case 'invoice.created':
+      return `Invoice created${amount}.`;
     case 'invoice.upcoming':
       return `Upcoming invoice${amount}.`;
+    case 'invoice.voided':
+      return 'Invoice voided.';
+    case 'invoice.marked_uncollectible':
+      return 'Invoice marked uncollectible.';
+    case 'payment.succeeded':
+      return `Paystack payment succeeded${amount}.`;
+    case 'payment.failed':
+      return `Paystack payment failed${amount}.`;
+    case 'payment_method.saved':
+      return 'Payment method saved from Paystack authorization.';
+    case 'payment_method.detached':
+      return 'Payment method detached.';
     case 'plan.changed':
       return `Plan changed${plan}.`;
+    case 'plan.downgraded':
+      return `Plan downgraded${plan}.`;
     case 'plan.comp_override':
-      return `Plan overridden by platform admin${plan}.`;
+      return `Plan provisioned by platform admin${plan}.`;
     case 'refund.created':
-    case 'charge.refunded':
       return `Refund processed${amount}.`;
-    case 'charge.succeeded':
-      return `Charge succeeded${amount}.`;
     case 'dispute.created':
       return 'Payment dispute opened.';
     case 'dispute.closed':
