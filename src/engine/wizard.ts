@@ -248,7 +248,7 @@ export function validateStep3(state: WizardConfigState): StepValidationResult {
   const hopsValid = maxHopDepth >= 2 && maxHopDepth <= 8;
   const thresholdValid = riskAlertThreshold >= 40 && riskAlertThreshold <= 95;
   const retentionValid =
-    retentionDays >= 90 && retentionDays <= planEntitlements.maxRetentionDays;
+    retentionDays >= 7 && retentionDays <= planEntitlements.maxRetentionDays;
   const templatesValid = templateIds.length >= 1;
 
   const fields: Record<string, FieldValidationResult> = {
@@ -286,7 +286,7 @@ export function validateStep3(state: WizardConfigState): StepValidationResult {
       : {
           valid: false,
           tone: 'error',
-          message: `Evidence retention on ${planEntitlements.label} must be between 90 and ${planEntitlements.maxRetentionDays} days.`,
+          message: `Evidence retention on ${planEntitlements.label} must be between 7 and ${planEntitlements.maxRetentionDays} days.`,
         },
     starterRules: templatesValid
       ? {

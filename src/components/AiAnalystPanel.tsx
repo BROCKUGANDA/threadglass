@@ -115,7 +115,7 @@ export const AiAnalystPanel: React.FC = () => {
 
   if (!analystOpen) return null;
 
-  const planEntitlements = getPlanEntitlements(activeTenant.plan);
+  const planEntitlements = getPlanEntitlements((activeTenant as any).effectivePlan ?? activeTenant.plan);
   const analystAvailable = planEntitlements.aiAnalyst && activeTenant.aiEnabled;
 
   const submitQuery = async (textOverride?: string) => {
@@ -128,10 +128,9 @@ export const AiAnalystPanel: React.FC = () => {
     setErrorText(null);
     setResult(null);
     try {
-      const token = user ? await user.getIdToken() : null;
       if (!mountedRef.current) return;
       // The server analyst is grounded on the synthetic demonstration graph.
-      // Client-only workspaces (local-* / wiz-*) are not Firestore tenants, so
+      // Client-only workspaces (local-* / wiz-*) are not cloud tenants, so
       // query them under the explicitly allowed demo tenant instead of asking
       // the server to trust an arbitrary tenant-id prefix.
       const isClientOnlyTenant =
@@ -142,10 +141,10 @@ export const AiAnalystPanel: React.FC = () => {
           : activeTenant.id;
       const resp = await fetch('/api/v1/ai/analyst', {
         signal: controller.signal,
+        credentials: 'same-origin',
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           tenantId: analystTenantId,

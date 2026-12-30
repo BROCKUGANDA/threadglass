@@ -1404,7 +1404,7 @@ export const PLATFORM_CAPABILITY_CATALOG: PlatformCapabilityEntry[] = [
   { id: 'cap-snap-diff', name: 'Time-Machine Snapshot Diff Engine', pillar: 'Audit & Forensics', description: 'Compare any two snapshots for risk, finding & PathSpec deltas.', targetPage: 'capabilities', targetTab: 'snapshots' },
   { id: 'cap-md-brief', name: 'Executive Markdown Architecture Brief', pillar: 'Audit & Forensics', description: 'Synthesizes stakeholder-ready Markdown exposure summaries.', targetPage: 'capabilities', targetTab: 'iac' },
   { id: 'cap-7-reports', name: '7-Template Executive Report Studio', pillar: 'Audit & Forensics', description: 'Print-light mode + JSON/CSV export across 7 report domains.', targetPage: 'reports' },
-  { id: 'cap-firestore-sync', name: 'Firestore Multi-Tenant Cloud Sync', pillar: 'Audit & Forensics', description: 'Persists custom workspaces, rules, simulations & audit trails.', targetPage: 'admin' },
+  { id: 'cap-cloud-sync', name: 'Multi-Tenant Cloud Sync', pillar: 'Audit & Forensics', description: 'Persists custom workspaces, rules, simulations & audit trails.', targetPage: 'admin' },
   { id: 'cap-secret-redact', name: 'Credential Token Redaction Engine', pillar: 'Audit & Forensics', description: 'Masks API keys, AWS credentials & bearer tokens pre-export.', targetPage: 'evidence' },
   { id: 'cap-prompt-guard', name: 'Prompt Injection Metadata Sanitizer', pillar: 'Audit & Forensics', description: 'Neutralizes adversarial directives embedded in node tags.', targetPage: 'evidence' },
   { id: 'cap-compliance-json', name: 'Compliance Attestation Bundle Export', pillar: 'Audit & Forensics', description: 'Downloads full multi-framework control assessment JSON.', targetPage: 'capabilities', targetTab: 'compliance' },

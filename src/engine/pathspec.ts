@@ -63,7 +63,9 @@ export function parseAndValidatePathSpecYaml(yamlText: string): ParseValidationR
   // and reference cycles inside policy documents.
   if (
     /^\s*<<\s*:/m.test(yamlText) ||
-    /(?:^|[\s:,\[{])[&*][A-Za-z0-9_-]+(?=\s|$|[,}\]])/m.test(yamlText)
+    /(?:^|[\s:,\[{])[&*][A-Za-z0-9_.\-\u00A0-\uFFFF]+(?=\s|$|[:,\]}])/m.test(yamlText) ||
+    // Merge keys inside flow mappings ({<<: ...}) are rejected too.
+    /[{,]\s*<<\s*:/m.test(yamlText)
   ) {
     return {
       valid: false,
@@ -73,7 +75,7 @@ export function parseAndValidatePathSpecYaml(yamlText: string): ParseValidationR
   // Never evaluate arbitrary JS/YAML tags: strictly use JSON_SCHEMA
   let parsed: unknown;
   try {
-    parsed = yaml.load(yamlText, { schema: yaml.JSON_SCHEMA });
+    parsed = yaml.load(yamlText, { schema: yaml.JSON_SCHEMA, maxAliases: 0, maxTotalMergeKeys: 0 });
   } catch (err) {
     return {
       valid: false,
@@ -210,12 +212,15 @@ export function evaluatePathSpecRule(
   const missingEvidenceEdgeIds = effectiveEdges
     .filter((e) => {
       if (!e.evidenceId) return true;
-      if (options.knownEvidenceIds && !options.knownEvidenceIds.has(e.evidenceId)) return true;
+      // Evidence ids are credited only when they exist in the known evidence
+      // collection; without a collection nothing is verifiable (fail closed).
+      const known = options.knownEvidenceIds;
+      if (!known || !known.has(e.evidenceId)) return true;
       return false;
     })
     .map((e) => e.id);
 
-  const { paths } = findBoundedPaths(
+  const { paths, truncated } = findBoundedPaths(
     rule.subject.identity,
     rule.target.resource,
     nodeList,
@@ -325,6 +330,14 @@ export function evaluatePathSpecRule(
     }
   }
 
+  // A truncated traversal never reports a verified outcome: exploration stopped
+  // early, so PASS or FAIL would be false either way.
+  if (truncated) {
+    outcome = 'INCONCLUSIVE';
+    reason =
+      'Path exploration stopped early (traversal truncated); the outcome cannot be reported as verified.';
+  }
+
   return {
     executionId,
     ruleId: rule.id,
@@ -367,23 +380,27 @@ export function simulateRemediationAndVerify(
   edges: GraphEdge[],
   mitigatedEdgeIds: string[],
   action: RemediationActionType = 'remove_edge',
+  knownEvidenceIds?: ReadonlySet<string>,
 ): RemediationVerificationResult {
   const preservationList = preservationRules ?? [];
-  const before = evaluatePathSpecRule(targetRule, nodes, edges);
+  const evidenceOpt = knownEvidenceIds ? { knownEvidenceIds: knownEvidenceIds as Set<string> } : {};
+  const before = evaluatePathSpecRule(targetRule, nodes, edges, evidenceOpt);
   // All four remediation actions are modeled as neutralizing the targeted
   // edge in the counterfactual overlay (simulation only; no live mutation).
   const after = evaluatePathSpecRule(targetRule, nodes, edges, {
     mitigatedEdgeIds,
+    ...evidenceOpt,
   });
 
   const preservationBaselineResults = preservationList.map((pRule) => ({
     rule: pRule,
-    result: evaluatePathSpecRule(pRule, nodes, edges),
+    result: evaluatePathSpecRule(pRule, nodes, edges, evidenceOpt),
   }));
   const preservationResults = preservationList.map((pRule) => ({
     rule: pRule,
     result: evaluatePathSpecRule(pRule, nodes, edges, {
       mitigatedEdgeIds,
+      ...evidenceOpt,
     }),
   }));
   const preservationRegressions = preservationResults

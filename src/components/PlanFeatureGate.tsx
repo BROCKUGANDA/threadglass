@@ -2,6 +2,7 @@ import React from 'react';
 import { ArrowRight, Lock, ShieldCheck } from 'lucide-react';
 import {
   PLAN_ENTITLEMENTS,
+  PLAN_ORDER,
   getPlanEntitlements,
   type TenantPlan,
 } from '../engine/plans';
@@ -33,7 +34,10 @@ const FEATURE_COPY: Record<PlanFeatureGateProps['feature'], { title: string; des
 export const PlanFeatureGate: React.FC<PlanFeatureGateProps> = ({ feature, plan, onUpgrade }) => {
   const current = getPlanEntitlements(plan);
   const copy = FEATURE_COPY[feature];
-  const requiredPlan = PLAN_ENTITLEMENTS.professional;
+  const requiredTier = PLAN_ORDER.find(
+    (tier) => tier !== 'foundation' && PLAN_ENTITLEMENTS[tier][feature] === true,
+  );
+  const requiredPlan = requiredTier ? PLAN_ENTITLEMENTS[requiredTier] : PLAN_ENTITLEMENTS.professional;
 
   return (
     <div className="max-w-2xl mx-auto rounded-2xl border border-[#293638] bg-[#11191B] p-8 space-y-5">

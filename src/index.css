@@ -130,6 +130,50 @@
     radial-gradient(circle at 52% 92%, rgba(52, 211, 153, 0.1), transparent 48%);
 }
 
+/* Loading skeletons, spinner and top progress bar (themed to Graphite/Copper) */
+.tg-skeleton {
+  background: linear-gradient(
+    90deg,
+    rgba(24, 35, 38, 0.9) 0%,
+    rgba(41, 54, 56, 0.85) 45%,
+    rgba(24, 35, 38, 0.9) 100%
+  );
+  background-size: 200% 100%;
+  animation: tgShimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes tgShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.tg-spinner {
+  animation: tgSpin 0.7s linear infinite;
+}
+
+@keyframes tgSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes tgProgress {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(400%);
+  }
+}
+
+.tg-progress-bar {
+  animation: tgProgress 1.1s ease-in-out infinite;
+}
+
 @keyframes tgSlideFromRight {
   from {
     opacity: 0;

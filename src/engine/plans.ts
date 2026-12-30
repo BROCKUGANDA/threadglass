@@ -29,6 +29,8 @@ export interface PlanEntitlements {
   remediationStudio: boolean;
   evidenceVault: boolean;
   multiWorkspaceCloud: boolean;
+  ssoScim: boolean;
+  prioritySupport: boolean;
   features: string[];
 }
 
@@ -52,6 +54,8 @@ export const PLAN_ENTITLEMENTS: Record<TenantPlan, PlanEntitlements> = {
     remediationStudio: false,
     evidenceVault: false,
     multiWorkspaceCloud: false,
+    ssoScim: false,
+    prioritySupport: false,
     features: [
       'Up to 1,000 identities & resources',
       '25 PathSpec invariants',
@@ -80,6 +84,8 @@ export const PLAN_ENTITLEMENTS: Record<TenantPlan, PlanEntitlements> = {
     remediationStudio: true,
     evidenceVault: true,
     multiWorkspaceCloud: true,
+    ssoScim: false,
+    prioritySupport: false,
     features: [
       'Up to 5,000 identities & resources',
       '250 PathSpec invariants',
@@ -109,6 +115,8 @@ export const PLAN_ENTITLEMENTS: Record<TenantPlan, PlanEntitlements> = {
     remediationStudio: true,
     evidenceVault: true,
     multiWorkspaceCloud: true,
+    ssoScim: true,
+    prioritySupport: true,
     features: [
       'Up to 50,000 identities & resources',
       '1,000 PathSpec invariants',
@@ -132,9 +140,18 @@ export function getPlanEntitlements(value: unknown): PlanEntitlements {
   return PLAN_ENTITLEMENTS[isTenantPlan(value) ? value : DEFAULT_NEW_TENANT_PLAN];
 }
 
+/**
+ * Multi-workspace cloud feature gate. Consumers: tenant-create / createOrganization
+ * visibility and any surface that offers multi-workspace scale (README maps
+ * "Multi-workspace cloud 3/25 workspaces"); maxTenants quota still applies on top.
+ */
+export function multiWorkspaceAllowed(plan: unknown): boolean {
+  return getPlanEntitlements(plan).multiWorkspaceCloud;
+}
+
 export function getDefaultRetentionDays(plan: unknown): number {
   const entitlements = getPlanEntitlements(plan);
-  return Math.min(365, entitlements.maxRetentionDays);
+  return entitlements.maxRetentionDays;
 }
 
 export function formatPlanUsd(cents: number): string {

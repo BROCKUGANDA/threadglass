@@ -163,8 +163,11 @@ export function verifyTamperEvidentChain(
       });
     }
 
-    if (typeof options.payloadOf === 'function' && typeof record.chainPayload === 'string') {
-      const computedPayload = options.payloadOf(record);
+    const payloadOf = options.payloadOf;
+    const payloadFn = typeof payloadOf === 'function';
+    const envelope = typeof record.chainPayload === 'string' ? record.chainPayload : null;
+    if (payloadFn && envelope !== null) {
+      const computedPayload = payloadOf(record);
       if (record.chainPayload !== computedPayload) {
         issues.push({
           recordId: id,
@@ -183,8 +186,22 @@ export function verifyTamperEvidentChain(
         });
       }
       verifiedPayloads += 1;
-    } else if (typeof record.chainPayload === 'string') {
-      const recomputed = computeTamperEvidentHash(record.chainPayload, record.prevHash);
+    } else if (payloadFn) {
+      // The stored payload envelope was stripped (or legacy): still content-check
+      // the record by recomputing its digest so deletion cannot bypass tamper checks.
+      const computedPayload = payloadOf(record);
+      const recomputed = computeTamperEvidentHash(computedPayload, record.prevHash ?? 'GENESIS');
+      if (recomputed !== record.hash) {
+        issues.push({
+          recordId: id,
+          index,
+          code: 'payload_mismatch',
+          message: `Tamper detected at "${id}": record content digest does not match stored hash (chain payload envelope missing).`,
+        });
+      }
+      verifiedPayloads += 1;
+    } else if (envelope !== null) {
+      const recomputed = computeTamperEvidentHash(envelope, record.prevHash);
       if (recomputed !== record.hash) {
         issues.push({
           recordId: id,

@@ -104,7 +104,7 @@ function planDefinition(plan: TenantPlan): BillingPlanDefinition {
     badge: entitlements.badge,
     description: entitlements.description,
     paid: entitlements.priceMonthlyCents > 0,
-    contactSales: false,
+    contactSales: entitlements.id === 'enterprise',
     trialDays: entitlements.trialDays,
     prices: {
       month: entitlements.priceMonthlyCents,
@@ -341,7 +341,9 @@ export function computeQuote(
       ? Math.max(0, Math.round(((monthlyTwelve - baseCents) / monthlyTwelve) * 100))
       : 0;
   const cur = PAYSTACK_CURRENCIES[currency] ?? PAYSTACK_CURRENCIES.USD;
-  const totalMinor = Math.max(0, Math.round(totalCents * cur.rateFromUsd));
+  // Minor units = USD major-equivalent (totalCents / 100) x rate x minorFactor,
+  // so any minorFactor != 100 currency converts correctly.
+  const totalMinor = Math.max(0, Math.round((totalCents / 100) * cur.rateFromUsd * cur.minorFactor));
   return {
     plan,
     interval,
@@ -366,13 +368,14 @@ export function convertUsdCentsToMinor(
   currency: PaystackCurrency,
 ): number {
   const cur = PAYSTACK_CURRENCIES[currency] ?? PAYSTACK_CURRENCIES.USD;
-  return Math.max(0, Math.round(usdCents * cur.rateFromUsd));
+  return Math.max(0, Math.round((usdCents / 100) * cur.rateFromUsd * cur.minorFactor));
 }
 
 export function computeRetainedValueCreditUsdCents(params: {
   currentPlan: TenantPlan;
   currentInterval: BillingInterval;
   currentPeriodEnd: string | null;
+  currentPeriodStart?: string | null;
   nowMs?: number;
 }): number {
   if (!BILLING_CATALOG[params.currentPlan].paid || !params.currentPeriodEnd) return 0;
@@ -381,7 +384,18 @@ export function computeRetainedValueCreditUsdCents(params: {
   const now = params.nowMs ?? Date.now();
   const remainingMs = endMs - now;
   if (remainingMs <= 0) return 0;
-  const periodMs = (params.currentInterval === 'year' ? 365 : 30) * 86_400_000;
+  // Calendar-aware period: actual periodEnd - periodStart when both are finite
+  // dates, else the fixed 30-day month / 365-day year fallback.
+  let periodMs: number;
+  const startMs =
+    typeof params.currentPeriodStart === 'string' && params.currentPeriodStart.trim()
+      ? Date.parse(params.currentPeriodStart)
+      : NaN;
+  if (Number.isFinite(startMs) && endMs > startMs) {
+    periodMs = endMs - startMs;
+  } else {
+    periodMs = (params.currentInterval === 'year' ? 365 : 30) * 86_400_000;
+  }
   const priceUsdCents = BILLING_CATALOG[params.currentPlan].prices[params.currentInterval];
   return Math.min(priceUsdCents, Math.round((priceUsdCents * remainingMs) / periodMs));
 }
@@ -528,6 +542,7 @@ export interface NormalizedPaystackTransaction {
   cardExpYear: number;
   cardBank: string | null;
   planCode: string | null;
+  invoiceCode: string | null;
   metadata: Record<string, unknown>;
 }
 
@@ -586,6 +601,12 @@ export function normalizePaystackTransaction(raw: Record<string, unknown>): Norm
         : typeof raw.plan === 'string'
           ? raw.plan
           : null,
+    invoiceCode:
+      typeof raw.invoice_code === 'string'
+        ? raw.invoice_code
+        : raw.invoice && typeof raw.invoice === 'object'
+          ? String((raw.invoice as Record<string, unknown>).invoice_code || '') || null
+          : null,
     metadata,
   };
 }
@@ -614,6 +635,19 @@ export interface NormalizedPaystackInvoice {
   description: string | null;
   paymentReference: string | null;
   original: Record<string, unknown>;
+}
+
+/**
+ * First non-empty string field from the Paystack invoice payload, else null.
+ * Paystack invoice webhooks carry the hosted page / PDF under snake_case fields
+ * (payment-request invoices expose `pdf_url`); keep null when absent.
+ */
+function invoiceLinkField(raw: Record<string, unknown>, fields: string[]): string | null {
+  for (const field of fields) {
+    const value = raw[field];
+    if (typeof value === 'string' && value.trim()) return value;
+  }
+  return null;
 }
 
 export function normalizePaystackInvoice(raw: Record<string, unknown>): NormalizedPaystackInvoice {
@@ -658,8 +692,8 @@ export function normalizePaystackInvoice(raw: Record<string, unknown>): Normaliz
     paidAt,
     periodStart: isoFromDateLike(raw.period_start) ?? isoFromDateLike(raw.created_at),
     periodEnd: isoFromDateLike(raw.next_payment_date),
-    hostedInvoiceUrl: null,
-    invoicePdf: null,
+    hostedInvoiceUrl: invoiceLinkField(raw, ['hosted_invoice_url', 'invoice_url', 'hosted_url']),
+    invoicePdf: invoiceLinkField(raw, ['invoice_pdf_url', 'invoice_pdf', 'pdf_url']),
     attemptCount: Number(raw.attempt_count) || 0,
     nextPaymentAttempt: isoFromDateLike(raw.next_payment_date),
     billingReason: typeof raw.description === 'string' ? raw.description : null,
@@ -698,6 +732,15 @@ export function normalizePaymentMethod(raw: Record<string, unknown>): PaymentMet
     bank,
     channel: typeof auth.channel === 'string' ? auth.channel : null,
   };
+}
+
+/**
+ * Trial-day copy follows the plan catalog trialDays: the payload plan field when
+ * it names a known plan, otherwise the Professional default.
+ */
+function trialDaysFromDetails(details: Record<string, unknown>): number {
+  const plan = readPlan(details.plan) ?? 'professional';
+  return BILLING_CATALOG[plan].trialDays;
 }
 
 export function summarizeBillingEventData(
@@ -740,10 +783,14 @@ export function summarizeBillingEventData(
       return 'Subscription paused.';
     case 'subscription.resumed_from_pause':
       return 'Subscription resumed from pause.';
-    case 'subscription.trial_started':
-      return `14-day trial started${plan}.`;
-    case 'subscription.trial_will_end':
-      return 'Subscription trial ends within 3 days.';
+    case 'subscription.trial_started': {
+      const days = trialDaysFromDetails(details);
+      return `${days}-day trial started${plan}.`;
+    }
+    case 'subscription.trial_will_end': {
+      const days = trialDaysFromDetails(details);
+      return `Subscription ${days}-day trial ends within 3 days.`;
+    }
     case 'subscription.trial_expired':
       return 'Trial expired; workspace reverted to Foundation.';
     case 'subscription.deleted':

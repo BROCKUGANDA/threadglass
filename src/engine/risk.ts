@@ -11,6 +11,7 @@ import {
   findBoundedPaths,
   selectPreferredBreakEdge,
 } from './graph';
+import { sanitizeUntrustedMetadata } from './security';
 
 const RISK_WEIGHTS = {
   privilegeSeverity: 0.209,
@@ -74,7 +75,7 @@ export function calculatePathRisk(
   const resourceSensitivity =
     SENSITIVITY_SCORES[target?.sensitivity ?? 'moderate'] ?? 50;
   if (target?.sensitivity === 'critical') {
-    explanations.push(`Target resource "${target.displayName}" is classified as critical sensitivity.`);
+    explanations.push(`Target resource "${sanitizeUntrustedMetadata(target.displayName, 160)}" is classified as critical sensitivity.`);
   }
 
   // 3. Hop score (shorter paths are easier to exploit)
@@ -113,8 +114,8 @@ export function calculatePathRisk(
   }
 
   // 8. Control strength (inverted risk contribution: weak control = higher risk)
-  const controlStrength = es.some((e) => e.permissionScope.includes('*')) ? 90 : 52;
-  if (es.some((e) => e.permissionScope.includes('*'))) {
+  const controlStrength = es.some((e) => (e.permissionScope ?? '').includes('*')) ? 90 : 52;
+  if (es.some((e) => (e.permissionScope ?? '').includes('*'))) {
     explanations.push('Wildcard or broad permission scope detected on delegated edge.');
   }
 
@@ -298,11 +299,34 @@ export function deriveFindingsFromGraph(
   // 1. Flagship and general indirect paths to critical resources
   for (const identity of entryIdentities) {
     for (const resource of criticalResources) {
-      const { paths } = findBoundedPaths(identity.id, resource.id, nodeList, activeEdges, {
+      const { paths, truncated } = findBoundedPaths(identity.id, resource.id, nodeList, activeEdges, {
         maxHops: 6,
         maxPaths: 3,
       });
       const matchingPaths = paths.filter((p) => p.hops >= 1);
+      if (truncated && matchingPaths.length === 0) {
+        // Truncation hid every path: report the gap honestly instead of
+        // silently dropping the finding for this pair.
+        findings.push({
+          id: `finding-${identity.id}-to-${resource.id}-truncated`,
+          title: `Indirect access to ${sanitizeUntrustedMetadata(resource.displayName, 120)} could not be fully explored (traversal truncated)`,
+          category: 'indirect_access',
+          severity: 'medium',
+          risk: calculatePathRisk([], []),
+          impactedIdentityIds: [identity.id],
+          targetResourceId: resource.id,
+          paths: [],
+          owner: identity.owner ?? 'Unassigned (SecOps Triage)',
+          status: 'open',
+          verificationStatus: 'unverified',
+          truncated: true,
+          recommendedAction:
+            'Graph exploration stopped early; re-run with a smaller graph or higher traversal budget before trusting reachability results.',
+          recommendedEdgeId: '',
+          evidenceIds: [],
+        });
+        continue;
+      }
       if (matchingPaths.length > 0) {
         const primary = matchingPaths[0];
         if (primary.risk.totalScore < 60) continue;
@@ -319,12 +343,12 @@ export function deriveFindingsFromGraph(
           id: `finding-${identity.id}-to-${resource.id}`,
           title:
             primary.hops < 2
-              ? `Direct Critical Access from ${identity.displayName} to ${resource.displayName}`
+              ? `Direct Critical Access from ${sanitizeUntrustedMetadata(identity.displayName, 120)} to ${sanitizeUntrustedMetadata(resource.displayName, 120)}`
               : isAgentChain
-                ? `Indirect AI Agent Delegation Reaches ${resource.displayName}`
+                ? `Indirect AI Agent Delegation Reaches ${sanitizeUntrustedMetadata(resource.displayName, 120)}`
                 : isNonHuman
-                  ? `Indirect Non-Human Delegation from ${identity.displayName} Reaches ${resource.displayName}`
-                  : `Indirect Multi-Hop Access from ${identity.displayName} to ${resource.displayName}`,
+                  ? `Indirect Non-Human Delegation from ${sanitizeUntrustedMetadata(identity.displayName, 120)} Reaches ${sanitizeUntrustedMetadata(resource.displayName, 120)}`
+                  : `Indirect Multi-Hop Access from ${sanitizeUntrustedMetadata(identity.displayName, 120)} to ${sanitizeUntrustedMetadata(resource.displayName, 120)}`,
           category: hasExpired
             ? 'expired_active_grant'
             : isNonHuman
@@ -341,7 +365,8 @@ export function deriveFindingsFromGraph(
           paths: matchingPaths,
           owner: identity.owner ?? 'Unassigned (SecOps Triage)',
           status: 'open',
-          verificationStatus: 'failing_invariant',
+          verificationStatus: truncated ? 'unverified' : 'failing_invariant',
+          truncated: truncated ? true : undefined,
           recommendedAction: `Revoke or scope-restrict transitive bridge edge (${breakEdgeId}) while preserving direct staging analytics access.`,
           recommendedEdgeId: breakEdgeId,
           evidenceIds: primary.evidenceIds,

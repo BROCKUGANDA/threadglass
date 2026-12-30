@@ -142,6 +142,8 @@ export interface ExposureFinding {
   recommendedAction: string;
   recommendedEdgeId: string;
   evidenceIds: string[];
+  /** True when the traversal that produced this finding stopped early. */
+  truncated?: boolean;
 }
 
 export interface PathSpecRule {
@@ -306,6 +308,8 @@ export interface TenantWorkspace {
   name: string;
   slug: string;
   plan: TenantPlan;
+  /** Server-computed effective plan (trial/expiry aware); falls back to plan. */
+  effectivePlan?: TenantPlan;
   isDemo: boolean;
   retentionDays: number;
   aiEnabled: boolean;

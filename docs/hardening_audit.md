@@ -170,3 +170,38 @@ After the initial hardening pass, the remaining audit backlog was addressed:
 - Landing pricing cards, Setup Wizard tier cards, Administration plan summary, Billing usage/feature cards and `llms.txt` / JSON-LD now show the same limits and capabilities.
 - Foundation is visibility/core PathSpec only: Counterfactual Exposure Lab, Remediation Studio, Evidence Vault and AI Security Analyst are Professional+; retention is capped at 365 days on Foundation/Professional and 730 days on Enterprise.
 - Enforcement: server-mediated PathSpec rule save counts invariants; import API and client check identity caps; invites and invite acceptance check member caps; new workspaces inherit the owner's highest effective plan when within its workspace cap; Firestore rules gate simulation/remediation writes to Professional+ and cap retention days.
+
+---
+
+## Firebase removal, SSR hybrid, error/loading boundaries & entitlement alignment (2026-12-30)
+
+### Firebase fully removed → first-party backend
+- Deleted irebase, irebase-admin, @firebase/* dependencies, irebase-applet-config.json, irebase.json, irestore.rules, irebase-blueprint.json, the Firestore emulator suites and the client SDK modules under src/firebase/.
+- Added server/store.ts: a dependency-free SQLite document store (Node `node:sqlite`) implementing the collection/doc/query/batch/transaction/serverTimestamp surface the server needs. Data lives in `THREADGLASS_DB_PATH` (default `./data/threadglass.sqlite`, git-ignored).
+- Added server/auth.ts: first-party email/password accounts (salted scrypt hashes, `timingSafeEqual`), opaque 256-bit session tokens stored as SHA-256 hashes, HttpOnly SameSite=Lax (Secure in production) `tg_session` cookies, Bearer support for API clients, session revocation and password rotation. Platform admins come from `THREADGLASS_PLATFORM_ADMINS`; the first registered account bootstraps admin when the list is empty.
+- New auth API: `POST /api/v1/auth/register|login|logout|password`, `GET /api/v1/auth/me`.
+- Workspace persistence is now fully server-mediated. Added `GET /api/v1/workspace/:tenantId/hydrate`, `POST /api/v1/workspace/:tenantId/simulations`, `POST /api/v1/workspace/:tenantId/remediations`, `PATCH /api/v1/workspace/:tenantId/remediations/:remediationId` and `PATCH /api/v1/tenants/:tenantId/settings`. The client (src/lib/workspaceApi.ts, src/lib/authClient.ts, src/lib/billingApi.ts) never touches a database directly.
+- Replaced the Google sign-in button with a themed email/password `AuthModal` (sign in / create account) wired to the new session endpoints; `WorkspaceContext` consumes the first-party auth client.
+- Production CSP no longer allow-lists Firebase/Google origins; inline JSON-LD is allow-listed by SHA-256 hash computed from the built `index.html`.
+
+### Hybrid SSR + CSR
+- Added `src/entry-server.tsx` (`renderToString` with route-aware status/head) and `src/entry-client.tsx` (`hydrateRoot` for public pages, clean `createRoot` for the authenticated workspace), plus shared route helpers in `src/lib/routes.ts`.
+- SSR routes: `/` (landing), `/pricing`, `/security`, `/privacy`, `/terms`; `/app` and `/app/<page>` render the workspace shell as `noindex`; unknown routes return HTTP 404 with a themed page. Production build now emits both the client bundle and `dist/server/entry-server.js`.
+- Workspace pages are deep-linkable (`/app/overview` … `/app/admin`) with History API sync, back/forward support and preserved query parameters (invite tokens, billing callbacks).
+- Public content pages (src/components/PublicPages.tsx) cover security, privacy, terms, pricing and 404 with the THREADGLASS palette.
+
+### Error & loading boundaries
+- `src/lib/errors.ts`: central error catalog mapping server codes, auth errors, plan/billing errors, network/timeout/abort/offline and chunk-load failures to customer-friendly titles, messages and next actions.
+- `src/lib/apiClient.ts`: shared fetch wrapper (same-origin cookies, timeout, envelope parsing, safe message handling) used by billing and workspace APIs.
+- `ErrorBoundary` rewritten with themed `fullscreen` / `page` / `section` / `inline` variants, correlation IDs, retry/reload/home/sign-in/upgrade actions, copy-diagnostics, dev-only details, `resetKeys` and one-shot chunk-load recovery.
+- `AsyncBoundary` + themed skeleton primitives (`PageSkeleton`, `SectionSkeleton`, `CardSkeleton`, `TableSkeleton`, `InlineSpinner`, `TopProgressBar`, `LoadingState`) with shimmer/spinner CSS and reduced-motion support.
+- All 16 workspace views are now `React.lazy` code-split and wrapped per page in `AsyncBoundary`. Auth bootstrap and tenant hydration drive the top progress bar.
+- `GlobalErrorListeners` surfaces unhandled errors/rejections as friendly toasts (deduplicated) and shows an offline banner.
+
+### Entitlement alignment & business-logic fixes
+- UI plan gates now sync with the server's effective plan after billing summary refresh (`syncTenantPlan`), so trials, expiry and webhook-driven changes cannot leave the UI and API disagreeing.
+- Server enforcement added for simulation/remediation saves and remediation transitions (plan features `counterfactualLab` / `remediationStudio` + editor roles), workspace settings (retention capped by plan, AI toggle requires `aiAnalyst`), and evidence/audit hydration gated by `evidenceVault` and filtered by the plan-capped retention window.
+- Workspace creation/invite/PathSpec/import/AI analyst limits continue to be enforced server-side from the same plan catalog.
+
+### Tests
+- Added `tests/store.test.ts` (CRUD/merge/query/batch/transaction/increment), `tests/auth.test.ts` (scrypt hashing, bootstrap admin, validation, session revocation, password rotation), `tests/billing.flow.test.ts` (fulfillment, idempotency, amount/currency mismatch, renewal, failed payment, trial expiry, webhook HMAC) and `tests/ssr.test.ts` (landing/public/workspace/404 SSR output).

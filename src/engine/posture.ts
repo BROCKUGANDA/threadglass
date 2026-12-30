@@ -35,16 +35,28 @@ export interface PostureInput {
   integrations: IntegrationConnector[];
 }
 
-const clampScore = (value: number): number =>
-  Math.round(Math.min(100, Math.max(0, value)));
+const clampScore = (value: number): number => {
+  // NaN must never survive the clamp: Math.min/max propagate it and the score
+  // would stay non-numeric. Coerce non-finite input to 0 (fail-closed floor).
+  const n = typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  return Math.round(Math.min(100, Math.max(0, n)));
+};
 
 export function postureGrade(score: number): { grade: PostureGrade; label: string } {
-  if (score >= 85) return { grade: 'A', label: 'Hardened' };
-  if (score >= 70) return { grade: 'B', label: 'Strong' };
-  if (score >= 55) return { grade: 'C', label: 'Fair' };
-  if (score >= 40) return { grade: 'D', label: 'Elevated Risk' };
+  // NaN falls through every comparison and would render grade F with a
+  // non-numeric score; coerce it to 0 so the grade stays fail-closed numeric.
+  const s = Number.isFinite(score) ? score : 0;
+  if (s >= 85) return { grade: 'A', label: 'Hardened' };
+  if (s >= 70) return { grade: 'B', label: 'Strong' };
+  if (s >= 55) return { grade: 'C', label: 'Fair' };
+  if (s >= 40) return { grade: 'D', label: 'Elevated Risk' };
   return { grade: 'F', label: 'Critical' };
 }
+
+/** Coerce non-finite numbers (NaN) to 0 so scores stay numeric; `?? 0` alone
+ * keeps NaN because nullish coalescing only skips null/undefined. */
+const finiteNumber = (value: unknown): number =>
+  typeof value === 'number' && Number.isFinite(value) ? value : 0;
 
 /**
  * Transparent 4-pillar workspace posture score (0-100, higher = safer).
@@ -71,12 +83,18 @@ export function computeWorkspacePosture(input: PostureInput): PostureScoreResult
   };
   const avgFindingRisk =
     findings.length > 0
-      ? findings.reduce((acc, f) => acc + (f.risk?.totalScore ?? 0), 0) / findings.length
+      ? findings.reduce((acc, f) => acc + finiteNumber(f.risk?.totalScore), 0) / findings.length
       : 0;
-  const severityPenalty = findings.reduce(
-    (acc, f) => acc + (severityWeights[f.severity] ?? 1),
-    0,
-  );
+  // Unknown severities fail closed at the high weight instead of silently
+  // scoring as medium (weight 1): a finding the engine cannot classify must
+  // never read as a lesser penalty than the severity table allows.
+  const unknownSeverityWeight = severityWeights.high;
+  const severityWeightOf = (severity: unknown): number => {
+    if (typeof severity !== 'string') return unknownSeverityWeight;
+    if (!Object.prototype.hasOwnProperty.call(severityWeights, severity)) return unknownSeverityWeight;
+    return severityWeights[severity as Severity];
+  };
+  const severityPenalty = findings.reduce((acc, f) => acc + severityWeightOf(f.severity), 0);
   const exposureScore =
     findings.length === 0
       ? 100
@@ -117,7 +135,8 @@ export function computeWorkspacePosture(input: PostureInput): PostureScoreResult
       ? 0
       : clampScore(
           integrations.reduce(
-            (acc, c) => acc + (c.status === 'disconnected' ? 0 : c.coveragePct ?? 0),
+            (acc, c) =>
+              acc + (c.status === 'disconnected' ? 0 : finiteNumber(c.coveragePct)),
             0,
           ) / integrations.length,
         );
@@ -162,9 +181,8 @@ export function computeWorkspacePosture(input: PostureInput): PostureScoreResult
     },
   ];
 
-  const score = Math.round(
-    factors.reduce((acc, f) => acc + f.score * f.weight, 0),
-  );
+  const weighted = factors.reduce((acc, f) => acc + f.score * f.weight, 0);
+  const score = Number.isFinite(weighted) ? Math.round(weighted) : 0;
   const { grade, label } = postureGrade(score);
   const weakest = [...factors].sort((a, b) => a.score - b.score)[0];
 
@@ -194,17 +212,17 @@ export function estimateSnapshotPosture(snapshot: {
   healthyConnectors?: number;
 }): number {
   if (!snapshot) return 0;
-  const findings = Math.max(0, snapshot.openFindingsCount ?? 0);
-  const meanRisk = Math.max(0, Math.min(100, snapshot.meanRiskScore ?? 0));
+  const findings = Math.max(0, finiteNumber(snapshot.openFindingsCount));
+  const meanRisk = Math.max(0, Math.min(100, finiteNumber(snapshot.meanRiskScore)));
   const exposure =
     findings === 0 ? 100 : clampScore(100 - (meanRisk * 0.55 + findings * 4));
-  const totalRules = Math.max(0, snapshot.totalPathSpecs ?? 0);
+  const totalRules = Math.max(0, finiteNumber(snapshot.totalPathSpecs));
   const pathspec =
     totalRules === 0
       ? 0
-      : clampScore(((snapshot.passingPathSpecs ?? 0) / totalRules) * 100);
-  const totalNodes = Math.max(1, snapshot.nodeCount ?? 0);
-  const hygiene = clampScore(100 - ((snapshot.unownedIdentities ?? 0) / totalNodes) * 90);
-  const telemetry = clampScore((snapshot.healthyConnectors ?? 0) * 12.5);
+      : clampScore((finiteNumber(snapshot.passingPathSpecs) / totalRules) * 100);
+  const totalNodes = Math.max(1, finiteNumber(snapshot.nodeCount) || 1);
+  const hygiene = clampScore(100 - (finiteNumber(snapshot.unownedIdentities) / totalNodes) * 90);
+  const telemetry = clampScore(finiteNumber(snapshot.healthyConnectors) * 12.5);
   return Math.round(exposure * 0.4 + pathspec * 0.25 + hygiene * 0.2 + telemetry * 0.15);
 }

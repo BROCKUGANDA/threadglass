@@ -58,7 +58,7 @@ test('validateWizardStep 3 validates hop bounds, threshold, and starter rules', 
   assert.equal(res.fields.riskAlertThreshold.valid, false);
   assert.equal(res.fields.starterRules.valid, false);
 
-  const badRetention = { ...base, retentionDays: 30 };
+  const badRetention = { ...base, retentionDays: 5 };
   const retRes = validateWizardStep(3, badRetention, SEED_INTEGRATIONS);
   assert.equal(retRes.valid, false);
   assert.equal(retRes.fields.retentionDays.valid, false);

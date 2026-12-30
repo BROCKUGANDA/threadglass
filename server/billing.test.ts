@@ -27,7 +27,8 @@ test('Paystack config reads keys, mode, webhook fallback, and canonical app url'
   assert.equal(live.mode, 'live');
   const testMode = readPaystackConfig({ PAYSTACK_SECRET_KEY: 'sk_test_1234567890' });
   assert.equal(testMode.mode, 'test');
-  assert.equal(testMode.webhookSecret, 'sk_test_1234567890');
+  // F15: a missing PAYSTACK_WEBHOOK_SECRET must fail closed, never fall back.
+  assert.equal(testMode.webhookSecret, null);
   assert.equal(readPaystackConfig({}).mode, 'unconfigured');
   assert.equal(readPaystackConfig({}).appUrl, 'https://threadglass.aiazimara.com');
   assert.equal(readPaystackConfig({}).webhookSecret, null);

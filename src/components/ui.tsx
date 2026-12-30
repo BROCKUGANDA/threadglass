@@ -8,6 +8,7 @@ import {
   X,
 } from 'lucide-react';
 import { Severity } from '../engine/types';
+import { AppError } from '../lib/errors';
 
 const FRIENDLY_CODES: Array<[RegExp, string]> = [
   [/auth\/popup-closed-by-user/, 'The sign-in window closed before sign-in finished. Try again.'],
@@ -66,6 +67,7 @@ export function formatTimestamp(iso: string | null | undefined): string {
 }
 
 export function friendlyErrorMessage(err: unknown, fallback = 'This action could not be completed.'): string {
+  if (err instanceof AppError) return err.friendly.message;
   let raw = '';
   if (err instanceof Error) raw = err.message;
   else if (typeof err === 'string') raw = err;

@@ -14,10 +14,19 @@ let mitigatedEdgeIds: string[] = [];
 let tenantLabel = 'northstar-demo';
 const validCommands = new Set(['init', 'validate', 'test', 'report', 'diff']);
 
+const bail = (message: string): never => {
+  console.error(JSON.stringify({ error: message, exitCode: 2 }, null, 2));
+  process.exit(2);
+};
+
 for (let i = 1; i < args.length; i++) {
   const arg = args[i];
   if (arg === '--file') {
-    fileArg = args[++i];
+    const value = args[++i];
+    if (value === undefined || value.startsWith('-')) {
+      bail(`--file requires a file path value${value === undefined ? '' : ` (got "${value}")`}.`);
+    }
+    fileArg = value;
   } else if (arg === '--mitigate') {
     const value = args[++i] ?? '';
     mitigatedEdgeIds.push(
@@ -29,7 +38,10 @@ for (let i = 1; i < args.length; i++) {
   } else if (arg === '--tenant') {
     tenantLabel = args[++i] ?? tenantLabel;
   } else if (arg === '--strict') {
-    // Strict mode is always on: INCONCLUSIVE and ERROR both produce non-zero exits.
+    // Accepted for CLI compatibility: exit codes are already strict by default
+    // (INCONCLUSIVE and ERROR produce non-zero exits), so the flag adds nothing.
+  } else if (arg.startsWith('-')) {
+    bail(`Unknown flag "${arg}".`);
   } else if (!arg.startsWith('-') && !fileArg) {
     fileArg = arg;
   }
@@ -66,6 +78,35 @@ if (fileArg) {
   if (!fs.existsSync(fileArg)) {
     console.error(
       JSON.stringify({ valid: false, errors: [`PathSpec file not found: ${fileArg}`] }, null, 2),
+    );
+    process.exit(2);
+  }
+  let fileStat: ReturnType<typeof fs.statSync>;
+  try {
+    fileStat = fs.statSync(fileArg);
+  } catch {
+    console.error(
+      JSON.stringify({ valid: false, errors: [`PathSpec file could not be read: ${fileArg}`] }, null, 2),
+    );
+    process.exit(2);
+  }
+  if (!fileStat.isFile()) {
+    console.error(
+      JSON.stringify({ valid: false, errors: [`PathSpec file is not a file: ${fileArg}`] }, null, 2),
+    );
+    process.exit(2);
+  }
+  // PathSpec policy gates documents at 16,000 characters (engine/pathspec.ts).
+  // UTF-8 encodes at most 4 bytes per character, so a file larger than
+  // 64,000 bytes can never pass that gate: check size before reading so a
+  // multi-gigabyte file is rejected without loading it into memory.
+  if (fileStat.size > 16000 * 4) {
+    console.error(
+      JSON.stringify(
+        { valid: false, errors: [`PathSpec file exceeds 16KB maximum policy size (${fileStat.size} bytes).`] },
+        null,
+        2,
+      ),
     );
     process.exit(2);
   }

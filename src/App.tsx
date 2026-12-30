@@ -40,22 +40,60 @@ import { AiAnalystPanel } from './components/AiAnalystPanel';
 import { PlanFeatureGate } from './components/PlanFeatureGate';
 import { getPlanEntitlements } from './engine/plans';
 import { OnboardingTourOverlay } from './components/OnboardingTourOverlay';
-import { CommandOverviewView } from './views/CommandOverviewView';
-import { OnboardingHubView } from './views/OnboardingHubView';
-import { CapabilitiesSuiteView } from './views/CapabilitiesSuiteView';
-import { IdentityUniverseView } from './views/IdentityUniverseView';
-import { ThreadMapView } from './views/ThreadMapView';
-import { ExposurePathsFindingsView } from './views/ExposurePathsFindingsView';
-import { CounterfactualLabView } from './views/CounterfactualLabView';
-import { PathSpecView } from './views/PathSpecView';
-import { RemediationStudioView } from './views/RemediationStudioView';
-import { EvidenceVaultView } from './views/EvidenceVaultView';
-import { IntegrationsView } from './views/IntegrationsView';
-import { ReportsView } from './views/ReportsView';
-import { BillingView } from './views/BillingView';
-import { AdministrationView } from './views/AdministrationView';
-import { Telemetry3DDashboardView } from './views/Telemetry3DDashboardView';
-import { ConfigurationWizardView } from './views/ConfigurationWizardView';
+import { AuthModal } from './components/AuthModal';
+import { AsyncBoundary, PageSkeleton, TopProgressBar } from './components/AsyncBoundary';
+import { GlobalErrorListeners } from './components/GlobalErrorListeners';
+
+// Workspace views are code-split so the landing page and first paint stay light;
+// each view renders inside a themed Suspense + ErrorBoundary (AsyncBoundary).
+const CommandOverviewView = React.lazy(() =>
+  import('./views/CommandOverviewView').then((m) => ({ default: m.CommandOverviewView })),
+);
+const OnboardingHubView = React.lazy(() =>
+  import('./views/OnboardingHubView').then((m) => ({ default: m.OnboardingHubView })),
+);
+const CapabilitiesSuiteView = React.lazy(() =>
+  import('./views/CapabilitiesSuiteView').then((m) => ({ default: m.CapabilitiesSuiteView })),
+);
+const IdentityUniverseView = React.lazy(() =>
+  import('./views/IdentityUniverseView').then((m) => ({ default: m.IdentityUniverseView })),
+);
+const ThreadMapView = React.lazy(() =>
+  import('./views/ThreadMapView').then((m) => ({ default: m.ThreadMapView })),
+);
+const ExposurePathsFindingsView = React.lazy(() =>
+  import('./views/ExposurePathsFindingsView').then((m) => ({ default: m.ExposurePathsFindingsView })),
+);
+const CounterfactualLabView = React.lazy(() =>
+  import('./views/CounterfactualLabView').then((m) => ({ default: m.CounterfactualLabView })),
+);
+const PathSpecView = React.lazy(() =>
+  import('./views/PathSpecView').then((m) => ({ default: m.PathSpecView })),
+);
+const RemediationStudioView = React.lazy(() =>
+  import('./views/RemediationStudioView').then((m) => ({ default: m.RemediationStudioView })),
+);
+const EvidenceVaultView = React.lazy(() =>
+  import('./views/EvidenceVaultView').then((m) => ({ default: m.EvidenceVaultView })),
+);
+const IntegrationsView = React.lazy(() =>
+  import('./views/IntegrationsView').then((m) => ({ default: m.IntegrationsView })),
+);
+const ReportsView = React.lazy(() =>
+  import('./views/ReportsView').then((m) => ({ default: m.ReportsView })),
+);
+const BillingView = React.lazy(() =>
+  import('./views/BillingView').then((m) => ({ default: m.BillingView })),
+);
+const AdministrationView = React.lazy(() =>
+  import('./views/AdministrationView').then((m) => ({ default: m.AdministrationView })),
+);
+const Telemetry3DDashboardView = React.lazy(() =>
+  import('./views/Telemetry3DDashboardView').then((m) => ({ default: m.Telemetry3DDashboardView })),
+);
+const ConfigurationWizardView = React.lazy(() =>
+  import('./views/ConfigurationWizardView').then((m) => ({ default: m.ConfigurationWizardView })),
+);
 import {
   PLATFORM_CAPABILITY_CATALOG,
   PRESET_THREAT_HUNTS,
@@ -119,6 +157,8 @@ const WorkspaceShell: React.FC = () => {
     activeTenant,
     activeOperator,
     user,
+    authLoading,
+    hydratingTenant,
     handleSignIn,
     setAnalystOpen,
     analystPrompt,
@@ -318,7 +358,7 @@ const WorkspaceShell: React.FC = () => {
   const currentNav = NAV_ITEMS.find((n) => n.id === activePage) ?? NAV_ITEMS[0];
   const accentStyle = ACCENT_STYLES[workspaceThemeAccent];
 
-  const planEntitlements = getPlanEntitlements(activeTenant.plan);
+  const planEntitlements = getPlanEntitlements((activeTenant as any).effectivePlan ?? activeTenant.plan);
   const gatedFeature =
     activePage === 'counterfactual'
       ? 'counterfactualLab'
@@ -331,7 +371,7 @@ const WorkspaceShell: React.FC = () => {
     return (
       <PlanFeatureGate
         feature={gatedFeature}
-        plan={activeTenant.plan}
+        plan={(activeTenant as any).effectivePlan ?? activeTenant.plan}
         onUpgrade={() => navigate('billing')}
       />
     );
@@ -378,6 +418,10 @@ const WorkspaceShell: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-[#0B1012] text-[#E9E7DF] flex">
+      <TopProgressBar
+        active={authLoading || hydratingTenant}
+        label={hydratingTenant ? 'Syncing workspace' : 'Checking session'}
+      />
       {/* Desktop Left Sidebar */}
       <aside className="hidden lg:flex w-[248px] shrink-0 flex-col border-r border-[#293638] bg-[#11191B] lg:sticky lg:top-0 lg:h-screen">
         <div className="h-16 px-4 flex items-center justify-between border-b border-[#293638]">
@@ -494,7 +538,7 @@ const WorkspaceShell: React.FC = () => {
                   }}
                   className="w-full px-3 py-2 rounded-md bg-[#E99A65] text-[#0B1012] text-xs font-semibold"
                 >
-                  Sign in with Google
+                  Sign in
                 </button>
               </div>
             )}
@@ -700,13 +744,15 @@ const WorkspaceShell: React.FC = () => {
           }`}
         >
           <div className="max-w-[1440px] mx-auto">
-            <ErrorBoundary
+            <AsyncBoundary
               key={activePage}
               name={activePage}
+              variant="page"
+              fallback={<PageSkeleton />}
               onReset={() => navigate('overview')}
             >
               {renderPage()}
-            </ErrorBoundary>
+            </AsyncBoundary>
           </div>
         </main>
       </div>
@@ -929,15 +975,17 @@ const WorkspaceShell: React.FC = () => {
 
       <OnboardingTourOverlay />
       <AiAnalystPanel />
+      <GlobalErrorListeners />
     </div>
   );
 };
 
-export default function App() {
+export default function App({ initialPath }: { initialPath?: string } = {}) {
   return (
-    <ErrorBoundary>
-      <WorkspaceProvider>
+    <ErrorBoundary variant="fullscreen">
+      <WorkspaceProvider initialPath={initialPath}>
         <WorkspaceShell />
+        <AuthModal />
       </WorkspaceProvider>
     </ErrorBoundary>
   );

@@ -1,3 +1,4 @@
+import { sanitizeUntrustedMetadata } from './security';
 import type { AlertRule, WorkspaceSnapshotRecord } from './capabilities';
 import type {
   AuditEvent,
@@ -89,6 +90,79 @@ export function writeStoredJson<T>(
   } catch {
     return false;
   }
+}
+
+/**
+ * Quota recovery for callers that must not lose a write: when setItem throws
+ * (QuotaExceeded) the oldest threadglass_* entries are evicted oldest-first
+ * (envelope savedAt order, unparseable entries treated as oldest) and the write
+ * is retried, then the target key's own stale copy is dropped before a final
+ * attempt. Returns true once the write lands.
+ */
+export function evictOldestThreadglassKeys(
+  storage: StorageLike | null | undefined,
+  keepKey?: string,
+  maxEvictions = 48,
+): string[] {
+  const removed: string[] = [];
+  if (
+    !storage ||
+    typeof storage.length !== 'number' ||
+    typeof storage.key !== 'function'
+  ) {
+    return removed;
+  }
+  const entries: Array<{ key: string; savedAt: string; index: number }> = [];
+  for (let i = 0; i < storage.length; i++) {
+    const k = storage.key(i);
+    if (!k || !k.startsWith(STORAGE_PREFIX) || k === keepKey) continue;
+    let savedAt = '';
+    try {
+      const raw = storage.getItem(k);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { savedAt?: unknown };
+        if (parsed && typeof parsed.savedAt === 'string') savedAt = parsed.savedAt;
+      }
+    } catch {
+      savedAt = '';
+    }
+    entries.push({ key: k, savedAt, index: i });
+  }
+  entries.sort((a, b) =>
+    a.savedAt < b.savedAt ? -1 : a.savedAt > b.savedAt ? 1 : a.index - b.index,
+  );
+  for (const entry of entries.slice(0, maxEvictions)) {
+    try {
+      storage.removeItem(entry.key);
+      removed.push(entry.key);
+    } catch {
+      // ignore storage restrictions
+    }
+  }
+  return removed;
+}
+
+export function writeStoredJsonWithRecovery<T>(
+  storage: StorageLike | null | undefined,
+  key: string,
+  data: T,
+  now: () => string = () => new Date().toISOString(),
+): boolean {
+  if (writeStoredJson(storage, key, data, now)) return true;
+  // Quota full: evict oldest threadglass_* entries (never the target key yet)
+  // and retry until the write lands or nothing older is left to evict.
+  for (let round = 0; round < 8; round++) {
+    const evicted = evictOldestThreadglassKeys(storage, key);
+    if (evicted.length === 0) break;
+    if (writeStoredJson(storage, key, data, now)) return true;
+  }
+  // Still failing: drop the target key's own stale copy, then one last write.
+  try {
+    storage?.removeItem(key);
+  } catch {
+    // ignore storage restrictions
+  }
+  return writeStoredJson(storage, key, data, now);
 }
 
 export function readStoredJson<T>(
@@ -454,7 +528,7 @@ export function validateGraphNodes(value: unknown): GraphNode[] | null {
     nodes.push({
       id: n.id,
       kind: n.kind,
-      displayName: n.displayName.slice(0, 160),
+      displayName: sanitizeUntrustedMetadata(String(n.displayName).slice(0, 160), 160) || String(n.displayName).slice(0, 160),
       category: n.category as GraphNode['category'],
       provider: asString(n.provider, 100),
       externalId: asString(n.externalId, 160),

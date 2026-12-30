@@ -7,8 +7,9 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import type { User } from 'firebase/auth';
+import type { AuthUser } from '../lib/authClient';
 import { friendlyErrorMessage } from '../components/ui';
+import { pageFromPath, pathForPage } from '../lib/routes';
 import {
   AuditEvent,
   EvidenceRecord,
@@ -44,6 +45,7 @@ import {
   canApproveRemediation,
   canPerformAction,
   computeTamperEvidentHash,
+  sanitizeUntrustedMetadata,
   WorkspacePermission,
 } from '../engine/security';
 import { auditChainPayload, evidenceChainPayload } from '../engine/integrity';
@@ -57,16 +59,16 @@ import {
   validatePreferences,
   validateTenantSlice,
   validateTenants,
-  writeStoredJson,
+  writeStoredJsonWithRecovery,
   WorkspacePreferences,
 } from '../engine/persistence';
 import {
-  auth,
   onAuthStateChanged,
-  signInWithGoogle,
+  signInWithEmail,
   signOutUser,
+  signUpWithEmail,
   testConnection,
-} from '../firebase/client';
+} from '../lib/authClient';
 import {
   acceptInviteToken,
   appendAuditAndEvidenceToCloud,
@@ -81,7 +83,7 @@ import {
   saveSimulationToCloud,
   updateRemediationTransitionInCloud,
   updateTenantSettingsInCloud,
-} from '../firebase/workspaceSync';
+} from '../lib/workspaceApi';
 
 const isCloudTenantId = (tenantId: string): boolean =>
   tenantId !== NORTHSTAR_WORKSPACE.id &&
@@ -90,7 +92,7 @@ const isCloudTenantId = (tenantId: string): boolean =>
 
 import { computeBlastRadius } from '../engine/graph';
 import { getPlanEntitlements } from '../engine/plans';
-import { reportBillingUsage } from '../firebase/billingApi';
+import { reportBillingUsage } from '../lib/billingApi';
 import {
   buildPathSpecYamlFromTemplate,
   slugifyOrganization,
@@ -227,11 +229,20 @@ interface WorkspaceContextValue {
   openAnalystWithPrompt: (prompt: string, focusNodeId?: string) => void;
 
   // Auth & Cloud Sync
-  user: User | null;
+  user: AuthUser | null;
   authLoading: boolean;
-  firebaseReachable: boolean;
+  hydratingTenant: boolean;
+  apiReachable: boolean;
   handleSignIn: () => Promise<void>;
   handleSignOut: () => Promise<void>;
+  authModalOpen: boolean;
+  closeAuthModal: () => void;
+  submitAuth: (params: {
+    mode: 'signin' | 'signup';
+    email: string;
+    password: string;
+    displayName?: string;
+  }) => Promise<ActionResult>;
 
   // Tenant & RBAC Persona
   tenants: TenantWorkspace[];
@@ -239,6 +250,8 @@ interface WorkspaceContextValue {
   switchTenant: (tenantId: string) => void;
   createOrganization: (name: string, plan: TenantWorkspace['plan']) => Promise<ActionResult>;
   updateTenantSettings: (updates: Partial<Pick<TenantWorkspace, 'name' | 'plan' | 'retentionDays' | 'aiEnabled'>>) => Promise<void>;
+  /** Aligns the local tenant record with the server-authoritative effective plan. */
+  syncTenantPlan: (plan: TenantWorkspace['plan']) => void;
   activeOperator: OperatorPersona;
   setActiveOperatorById: (id: string) => void;
   hasPermission: (perm: WorkspacePermission) => boolean;
@@ -353,8 +366,9 @@ function mergeTenantLists(
   return merged;
 }
 
-export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
+export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPath?: string }> = ({
   children,
+  initialPath,
 }) => {
   const initialParams =
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
@@ -362,8 +376,14 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
   const initialInviteToken = (initialParams?.get('inviteToken') ?? '').trim();
   const initialUrlTenantSlug = (initialParams?.get('tenant') ?? '').trim().toLowerCase();
   const initialBillingReturn = Boolean(initialParams?.get('billing'));
+  const initialRoutePath =
+    initialPath ?? (typeof window !== 'undefined' ? window.location.pathname : '/');
+  const initialPathPage = pageFromPath(initialRoutePath);
   const initialAutostart =
-    initialParams?.get('autostart') === '1' || Boolean(initialInviteEmail) || initialBillingReturn;
+    initialPathPage !== null ||
+    initialParams?.get('autostart') === '1' ||
+    Boolean(initialInviteEmail) ||
+    initialBillingReturn;
 
   const storage = useMemo(() => browserStorage(), []);
   const initialPrefsRef = useRef<WorkspacePreferences | null>(null);
@@ -420,7 +440,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const [enteredWorkspace, setEnteredWorkspace] = useState<boolean>(initialAutostart);
   const [activePage, setActivePage] = useState<WorkspacePageId>(
-    initialBillingReturn ? 'billing' : 'overview',
+    initialPathPage ?? (initialBillingReturn ? 'billing' : 'overview'),
   );
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null);
@@ -435,9 +455,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
   const [analystPrompt, setAnalystPrompt] = useState('');
   const [analystFocusNodeId, setAnalystFocusNodeId] = useState<string | null>(null);
 
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<AuthUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
-  const [firebaseReachable, setFirebaseReachable] = useState(false);
+  const [hydratingTenant, setHydratingTenant] = useState(false);
+  const [apiReachable, setApiReachable] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
 
   const [tenants, setTenants] = useState<TenantWorkspace[]>(initialTenants);
   const [activeTenantId, setActiveTenantId] = useState<string>(initialActiveTenantId);
@@ -584,14 +606,30 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     () => initialSlice.auditLogs ?? seedArtifacts.audit,
   );
 
+  // Persist with quota recovery and surface failures instead of fire-and-forget:
+  // writeStoredJsonWithRecovery retries after evicting the oldest threadglass_*
+  // keys, and a still-failing write is reported instead of silently lost.
+  function persistWithNotice(key: string, data: unknown, label: string): boolean {
+    const persisted = writeStoredJsonWithRecovery(storage, key, data);
+    if (!persisted) {
+      console.warn(`threadglass: ${label} could not be saved to local storage.`);
+      showToast('error', `${label} could not be saved. Local storage may be full.`);
+    }
+    return persisted;
+  }
+
   // Shared device-level preferences and tenant registry.
   useEffect(() => {
-    writeStoredJson(storage, STORAGE_KEYS.preferences, {
-      themeAccent: workspaceThemeAccent,
-      density: workspaceDensity,
-      operatorId: activeOperatorId,
-      activeTenantId,
-    } satisfies WorkspacePreferences);
+    persistWithNotice(
+      STORAGE_KEYS.preferences,
+      {
+        themeAccent: workspaceThemeAccent,
+        density: workspaceDensity,
+        operatorId: activeOperatorId,
+        activeTenantId,
+      } satisfies WorkspacePreferences,
+      'Workspace preferences',
+    );
   }, [
     storage,
     workspaceThemeAccent,
@@ -601,7 +639,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
   ]);
 
   useEffect(() => {
-    writeStoredJson(storage, STORAGE_KEYS.tenants, tenants);
+    persistWithNotice(STORAGE_KEYS.tenants, tenants, 'Workspace tenants');
   }, [storage, tenants]);
 
   // Each workspace keeps an isolated, validated persistence slice keyed by
@@ -622,10 +660,10 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       evidence: evidence.slice(0, 300),
       auditLogs: auditLogs.slice(0, 300),
     };
-    writeStoredJson(
-      storage,
+    persistWithNotice(
       tenantKey(STORAGE_KEYS.tenantSlice, activeTenantId),
       slice,
+      `Workspace slice for ${activeTenantId}`,
     );
   }, [
     storage,
@@ -657,7 +695,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     const targetName = sharedInviteTenant?.name ?? 'the shared workspace';
     showToast(
       'info',
-      `Invitation link for ${initialInviteEmail} opened ${targetName}. Sign in with that Google account to accept.`,
+      `Invitation link for ${initialInviteEmail} opened ${targetName}. Sign in with that email account to accept.`,
     );
     // Shared-link notice should fire once per mounted provider.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -707,6 +745,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
   );
 
   const dismissToast = useCallback(() => setToastMessage(null), []);
+
 
   useEffect(() => {
     if (!toastMessage) return;
@@ -848,6 +887,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       ) {
         return;
       }
+      setHydratingTenant(true);
       try {
         const cloud = await loadTenantCloudWorkspace(tenantId);
         if (activeTenantIdRef.current !== tenantId) return;
@@ -891,10 +931,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         }
         showToast(
           'info',
-          `Hydrated ${cloud.rules.length} rule(s), ${cloud.simulations.length} scenario(s), ${cloud.remediations.length} remediation record(s) from Firestore.`,
+          `Hydrated ${cloud.rules.length} rule(s), ${cloud.simulations.length} scenario(s), ${cloud.remediations.length} remediation record(s) from cloud storage.`,
         );
       } catch (err) {
         console.warn('Cloud workspace hydration skipped:', err);
+      } finally {
+        if (mountedRef.current) setHydratingTenant(false);
       }
     },
     [user, showToast],
@@ -905,16 +947,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     void hydrateTenantFromCloud(activeTenantId);
   }, [user, activeTenantId, hydrateTenantFromCloud]);
 
-  // Firebase Auth + Cloud boot check
+  // Session auth + workspace API boot check
   useEffect(() => {
     testConnection().then((reachable) => {
-      if (mountedRef.current) setFirebaseReachable(reachable);
+      if (mountedRef.current) setApiReachable(reachable);
     });
-    if (!auth) {
-      setAuthLoading(false);
-      return;
-    }
-    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+    const unsub = onAuthStateChanged(async (fbUser) => {
       setUser(fbUser);
       setAuthLoading(false);
       if (fbUser) {
@@ -941,6 +979,34 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     });
     return () => unsub();
   }, []);
+
+  // Deep link `/?signin=1` (used by the error boundary / session expiry) opens
+  // the sign-in dialog and removes the flag from the address bar.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get('signin') === '1') {
+        setAuthModalOpen(true);
+        url.searchParams.delete('signin');
+        window.history.replaceState({}, '', url.toString());
+      }
+    } catch {
+      // ignore malformed URLs
+    }
+  }, []);
+
+  // When an API call reports an expired/revoked session, clear local auth state
+  // (handled by authClient) and invite the user to sign in again.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onAuthExpired = () => {
+      setAuthModalOpen(true);
+      showToast('info', 'Your session ended. Sign in again to continue.');
+    };
+    window.addEventListener('tg:auth-expired', onAuthExpired as EventListener);
+    return () => window.removeEventListener('tg:auth-expired', onAuthExpired as EventListener);
+  }, [showToast]);
 
   const appendLocalAuditAndEvidence = useCallback(
     (
@@ -1040,18 +1106,37 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     });
   }, []);
 
+  const syncBrowserPath = useCallback((path: string, mode: 'push' | 'replace' = 'push') => {
+    if (typeof window === 'undefined') return;
+    try {
+      const current = new URL(window.location.href);
+      const target = new URL(path, window.location.origin);
+      // Preserve query parameters (invite tokens, billing callbacks) while
+      // switching between the landing page and workspace routes.
+      target.search = current.search;
+      if (target.pathname + target.search === current.pathname + current.search) return;
+      const state = { path: target.pathname };
+      if (mode === 'replace') window.history.replaceState(state, '', target.toString());
+      else window.history.pushState(state, '', target.toString());
+    } catch {
+      // History API unavailable — in-app navigation still works.
+    }
+  }, []);
+
   const enterWorkspace = useCallback(
     (page: WorkspacePageId = 'overview') => {
       setActivePage(page);
       setEnteredWorkspace(true);
       recordPageVisit(page);
+      syncBrowserPath(pathForPage(page));
     },
-    [recordPageVisit],
+    [recordPageVisit, syncBrowserPath],
   );
 
   const exitToLanding = useCallback(() => {
     setEnteredWorkspace(false);
-  }, []);
+    syncBrowserPath('/');
+  }, [syncBrowserPath]);
 
   const navigate = useCallback(
     (page: WorkspacePageId, opts?: NavigationOptions) => {
@@ -1064,9 +1149,32 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       setActivePage(page);
       setEnteredWorkspace(true);
       recordPageVisit(page);
+      syncBrowserPath(pathForPage(page));
     },
-    [recordPageVisit],
+    [recordPageVisit, syncBrowserPath],
   );
+
+  // Browser back/forward + direct deep-link handling for /app/<page>.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (enteredWorkspace && pageFromPath(window.location.pathname) === null) {
+      syncBrowserPath(pathForPage(activePage), 'replace');
+    }
+    const onPopState = () => {
+      const page = pageFromPath(window.location.pathname);
+      if (page) {
+        setActivePage(page);
+        setEnteredWorkspace(true);
+        recordPageVisit(page);
+      } else {
+        setEnteredWorkspace(false);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+    // Only re-bind on route-sync identity changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncBrowserPath, recordPageVisit]);
 
   const openAnalystWithPrompt = useCallback(
     (prompt: string, focusNodeId?: string) => {
@@ -1081,22 +1189,41 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
   const signOutBusyRef = useRef(false);
 
   const handleSignIn = useCallback(async () => {
-    if (signInBusyRef.current) return;
-    signInBusyRef.current = true;
-    try {
-      const signed = await signInWithGoogle();
-      if (signed) {
-        showToast('success', `Signed in as ${signed.displayName || signed.email}`);
+    setAuthModalOpen(true);
+  }, []);
+
+  const closeAuthModal = useCallback(() => {
+    setAuthModalOpen(false);
+  }, []);
+
+  const submitAuth = useCallback(
+    async (params: {
+      mode: 'signin' | 'signup';
+      email: string;
+      password: string;
+      displayName?: string;
+    }): Promise<ActionResult> => {
+      if (signInBusyRef.current) {
+        return { ok: false, message: 'A sign-in request is already in progress.' };
       }
-    } catch (err) {
-      showToast(
-        'error',
-        friendlyErrorMessage(err, 'Google sign-in could not complete.'),
-      );
-    } finally {
-      signInBusyRef.current = false;
-    }
-  }, [showToast]);
+      signInBusyRef.current = true;
+      try {
+        const signed =
+          params.mode === 'signup'
+            ? await signUpWithEmail(params.email, params.password, params.displayName)
+            : await signInWithEmail(params.email, params.password);
+        setAuthModalOpen(false);
+        showToast('success', `Signed in as ${signed.displayName || signed.email}`);
+        return { ok: true, message: `Signed in as ${signed.email}` };
+      } catch (err) {
+        const message = friendlyErrorMessage(err, 'Sign-in could not complete.');
+        return { ok: false, message };
+      } finally {
+        signInBusyRef.current = false;
+      }
+    },
+    [showToast],
+  );
 
   const handleSignOut = useCallback(async () => {
     if (signOutBusyRef.current) return;
@@ -1130,6 +1257,19 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   }, [showToast, applyTenantSlice, readSliceForTenant]);
 
+  const syncTenantPlan = useCallback(
+    (plan: TenantWorkspace['plan']) => {
+      setTenants((prev) => {
+        const current = prev.find((tenant) => tenant.id === activeTenantId);
+        if (!current || current.plan === plan) return prev;
+        return prev.map((tenant) =>
+          tenant.id === activeTenantId ? { ...tenant, plan } : tenant,
+        );
+      });
+    },
+    [activeTenantId],
+  );
+
   const switchTenant = useCallback(
     (tenantId: string) => {
       if (tenantId === activeTenantId) return;
@@ -1139,8 +1279,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       }
       // Persist the outgoing tenant synchronously before swapping state so a
       // rapid switch never loses the latest in-memory slice.
-      writeStoredJson(
-        storage,
+      persistWithNotice(
         tenantKey(STORAGE_KEYS.tenantSlice, activeTenantId),
         {
           nodes,
@@ -1157,6 +1296,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
           evidence: evidence.slice(0, 300),
           auditLogs: auditLogs.slice(0, 300),
         } satisfies PersistedTenantSlice,
+        `Workspace slice for ${activeTenantId}`,
       );
       const target = tenants.find((t) => t.id === tenantId);
       setActiveTenantId(tenantId);
@@ -1231,33 +1371,34 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         return { ok: false, message: 'Organization name must be at least 2 characters.' };
       }
       if (!user) {
+        const localEntitlements = getPlanEntitlements('foundation');
         const localTenant: TenantWorkspace = {
           id: `local-${Date.now().toString(36)}`,
           name: trimmed,
           slug: slugifyOrganization(trimmed) || `workspace-${Date.now().toString(36)}`,
-          plan,
+          plan: 'foundation',
           isDemo: true,
           retentionDays: 365,
-          aiEnabled: true,
+          aiEnabled: localEntitlements.aiAnalyst,
           lastSyncAt: new Date().toISOString(),
           snapshotId: `snap-${Date.now().toString(36)}`,
         };
         setTenants((prev) => mergeTenantLists(prev, [localTenant]));
         setActiveTenantId(localTenant.id);
         applyTenantSlice(null);
-        showToast('info', `Created local workspace "${trimmed}" (sign in to sync to Firestore).`);
+        showToast('info', `Created local workspace "${trimmed}" (sign in to sync to the cloud).`);
         return { ok: true, message: 'Created local workspace.' };
       }
       try {
         const created = await createCustomTenant(user, trimmed, plan);
         if (!created) {
-          return { ok: false, message: 'Firestore client unavailable.' };
+          return { ok: false, message: 'Cloud workspace service unavailable.' };
         }
         setTenants((prev) => mergeTenantLists(prev, [created]));
         setActiveTenantId(created.id);
         applyTenantSlice(null);
-        showToast('success', `Provisioned Firestore workspace "${trimmed}".`);
-        return { ok: true, message: 'Workspace provisioned in Firestore.' };
+        showToast('success', `Provisioned cloud workspace "${trimmed}".`);
+        return { ok: true, message: 'Workspace provisioned in cloud storage.' };
       } catch (err) {
         const msg = friendlyErrorMessage(err, 'Cloud workspace provisioning could not complete.');
         showToast('error', msg);
@@ -1304,6 +1445,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         showToast('error', msg);
         return;
       }
+      const previousTenant = activeTenant;
       setTenants((prev) =>
         prev.map((t) => (t.id === activeTenant.id ? { ...t, ...updates } : t)),
       );
@@ -1312,6 +1454,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
           await updateTenantSettingsInCloud(activeTenant.id, updates);
         }
       } catch (err) {
+        // Server rejected the change (role, plan cap, connectivity): roll the
+        // optimistic local edit back so UI gates never drift from the server.
+        setTenants((prev) =>
+          prev.map((t) => (t.id === previousTenant.id ? previousTenant : t)),
+        );
         const msg = friendlyErrorMessage(err, 'Workspace settings could not be saved to the cloud.');
         showToast('error', msg);
         appendLocalAuditAndEvidence(
@@ -1650,29 +1797,83 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         return { ok: false, message: denied };
       }
       const edge = edges.find((e) => e.id === params.targetEdgeId);
+      if (!edge) {
+        const msg = `Target edge "${params.targetEdgeId}" does not exist in the workspace graph; remediation draft rejected.`;
+        showToast('error', msg);
+        appendLocalAuditAndEvidence(
+          'remediation.plan.rejected',
+          'remediation_plan',
+          params.targetEdgeId,
+          msg,
+        );
+        return { ok: false, message: msg };
+      }
+      const title = sanitizeUntrustedMetadata(params.title, 160);
+      const businessJustification = sanitizeUntrustedMetadata(params.businessJustification, 2000);
+      // Draft counters must be derived from a real simulation of the proposed
+      // change instead of hardcoded estimates: before/after path counts against
+      // the target invariant, preservation checks over reachable invariants,
+      // and the risk reduction computed from the path-count delta.
+      const targetRule =
+        rules.find((r) => r.id === params.ruleId) ??
+        rules.find((r) => r.condition.type === 'unreachable');
+      if (!targetRule) {
+        const msg = 'No PathSpec invariant is available to simulate draft counters; remediation draft rejected.';
+        showToast('error', msg);
+        return { ok: false, message: msg };
+      }
+      const preservationRules = rules.filter((r) => r.condition.type === 'reachable');
+      const nextMitigated = Array.from(new Set([...mitigatedEdgeIds, params.targetEdgeId]));
+      let verification: ReturnType<typeof simulateRemediationAndVerify>;
+      try {
+        verification = simulateRemediationAndVerify(
+          targetRule,
+          preservationRules,
+          nodes,
+          edges,
+          nextMitigated,
+          params.proposedAction,
+        );
+      } catch (err) {
+        const msg = friendlyErrorMessage(err, 'Remediation simulation failed before draft counters could be derived.');
+        showToast('error', msg);
+        return { ok: false, message: msg };
+      }
+      const beforePathCount = verification.before.pathsFound.length;
+      const afterPathCount = verification.after.pathsFound.length;
+      const rawReduction =
+        beforePathCount > 0
+          ? Math.round(((beforePathCount - afterPathCount) / beforePathCount) * 100)
+          : 0;
+      const riskReductionEstimate = Math.min(100, Math.max(0, rawReduction));
+      const preservationChecks = verification.preservationResults.map((pr) => ({
+        ruleId: pr.rule.id,
+        ruleName: pr.rule.name,
+        passed: pr.result.outcome === 'PASS',
+      }));
       const id = `rem-${Date.now().toString(36)}`;
       const now = new Date().toISOString();
       const draft: RemediationPlan = {
         id,
         findingId: params.findingId,
         ruleId: params.ruleId,
-        title: params.title,
-        affectedIdentityId: edge?.source ?? 'unknown',
+        title,
+        affectedIdentityId: edge.source,
         targetEdgeId: params.targetEdgeId,
-        currentPermission: edge?.permissionScope ?? 'Unknown scope',
-        proposedPermission: params.proposedPermission,
+        currentPermission: edge.permissionScope,
+        proposedPermission: sanitizeUntrustedMetadata(params.proposedPermission, 160),
         proposedAction: params.proposedAction,
-        businessJustification: params.businessJustification,
-        riskReductionEstimate: 78,
+        businessJustification,
+        riskReductionEstimate,
         status: 'proposed',
         proposedBy: activeOperator.id,
         approvedBy: null,
         approvalExpiresAt: new Date(Date.now() + 7 * 86400_000).toISOString(),
         idempotencyKey: `idem-${id}`,
-        rollbackInstructions: `Restore edge ${params.targetEdgeId} (${edge?.permissionScope ?? 'grant'}) in source IAM provider.`,
-        beforePathCount: 1,
-        afterPathCount: 0,
-        preservationChecks: [],
+        rollbackInstructions: `Restore edge ${params.targetEdgeId} (${edge.permissionScope ?? 'grant'}) in source IAM provider.`,
+        beforePathCount,
+        afterPathCount,
+        preservationChecks,
         createdAt: now,
         updatedAt: now,
       };
@@ -1706,6 +1907,9 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
       hasPermission,
       activeOperator,
       edges,
+      nodes,
+      rules,
+      mitigatedEdgeIds,
       user,
       activeTenant.id,
       appendLocalAuditAndEvidence,
@@ -2007,7 +2211,6 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
         };
       }
       try {
-        const token = user ? await user.getIdToken() : null;
         importControllerRef.current?.abort();
         const controller = new AbortController();
         importControllerRef.current = controller;
@@ -2017,10 +2220,10 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
             : bundle;
         const resp = await fetch('/api/v1/integrations/import', {
           signal: controller.signal,
+          credentials: 'same-origin',
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
           body: JSON.stringify(payload),
         });
@@ -2170,7 +2373,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
             created = await createCustomTenant(
               user,
               config.organizationName.trim(),
-              'foundation',
+              config.plan,
             );
           } catch (err) {
             const msg = friendlyErrorMessage(err, 'Workspace provisioning could not complete.');
@@ -2187,6 +2390,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
           applyTenantSlice(null);
           createdNewTenant = true;
           const createdEntitlements = getPlanEntitlements(created.plan);
+          if (config.plan !== 'foundation' && created.plan === 'foundation') {
+            const tierLabel = getPlanEntitlements(config.plan).label;
+            const msg = `${tierLabel} requires Paystack checkout before provisioning; this workspace was created on Foundation. Upgrade from Billing & Plan to unlock ${tierLabel} entitlements.`;
+            showToast('error', msg);
+            return { ok: false, message: msg };
+          }
           try {
             await updateTenantSettingsInCloud(created.id, {
               retentionDays: Math.min(config.retentionDays, createdEntitlements.maxRetentionDays),
@@ -2198,12 +2407,19 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
             return { ok: false, message: msg };
           }
         } else {
-          const localEntitlements = getPlanEntitlements(config.plan);
+          if (config.plan !== 'foundation') {
+            const requestedLabel = getPlanEntitlements(config.plan).label;
+            showToast(
+              'info',
+              `Local demonstration workspaces run on Foundation (retention capped at ${getPlanEntitlements('foundation').maxRetentionDays} days); sign in to provision the ${requestedLabel} tier.`,
+            );
+          }
+          const localEntitlements = getPlanEntitlements('foundation');
           const localTenant: TenantWorkspace = {
             id: `wiz-${config.organizationSlug}-${Date.now().toString(36)}`,
             name: config.organizationName.trim(),
             slug: config.organizationSlug.trim(),
-            plan: config.plan,
+            plan: 'foundation',
             isDemo: true,
             retentionDays: Math.min(config.retentionDays, localEntitlements.maxRetentionDays),
             aiEnabled: config.aiEnabled && localEntitlements.aiAnalyst,
@@ -2816,14 +3032,19 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({
     openAnalystWithPrompt,
     user,
     authLoading,
-    firebaseReachable,
+    hydratingTenant,
+    apiReachable,
     handleSignIn,
     handleSignOut,
+    authModalOpen,
+    closeAuthModal,
+    submitAuth,
     tenants,
     activeTenant,
     switchTenant,
     createOrganization,
     updateTenantSettings,
+    syncTenantPlan,
     activeOperator,
     setActiveOperatorById: setActiveOperatorId,
     hasPermission,

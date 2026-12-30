@@ -2,6 +2,11 @@ node_modules/
 build/
 dist/
 coverage/
+# Server-owned SQLite database (accounts, sessions, workspaces, billing)
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 .DS_Store
 *.log
 .env*

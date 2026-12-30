@@ -1,5 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { FieldValue, type Firestore } from 'firebase-admin/firestore';
+import { FieldValue, type StoreDb } from './store.ts';
 import { emailNotifier } from './emailNotifier.ts';
 import {
   BILLING_CATALOG,
@@ -21,6 +21,8 @@ import {
   normalizePaystackInvoice,
   normalizePaystackTransaction,
   summarizeBillingEventData,
+  PAYSTACK_CURRENCIES,
+  convertUsdCentsToMinor,
 } from '../src/engine/billing.ts';
 import type { TenantPlan } from '../src/engine/plans.ts';
 
@@ -38,7 +40,11 @@ export interface PaystackRuntimeConfig {
 export function readPaystackConfig(env: NodeJS.ProcessEnv = process.env): PaystackRuntimeConfig {
   const secretKey = env.PAYSTACK_SECRET_KEY?.trim() || null;
   const publicKey = env.PAYSTACK_PUBLIC_KEY?.trim() || null;
-  const webhookSecret = env.PAYSTACK_WEBHOOK_SECRET?.trim() || secretKey;
+  // Fail closed (F15): never fall back to the secret key - Paystack signs
+  // webhooks with the dashboard webhook secret, so a missing webhook secret
+  // must surface as unconfigured instead of silently verifying against the
+  // wrong key.
+  const webhookSecret = env.PAYSTACK_WEBHOOK_SECRET?.trim() || null;
   const appUrl = (env.APP_URL || 'https://threadglass.aiazimara.com').replace(/\/+$/, '');
   let mode: PaystackRuntimeConfig['mode'] = 'unconfigured';
   if (secretKey && secretKey.length >= 10) mode = secretKey.startsWith('sk_live_') ? 'live' : 'test';
@@ -63,7 +69,7 @@ export class PaystackApiError extends Error {
 
 export async function paystackRequest<T>(
   config: PaystackRuntimeConfig,
-  method: 'GET' | 'POST',
+  method: 'GET' | 'POST' | 'PUT',
   path: string,
   body?: Record<string, unknown>,
 ): Promise<T> {
@@ -101,6 +107,291 @@ export async function paystackRequest<T>(
     );
   }
   return json as T;
+}
+
+
+// --- Paystack plan / subscription lifecycle (M5, F04) -----------------------
+
+export interface PaystackPlanDef {
+  planCode: string;
+  name: string;
+  amountMinor: number;
+  interval: 'daily' | 'weekly' | 'monthly' | 'biannually' | 'annually';
+  currency: string;
+}
+
+function paystackPlanInterval(interval: BillingInterval): PaystackPlanDef['interval'] {
+  return interval === 'year' ? 'annually' : 'monthly';
+}
+
+function catalogPlanInterval(paystackInterval: unknown): BillingInterval | null {
+  if (paystackInterval === 'monthly') return 'month';
+  if (paystackInterval === 'annually' || paystackInterval === 'biannually') return 'year';
+  return null;
+}
+
+/** Deterministic Paystack plan code per catalog plan + interval, e.g. PLN_PRO_M. */
+export function catalogPaystackPlanCode(plan: TenantPlan, interval: BillingInterval): string {
+  const ticker =
+    plan === 'professional' ? 'PRO' : plan === 'enterprise' ? 'ENT' : plan.toUpperCase().slice(0, 3);
+  return `PLN_${ticker}_${interval === 'year' ? 'A' : 'M'}`;
+}
+
+export interface PaystackPlanMapping {
+  plan: TenantPlan;
+  interval: BillingInterval;
+  planCode: string;
+  currency: PaystackCurrency;
+  amountMinor: number;
+}
+
+export function decodePaystackPlanCode(planCode: string): { plan: TenantPlan | null; interval: BillingInterval | null } {
+  const match = /^PLN_([A-Z]+)_([MA])$/.exec(String(planCode || '').trim());
+  if (!match) return { plan: null, interval: null };
+  const ticker = match[1];
+  const plan =
+    ticker === 'PRO' ? 'professional' : ticker === 'ENT' ? 'enterprise' : ticker === 'FOU' ? 'foundation' : null;
+  const interval = match[2] === 'A' ? 'year' : 'month';
+  return { plan: plan as TenantPlan | null, interval };
+}
+
+async function readPlanMapping(db: StoreDb, plan: TenantPlan, interval: BillingInterval): Promise<PaystackPlanMapping | null> {
+  const snap = await db
+    .collection('paystackPlans')
+    .doc(`${plan}-${interval}`)
+    .get();
+  if (!snap.exists) return null;
+  return snap.data() as unknown as PaystackPlanMapping;
+}
+
+async function writePlanMapping(db: StoreDb, mapping: PaystackPlanMapping): Promise<void> {
+  await db.collection('paystackPlans').doc(`${mapping.plan}-${mapping.interval}`).set(
+    { ...mapping, updatedAt: FieldValue.serverTimestamp() },
+    { merge: true },
+  );
+}
+
+function normalizePaystackPlan(raw: Record<string, unknown>): PaystackPlanDef {
+  return {
+    planCode: String(raw.plan_code ?? raw.code ?? ''),
+    name: String(raw.name ?? ''),
+    amountMinor: Number(raw.amount) || 0,
+    interval: String(raw.interval ?? '') as PaystackPlanDef['interval'],
+    currency: String(raw.currency ?? 'USD'),
+  };
+}
+
+export async function listPaystackPlans(config: PaystackRuntimeConfig): Promise<PaystackPlanDef[]> {
+  const result = await paystackRequest<{ data?: Array<Record<string, unknown>> }>(config, 'GET', '/plan?perPage=100');
+  return (result.data ?? []).map(normalizePaystackPlan);
+}
+
+export async function fetchPaystackPlan(config: PaystackRuntimeConfig, planCode: string): Promise<PaystackPlanDef | null> {
+  try {
+    const result = await paystackRequest<{ data?: Record<string, unknown> }>(config, 'GET', `/plan/${encodeURIComponent(planCode)}`);
+    return result.data ? normalizePaystackPlan(result.data) : null;
+  } catch (error) {
+    if (error instanceof PaystackApiError && error.status === 404) return null;
+    throw error;
+  }
+}
+
+export async function createPaystackPlan(
+  config: PaystackRuntimeConfig,
+  def: { name: string; amountMinor: number; interval: PaystackPlanDef['interval']; currency: string; description?: string },
+): Promise<PaystackPlanDef> {
+  const result = await paystackRequest<{ data?: Record<string, unknown> }>(config, 'POST', '/plan', {
+    name: def.name,
+    amount: Math.round(def.amountMinor),
+    interval: def.interval,
+    currency: def.currency,
+    description: def.description,
+    send_invoices: true,
+    send_sms: false,
+  });
+  return result.data ? normalizePaystackPlan(result.data) : { planCode: '', name: def.name, amountMinor: Math.round(def.amountMinor), interval: def.interval, currency: def.currency };
+}
+
+export async function updatePaystackPlan(
+  config: PaystackRuntimeConfig,
+  planCode: string,
+  def: { name?: string; amountMinor?: number; interval?: PaystackPlanDef['interval']; description?: string },
+): Promise<PaystackPlanDef> {
+  const result = await paystackRequest<{ data?: Record<string, unknown> }>(config, 'PUT', `/plan/${encodeURIComponent(planCode)}`, {
+    name: def.name,
+    amount: def.amountMinor === undefined ? undefined : Math.round(def.amountMinor),
+    interval: def.interval,
+    description: def.description,
+  });
+  return result.data ? normalizePaystackPlan(result.data) : { planCode, name: def.name ?? '', amountMinor: def.amountMinor ?? 0, interval: def.interval ?? 'monthly', currency: 'USD' };
+}
+
+/**
+ * Push (create-or-reconcile) the catalog plan price to Paystack so the
+ * Paystack-side recurring price is managed (F04). Returns the plan code.
+ */
+export async function ensurePaystackPlan(
+  db: StoreDb,
+  config: PaystackRuntimeConfig,
+  plan: TenantPlan,
+  interval: BillingInterval,
+  currency: PaystackCurrency,
+): Promise<string> {
+  const definition = BILLING_CATALOG[plan];
+  if (!definition.paid) return '';
+  const existing = await readPlanMapping(db, plan, interval);
+  let planCode = existing?.planCode ?? catalogPaystackPlanCode(plan, interval);
+  const price = getPlanPrice(plan, interval);
+  const amountMinor = convertUsdCentsToMinor(price?.amountCents ?? 0, currency);
+  let current: PaystackPlanDef | null = null;
+  try {
+    current = await fetchPaystackPlan(config, planCode);
+  } catch {
+    current = null;
+  }
+  if (!current) {
+    // Look the plan up by name before creating a duplicate.
+    const plans = await listPaystackPlans(config);
+    current =
+      plans.find((p) => p.name === `THREADGLASS ${definition.name} (${interval === 'year' ? 'annual' : 'monthly'})`) ?? null;
+    if (current) planCode = current.planCode;
+  }
+  if (!current) {
+    const created = await createPaystackPlan(config, {
+      name: `THREADGLASS ${definition.name} (${interval === 'year' ? 'annual' : 'monthly'})`,
+      amountMinor,
+      interval: paystackPlanInterval(interval),
+      currency,
+      description: `THREADGLASS ${definition.name} ${interval === 'year' ? 'annual' : 'monthly'} plan`,
+    });
+    planCode = created.planCode || planCode;
+  } else {
+    const wantsInterval = paystackPlanInterval(interval);
+    if (
+      Math.round(current.amountMinor) !== Math.round(amountMinor) ||
+      current.interval !== wantsInterval ||
+      String(current.currency || currency).toUpperCase() !== String(currency).toUpperCase()
+    ) {
+      await updatePaystackPlan(config, planCode, {
+        amountMinor,
+        interval: wantsInterval,
+        name: current.name,
+      });
+    }
+  }
+  await writePlanMapping(db, { plan, interval, planCode, currency, amountMinor });
+  return planCode;
+}
+
+export async function fetchPaystackSubscription(
+  config: PaystackRuntimeConfig,
+  subscriptionCode: string,
+): Promise<Record<string, unknown> | null> {
+  try {
+    const result = await paystackRequest<{ data?: Record<string, unknown> }>(
+      config,
+      'GET',
+      `/subscription/${encodeURIComponent(subscriptionCode)}`,
+    );
+    return result.data ?? null;
+  } catch (error) {
+    if (error instanceof PaystackApiError && error.status === 404) return null;
+    throw error;
+  }
+}
+
+export async function disablePaystackSubscription(
+  config: PaystackRuntimeConfig,
+  subscriptionCode: string,
+  token: string,
+): Promise<void> {
+  await paystackRequest(config, 'POST', '/subscription/disable', { code: subscriptionCode, token });
+}
+
+export async function enablePaystackSubscription(
+  config: PaystackRuntimeConfig,
+  subscriptionCode: string,
+  token: string,
+): Promise<void> {
+  await paystackRequest(config, 'POST', '/subscription/enable', { code: subscriptionCode, token });
+}
+
+export async function createPaystackSubscription(
+  config: PaystackRuntimeConfig,
+  params: { customer: string; plan: string; authorization?: string; startDate?: string },
+): Promise<Record<string, unknown> | null> {
+  const result = await paystackRequest<{ data?: Record<string, unknown> }>(config, 'POST', '/subscription', {
+    customer: params.customer,
+    plan: params.plan,
+    authorization: params.authorization,
+    start_date: params.startDate,
+  });
+  return result.data ?? null;
+}
+
+export async function refundPaystackCharge(
+  config: PaystackRuntimeConfig,
+  params: { transaction: string; amountMinor?: number; currency?: PaystackCurrency; customerNote?: string; merchantNote?: string },
+): Promise<Record<string, unknown> | null> {
+  const result = await paystackRequest<{ data?: Record<string, unknown> }>(config, 'POST', '/refund', {
+    transaction: params.transaction,
+    amount: params.amountMinor === undefined ? undefined : Math.round(params.amountMinor),
+    currency: params.currency,
+    customer_note: params.customerNote,
+    merchant_note: params.merchantNote,
+  });
+  return result.data ?? null;
+}
+
+
+async function reconcilePaystackSubscriptionLifecycle(
+  db: StoreDb,
+  tenantId: string,
+  expected: BillingTransactionRecord,
+  previous: TenantBillingState,
+  transaction: NormalizedPaystackTransaction,
+  config?: PaystackRuntimeConfig,
+): Promise<void> {
+  if (!config || !isPaystackConfigured(config)) return;
+  const subscriptionCode = previous.paystackSubscriptionCode;
+  const customerCode = transaction.customerCode ?? previous.paystackCustomerCode;
+  if (!subscriptionCode || !customerCode) return;
+  try {
+    const remote = await fetchPaystackSubscription(config, subscriptionCode);
+    const token = remote ? String((remote as Record<string, unknown>).email_token ?? '') : '';
+    const remotePlan = remote ? ((remote as Record<string, unknown>).plan as Record<string, unknown> | undefined) : undefined;
+    const remotePlanCode = remote
+      ? String(remotePlan?.plan_code ?? (remote as Record<string, unknown>).plan_code ?? '')
+      : '';
+    const wantPlanCode = await ensurePaystackPlan(db, config, expected.plan, expected.interval, 'USD').catch(
+      () => catalogPaystackPlanCode(expected.plan, expected.interval),
+    );
+    if (remotePlanCode && wantPlanCode && remotePlanCode !== wantPlanCode && token) {
+      // Plan change: move the subscription onto the catalog plan code.
+      try {
+        await disablePaystackSubscription(config, subscriptionCode, token);
+      } catch {
+        /* best-effort */
+      }
+      try {
+        await createPaystackSubscription(config, {
+          customer: customerCode,
+          plan: wantPlanCode,
+          startDate: previous.currentPeriodEnd ?? undefined,
+        });
+      } catch {
+        /* best-effort */
+      }
+    } else if (previous.cancelAtPeriodEnd === true && token) {
+      try {
+        await disablePaystackSubscription(config, subscriptionCode, token);
+      } catch {
+        /* best-effort */
+      }
+    }
+  } catch {
+    /* best-effort lifecycle sync never blocks fulfillment */
+  }
 }
 
 export interface PaystackInitResult {
@@ -175,6 +466,8 @@ export function verifyPaystackWebhookSignature(
 export interface PaystackEventEnvelope {
   id: string;
   event: string;
+  /** Alias of `event` kept for webhook-test ergonomics. */
+  type: string;
   data: Record<string, unknown>;
   rawHash: string;
 }
@@ -182,7 +475,7 @@ export interface PaystackEventEnvelope {
 export function parsePaystackWebhook(
   rawBody: Buffer | string,
   signatureHeader: string | undefined,
-  webhookSecret: string | null,
+  webhookSecret: string | null | undefined,
 ): PaystackEventEnvelope {
   if (!webhookSecret) {
     throw new PaystackApiError(503, 'billing_webhook_unconfigured', 'Paystack webhook secret is not configured.');
@@ -204,6 +497,7 @@ export function parsePaystackWebhook(
   return {
     id: `pse_${rawHash.slice(0, 32)}`,
     event: parsed.event,
+    type: parsed.event,
     data: parsed.data as Record<string, unknown>,
     rawHash,
   };
@@ -212,7 +506,7 @@ export function parsePaystackWebhook(
 // --- Billing state and ledgers ----------------------------------------------
 
 export async function getTenantBillingState(
-  db: Firestore,
+  db: StoreDb,
   tenantId: string,
 ): Promise<TenantBillingState> {
   const snap = await db.collection('tenants').doc(tenantId).collection('billing').doc('state').get();
@@ -227,7 +521,7 @@ export async function getTenantBillingState(
 }
 
 export async function readTenantBillingSnapshot(
-  db: Firestore,
+  db: StoreDb,
   tenantId: string,
 ): Promise<{ tenant: Record<string, unknown> | null; billing: TenantBillingState }> {
   const [tenantSnap, billing] = await Promise.all([
@@ -241,29 +535,42 @@ export async function readTenantBillingSnapshot(
 }
 
 export async function updateTenantBillingState(
-  db: Firestore,
+  db: StoreDb,
   tenantId: string,
   patch: Partial<TenantBillingState>,
 ): Promise<TenantBillingState> {
   const ref = db.collection('tenants').doc(tenantId).collection('billing').doc('state');
-  const existing = await getTenantBillingState(db, tenantId);
-  const next: TenantBillingState = {
-    ...existing,
-    ...patch,
-    updatedAt: new Date().toISOString(),
-  };
-  await ref.set(
-    {
-      ...next,
-      updatedAtIso: next.updatedAt,
-      updatedAtServer: FieldValue.serverTimestamp(),
-    },
-    { merge: true },
-  );
-  return next;
+  // F26: read-modify-write inside a transaction so concurrent webhooks cannot
+  // lose updates (cancelAtPeriodEnd/graceUntil/periodEnd last-write-wins).
+  let next: TenantBillingState;
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const raw = snap.exists ? (snap.data() as Record<string, unknown>) : {};
+    const existing: TenantBillingState = {
+      ...DEFAULT_TENANT_BILLING_STATE,
+      ...(raw as Partial<TenantBillingState>),
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
+      paymentMethod: (raw.paymentMethod as PaymentMethodSummary | null | undefined) ?? null,
+    };
+    next = {
+      ...existing,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+    tx.set(
+      ref,
+      {
+        ...next,
+        updatedAtIso: next.updatedAt,
+        updatedAtServer: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+  });
+  return next!;
 }
 
-export async function updateTenantPlan(db: Firestore, tenantId: string, plan: TenantPlan): Promise<void> {
+export async function updateTenantPlan(db: StoreDb, tenantId: string, plan: TenantPlan): Promise<void> {
   await db.collection('tenants').doc(tenantId).set(
     { plan, updatedAt: FieldValue.serverTimestamp() },
     { merge: true },
@@ -285,7 +592,7 @@ export async function updateTenantPlan(db: Firestore, tenantId: string, plan: Te
  * still-active Paystack subscription period remains.
  */
 export async function expireBillingIfDue(
-  db: Firestore,
+  db: StoreDb,
   tenantId: string,
 ): Promise<TenantBillingState> {
   const billing = await getTenantBillingState(db, tenantId);
@@ -309,6 +616,12 @@ export async function expireBillingIfDue(
       plan: 'foundation',
       cancelAtPeriodEnd: false,
       canceledAt: new Date().toISOString(),
+      // F19: revert stale trial/provider fields to free-tenant defaults so
+      // read paths stop reporting an expired trial or a live provider.
+      provider: 'none',
+      interval: null,
+      trialEndsAt: null,
+      graceUntil: null,
     });
     await updateTenantPlan(db, tenantId, 'foundation');
     const previousPlan = billing.plan;
@@ -346,8 +659,78 @@ export interface BillingLedgerInput {
   createdAt?: string;
 }
 
+
+const OUTBOUND_WEBHOOK_EVENTS = new Set([
+  'subscription.trial_expired',
+  'subscription.canceled',
+  'plan.downgraded',
+  'plan.changed',
+  'invoice.paid',
+  'payment.succeeded',
+  'subscription.renewed',
+]);
+
+async function deliverOutboundWebhook(record: BillingEventRecord): Promise<void> {
+  const url = process.env.OUTBOUND_WEBHOOK_URL?.trim();
+  if (!url) return;
+  if (!OUTBOUND_WEBHOOK_EVENTS.has(record.type)) return;
+  try {
+    const payload = JSON.stringify({
+      event: record.type,
+      tenantId: record.tenantId,
+      source: record.source,
+      summary: record.summary,
+      data: record.data ?? {},
+      occurredAt: record.createdAt,
+    });
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-TG-Event': record.type,
+    };
+    const secret = process.env.TG_WEBHOOK_SECRET?.trim();
+    if (secret) {
+      headers['X-TG-Signature'] = createHmac('sha256', secret).update(payload).digest('hex');
+    }
+    await fetch(url, { method: 'POST', headers, body: payload, signal: AbortSignal.timeout(10_000) });
+  } catch {
+    /* outbound webhooks are best-effort and must never fail ledger writes */
+  }
+}
+
+
+export interface CouponRecord {
+  code: string;
+  discountPercent: number;
+  active: boolean;
+  expiresAtMs: number | null;
+  maxUses: number | null;
+  uses: number;
+}
+
+export async function lookupCoupon(db: StoreDb, code: string): Promise<CouponRecord | null> {
+  try {
+    const snap = await db.collection('coupons').doc(code.trim().toUpperCase()).get();
+    if (!snap.exists) return null;
+    const data = snap.data() as Record<string, unknown>;
+    const record: CouponRecord = {
+      code: String(data.code ?? code),
+      discountPercent: Number(data.discountPercent) || 0,
+      active: data.active !== false,
+      expiresAtMs: typeof data.expiresAtMs === 'number' ? data.expiresAtMs : null,
+      maxUses: typeof data.maxUses === 'number' ? data.maxUses : null,
+      uses: Number(data.uses) || 0,
+    };
+    if (!record.active) return null;
+    if (record.expiresAtMs && record.expiresAtMs <= Date.now()) return null;
+    if (record.maxUses !== null && record.uses >= record.maxUses) return null;
+    return record;
+  } catch {
+    return null;
+  }
+}
+
 export async function appendBillingEvent(
-  db: Firestore,
+  db: StoreDb,
   input: BillingLedgerInput,
 ): Promise<BillingEventRecord> {
   const createdAt = input.createdAt ?? new Date().toISOString();
@@ -381,11 +764,12 @@ export async function appendBillingEvent(
     .collection('billingEvents')
     .doc(id)
     .set({ ...record, recordedAt: FieldValue.serverTimestamp() }, { merge: true });
+  await deliverOutboundWebhook(record).catch(() => undefined);
   return record;
 }
 
 export async function saveUsageSnapshot(
-  db: Firestore,
+  db: StoreDb,
   tenantId: string,
   usage: { identities?: number; rules?: number; members?: number; tenants?: number; aiQueries?: number },
 ): Promise<void> {
@@ -405,7 +789,7 @@ export async function saveUsageSnapshot(
 }
 
 export async function getUsageSnapshot(
-  db: Firestore,
+  db: StoreDb,
   tenantId: string,
 ): Promise<{ identities: number; rules: number; members: number; tenants: number; aiQueries: number }> {
   const snap = await db.collection('tenants').doc(tenantId).collection('billing').doc('usage').get();
@@ -420,7 +804,7 @@ export async function getUsageSnapshot(
 }
 
 export async function listTenantInvoices(
-  db: Firestore,
+  db: StoreDb,
   tenantId: string,
 ): Promise<NormalizedPaystackInvoice[]> {
   const snap = await db
@@ -436,23 +820,70 @@ export async function listTenantInvoices(
 }
 
 export async function listTenantBillingEvents(
-  db: Firestore,
+  db: StoreDb,
   tenantId: string,
+  opts?: { before?: string | null; limit?: number },
 ): Promise<BillingEventRecord[]> {
-  const snap = await db
+  const limit = opts?.limit && opts.limit > 0 ? Math.min(opts.limit, 500) : 100;
+  let query = db
     .collection('tenants')
     .doc(tenantId)
     .collection('billingEvents')
     .orderBy('createdAt', 'desc')
-    .limit(100)
-    .get()
-    .catch(() => null);
+    .limit(limit);
+  if (opts?.before) {
+    query = query.where('createdAt', '<', opts.before);
+  }
+  const snap = await query.get().catch(() => null);
   if (!snap) return [];
   return snap.docs.map((docSnap) => docSnap.data() as unknown as BillingEventRecord);
 }
 
+async function resolveSubscriptionPlanFromCode(
+  db: StoreDb,
+  subscriptionCode: string | null,
+  fallbackPlan: TenantPlan,
+): Promise<TenantPlan> {
+  if (subscriptionCode) {
+    const snap = await db.collection('billingSubscriptions').doc(subscriptionCode).get().catch(() => null);
+    const planCode = snap?.exists ? String((snap.data() as Record<string, unknown>)?.planCode ?? '') : '';
+    const mapped = decodePaystackPlanCode(planCode).plan;
+    if (mapped) return mapped;
+  }
+  return fallbackPlan;
+}
+
+async function billingEventExists(
+  db: StoreDb,
+  tenantId: string,
+  providerEventId: string,
+  type: string,
+  invoiceId: string | null | undefined,
+): Promise<boolean> {
+  try {
+    const snap = await db
+      .collection('tenants')
+      .doc(tenantId)
+      .collection('billingEvents')
+      .where('providerEventId', '==', providerEventId)
+      .limit(20)
+      .get();
+    for (const doc of snap.docs) {
+      const data = doc.data() as Record<string, unknown>;
+      if (data.type === type) {
+        if (!invoiceId) return true;
+        const payload = (data.data as Record<string, unknown>) ?? {};
+        if (payload.invoiceId === invoiceId) return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 async function upsertInvoiceRecord(
-  db: Firestore,
+  db: StoreDb,
   tenantId: string,
   invoice: NormalizedPaystackInvoice,
 ): Promise<void> {
@@ -479,7 +910,7 @@ async function upsertInvoiceRecord(
 }
 
 async function writePaystackEventState(
-  db: Firestore,
+  db: StoreDb,
   eventId: string,
   patch: Record<string, unknown>,
 ): Promise<void> {
@@ -498,7 +929,9 @@ export interface BillingTransactionRecord {
   interval: BillingInterval;
   currency: PaystackCurrency;
   amountMinor: number;
-  kind: 'checkout' | 'renewal' | 'change';
+  kind: 'checkout' | 'renewal' | 'change' | 'addon';
+  addon?: string | null;
+  quantity?: number | null;
   fromPlan?: TenantPlan | null;
   status: 'pending' | 'success' | 'failed' | 'abandoned' | 'verification_failed';
   createdBy: string;
@@ -513,7 +946,7 @@ export interface BillingTransactionRecord {
 }
 
 export async function saveBillingTransaction(
-  db: Firestore,
+  db: StoreDb,
   record: BillingTransactionRecord,
 ): Promise<void> {
   await db.collection('billingTransactions').doc(record.reference).set(
@@ -544,17 +977,18 @@ export interface FulfillResult {
 }
 
 export async function fulfillPaystackTransaction(
-  db: Firestore,
+  db: StoreDb,
   reference: string,
   transaction: NormalizedPaystackTransaction,
   actor?: { uid?: string | null; source?: 'paystack' | 'app' | 'system' },
+  config?: PaystackRuntimeConfig,
 ): Promise<FulfillResult> {
   const txRef = db.collection('billingTransactions').doc(reference);
   const txSnap = await txRef.get();
   if (!txSnap.exists) {
     return { activated: false, alreadyProcessed: false, tenantId: '', reason: 'transaction_not_found' };
   }
-  const expected = txSnap.data() as BillingTransactionRecord;
+  const expected = txSnap.data() as unknown as BillingTransactionRecord;
   const tenantId = expected.tenantId;
   if (expected.status === 'success') {
     return { activated: true, alreadyProcessed: true, tenantId, plan: expected.plan };
@@ -599,10 +1033,16 @@ export async function fulfillPaystackTransaction(
   const now = new Date().toISOString();
   const previous = await getTenantBillingState(db, tenantId);
   const isRenewal = expected.kind === 'renewal';
-  const periodStart = isRenewal && previous.currentPeriodEnd && Date.parse(previous.currentPeriodEnd) > Date.now()
-    ? previous.currentPeriodEnd
-    : paidAt;
-  const currentPeriodEnd = isRenewal
+  const planRank: Record<TenantPlan, number> = { foundation: 0, professional: 1, enterprise: 2 };
+  const downgrade =
+    expected.kind === 'change' &&
+    expected.fromPlan &&
+    planRank[expected.fromPlan] > planRank[expected.plan];
+  const paidThrough = previous.currentPeriodEnd && Date.parse(previous.currentPeriodEnd) > Date.now();
+  const preservePeriod = isRenewal || (downgrade && paidThrough);
+  const periodStart =
+    preservePeriod && previous.currentPeriodEnd ? previous.currentPeriodEnd : paidAt;
+  const currentPeriodEnd = preservePeriod
     ? addPeriod(previous.currentPeriodEnd, expected.interval)
     : addPeriod(periodStart, expected.interval);
   const paymentMethod = normalizePaymentMethod({
@@ -636,6 +1076,41 @@ export async function fulfillPaystackTransaction(
       { merge: true },
     );
   }
+  if (expected.kind === 'addon') {
+    const addonMeta = expected as unknown as { addon?: string; quantity?: number };
+    const addonQuantity = typeof addonMeta.quantity === 'number' && addonMeta.quantity > 0 ? addonMeta.quantity : 0;
+    if (addonQuantity > 0) {
+      const field =
+        addonMeta.addon === 'seats'
+          ? 'seatsAddon'
+          : addonMeta.addon === 'identities'
+            ? 'identitiesAddon'
+            : addonMeta.addon === 'workspaces'
+              ? 'workspacesAddon'
+              : null;
+      if (field) {
+        await db
+          .collection('tenants')
+          .doc(tenantId)
+          .set({ [field]: FieldValue.increment(addonQuantity) }, { merge: true });
+      }
+    }
+    await appendBillingEvent(db, {
+      tenantId,
+      type: 'payment.succeeded',
+      source: actor?.source ?? 'paystack',
+      actorUid: actor?.uid ?? null,
+      providerEventId: `${reference}:addon`,
+      summary: `Addon purchase fulfilled: ${addonMeta.addon ?? 'addon'} x${addonMeta.quantity ?? 1}.`,
+      data: { reference, addon: addonMeta.addon ?? null, quantity: addonMeta.quantity ?? null, amountMinor: transaction.amountMinor, currency: transaction.currency },
+    });
+    emailNotifier.enqueue(
+      'billing_event',
+      `THREADGLASS addon purchase fulfilled for workspace ${tenantId}: ${addonMeta.addon ?? 'addon'} x${addonMeta.quantity ?? 1}.`,
+      transaction.customerEmail ?? null,
+    );
+    return { activated: true, alreadyProcessed: false, tenantId, plan: expected.plan };
+  }
   const nextState = await updateTenantBillingState(db, tenantId, {
     provider: 'paystack',
     status: 'active',
@@ -647,19 +1122,25 @@ export async function fulfillPaystackTransaction(
     paystackReference: reference,
     currentPeriodStart: periodStart,
     currentPeriodEnd,
-    cancelAtPeriodEnd: false,
-    canceledAt: null,
+    // F01: a scheduled cancel-at-period-end survives renewal - a paid charge
+    // must not re-arm auto-renew and unschedule the customer's cancellation.
+    cancelAtPeriodEnd: previous.cancelAtPeriodEnd === true,
+    canceledAt: previous.cancelAtPeriodEnd === true ? previous.canceledAt : null,
     trialEndsAt: null,
-    trialUsed: true,
+    trialUsed: previous.trialUsed === true,
     billingEmail: transaction.customerEmail ?? previous.billingEmail,
     paymentMethod: paymentMethod ?? previous.paymentMethod,
     lastPaymentStatus: 'paid',
     graceUntil: null,
   });
   await updateTenantPlan(db, tenantId, expected.plan);
+  await reconcilePaystackSubscriptionLifecycle(db, tenantId, expected, previous, transaction, config).catch(
+    () => undefined,
+  );
+  const paystackInvoiceCode = transaction.invoiceCode ?? null;
   const invoice: NormalizedPaystackInvoice = {
-    invoiceId: `inv_${reference}`,
-    number: reference,
+    invoiceId: paystackInvoiceCode ?? `inv_${reference}`,
+    number: paystackInvoiceCode ?? reference,
     subscriptionCode: previous.paystackSubscriptionCode,
     customerCode: transaction.customerCode,
     customerEmail: transaction.customerEmail,
@@ -732,6 +1213,7 @@ export async function fulfillPaystackTransaction(
   emailNotifier.enqueue(
     'billing_event',
     `THREADGLASS Paystack payment received for workspace ${tenantId}: ${expected.plan} (${expected.interval}), ${transaction.amountMinor} minor units ${expected.currency}. Valid until ${nextState.currentPeriodEnd}.`,
+    nextState.billingEmail ?? transaction.customerEmail ?? null,
   );
   return { activated: true, alreadyProcessed: false, tenantId, plan: expected.plan };
 }
@@ -766,7 +1248,7 @@ const KNOWN_PAYSTACK_EVENTS: Record<string, true> = {
 };
 
 async function resolveTenantForPaystackEvent(
-  db: Firestore,
+  db: StoreDb,
   event: PaystackEventEnvelope,
 ): Promise<string | null> {
   const data = event.data;
@@ -853,8 +1335,9 @@ export interface PaystackProcessResult {
 }
 
 export async function processPaystackEvent(
-  db: Firestore,
+  db: StoreDb,
   event: PaystackEventEnvelope,
+  config?: PaystackRuntimeConfig,
 ): Promise<PaystackProcessResult> {
   const eventRef = db.collection('paystackEvents').doc(event.id);
   let claimed = false;
@@ -890,6 +1373,17 @@ export async function processPaystackEvent(
   if (duplicate || !claimed) {
     return { received: true, duplicate: true, tenantId: null, outcome: 'duplicate', ledgerTypes: [] };
   }
+  // Re-check before processing: a retried webhook that raced past the claim
+  // must never re-run fulfilment (replay/double-fulfil risk).
+  try {
+    const recheckSnap = await eventRef.get();
+    const recheckStatus = recheckSnap.exists ? recheckSnap.data()?.status : undefined;
+    if (recheckStatus === 'processed' || recheckStatus === 'ignored' || recheckStatus === 'unresolved') {
+      return { received: true, duplicate: true, tenantId: null, outcome: 'duplicate', ledgerTypes: [] };
+    }
+  } catch {
+    // fall through; the per-event claim already serialized this webhook
+  }
   try {
     if (!Object.prototype.hasOwnProperty.call(KNOWN_PAYSTACK_EVENTS, event.event)) {
       await writePaystackEventState(db, event.id, { status: 'ignored', outcome: 'ignored' });
@@ -900,7 +1394,7 @@ export async function processPaystackEvent(
       await writePaystackEventState(db, event.id, { status: 'unresolved', outcome: 'tenant_not_found' });
       return { received: true, duplicate: false, tenantId: null, outcome: 'tenant_not_found', ledgerTypes: [] };
     }
-    const result = await applyPaystackEvent(db, event, tenantId);
+    const result = await applyPaystackEvent(db, event, tenantId, config);
     await writePaystackEventState(db, event.id, {
       status: result.outcome === 'ignored' ? 'ignored' : 'processed',
       tenantId,
@@ -926,9 +1420,10 @@ export async function processPaystackEvent(
 }
 
 async function applyPaystackEvent(
-  db: Firestore,
+  db: StoreDb,
   event: PaystackEventEnvelope,
   tenantId: string,
+  config?: PaystackRuntimeConfig,
 ): Promise<{ outcome: string; ledgerTypes: BillingEventType[]; summary: string }> {
   const data = event.data;
   const previous = await getTenantBillingState(db, tenantId);
@@ -953,7 +1448,7 @@ async function applyPaystackEvent(
         const fulfilled = await fulfillPaystackTransaction(db, reference, tx, {
           uid: null,
           source: 'paystack',
-        });
+        }, config);
         if (!fulfilled.activated) {
           recordLedger('checkout.verification_failed', {
             reference,
@@ -982,15 +1477,56 @@ async function applyPaystackEvent(
         const interval =
           normalizeBillingInterval(metadata.interval) ?? previous.interval ?? 'month';
         if (!BILLING_CATALOG[plan].paid) {
-          outcome = 'ignored_non_billable_charge';
+          // F29: a charge against a non-billable (canceled/downgraded) plan is
+          // customer money with zero entitlement - refund it and make the
+          // charge visible in the ledger instead of silently ignoring it.
+          const subscriptionCode =
+            typeof data.subscription_code === 'string'
+              ? data.subscription_code
+              : previous.paystackSubscriptionCode;
+          let refunded = false;
+          if (config && isPaystackConfigured(config) && tx.reference) {
+            try {
+              const refund = await refundPaystackCharge(config, {
+                transaction: tx.reference,
+                amountMinor: tx.amountMinor,
+                currency: tx.currency,
+                merchantNote: 'Charge on a non-billable plan (canceled/downgraded subscription); refunded automatically.',
+              });
+              refunded = Boolean(refund);
+            } catch {
+              refunded = false;
+            }
+          }
+          if (subscriptionCode && config && isPaystackConfigured(config)) {
+            try {
+              const remote = await fetchPaystackSubscription(config, subscriptionCode);
+              const token = remote
+                ? String((remote as Record<string, unknown>).email_token ?? '')
+                : '';
+              if (token) await disablePaystackSubscription(config, subscriptionCode, token);
+            } catch {
+              /* best-effort lifecycle sync */
+            }
+          }
+          recordLedger('refund.created', {
+            amountMinor: tx.amountMinor,
+            currency: tx.currency,
+            status: refunded ? 'processed' : 'pending',
+            reference: tx.reference ?? undefined,
+            reason: 'non_billable_plan_charge',
+          });
+          recordLedger('checkout.verification_failed', {
+            reference: tx.reference ?? undefined,
+            reason: 'non_billable_plan_charge',
+            amountMinor: tx.amountMinor,
+            currency: tx.currency,
+          });
+          outcome = refunded ? 'refunded_non_billable_charge' : 'refund_pending_non_billable_charge';
           break;
         }
-        const expectedMinor = getPlanPrice(plan, interval)?.amountCents
-          ? Math.round(
-              getPlanPrice(plan, interval)!.amountCents *
-                (transactionCurrencyRate(tx.currency)),
-            )
-          : tx.amountMinor;
+        const priceCents = getPlanPrice(plan, interval)?.amountCents;
+        const expectedMinor = priceCents ? convertUsdCentsToMinor(priceCents, tx.currency) : tx.amountMinor;
         if (tx.amountMinor < expectedMinor || tx.currency !== normalizePaystackCurrency(data.currency)) {
           recordLedger('checkout.verification_failed', {
             reference,
@@ -1018,7 +1554,7 @@ async function applyPaystackEvent(
         const fulfilled = await fulfillPaystackTransaction(db, syntheticRef, tx, {
           uid: null,
           source: 'paystack',
-        });
+        }, config);
         recordLedger('payment.succeeded', {
           reference: syntheticRef,
           amountMinor: tx.amountMinor,
@@ -1048,7 +1584,7 @@ async function applyPaystackEvent(
         );
       }
       const txSnap = reference ? await db.collection('billingTransactions').doc(reference).get() : null;
-      const kind = txSnap?.exists ? (txSnap.data() as BillingTransactionRecord).kind : 'checkout';
+      const kind = txSnap?.exists ? (txSnap.data() as unknown as BillingTransactionRecord).kind : 'checkout';
       if (kind !== 'checkout' && previous.status === 'active') {
         await updateTenantBillingState(db, tenantId, {
           status: 'past_due',
@@ -1128,8 +1664,45 @@ async function applyPaystackEvent(
             ? new Date(nextPayment).toISOString()
             : previous.currentPeriodEnd,
       });
-      recordLedger('subscription.created', { plan: previous.plan, interval: interval ?? undefined });
-      recordLedger('subscription.activated', { plan: previous.plan, interval: interval ?? undefined });
+      const mapped = decodePaystackPlanCode(planCode ?? '');
+      const subscriptionPlan: TenantPlan = mapped.plan ?? previous.plan;
+      const subscriptionInterval: BillingInterval =
+        (catalogPlanInterval(planObj.interval) as BillingInterval | null) ?? interval ?? previous.interval ?? 'month';
+      const planAmountMinor =
+        typeof planObj.amount === 'number'
+          ? planObj.amount
+          : typeof data.amount === 'number'
+            ? Number(data.amount)
+            : undefined;
+      if (subscriptionPlan !== previous.plan) {
+        await updateTenantPlan(db, tenantId, subscriptionPlan);
+      }
+      await updateTenantBillingState(db, tenantId, {
+        plan: subscriptionPlan,
+        interval: subscriptionInterval,
+      });
+      recordLedger('subscription.created', {
+        plan: subscriptionPlan,
+        interval: subscriptionInterval,
+        planCode: planCode ?? undefined,
+      });
+      recordLedger('subscription.activated', {
+        plan: subscriptionPlan,
+        interval: subscriptionInterval,
+      });
+      if (typeof planAmountMinor === 'number' && planAmountMinor > 0) {
+        const price = getPlanPrice(subscriptionPlan, subscriptionInterval);
+        const expectedMinor = price ? convertUsdCentsToMinor(price.amountCents, normalizePaystackCurrency(planObj.currency ?? data.currency ?? 'USD')) : null;
+        if (expectedMinor !== null && Math.abs(planAmountMinor - expectedMinor) > Math.max(1, Math.round(expectedMinor * 0.02))) {
+          recordLedger('checkout.verification_failed', {
+            reason: 'plan_price_drift',
+            planCode: planCode ?? undefined,
+            expectedMinor,
+            receivedMinor: planAmountMinor,
+          });
+          outcome = 'plan_price_drift';
+        }
+      }
       break;
     }
     case 'subscription.not_renew': {
@@ -1199,6 +1772,17 @@ async function applyPaystackEvent(
         });
         emailSummary = `THREADGLASS invoice ${normalized.number ?? normalized.invoiceId} payment failed for workspace ${tenantId} (${amountMinor} ${normalized.currency}).`;
       } else if (status === 'paid') {
+        const alreadyPaidInvoice = await billingEventExists(
+          db,
+          tenantId,
+          event.id,
+          'invoice.paid',
+          normalized.invoiceId,
+        );
+        if (alreadyPaidInvoice) {
+          outcome = 'duplicate_invoice';
+          break;
+        }
         const interval = previous.interval ?? 'month';
         const periodEnd =
           normalized.periodEnd && Number.isFinite(Date.parse(normalized.periodEnd))
@@ -1206,6 +1790,20 @@ async function applyPaystackEvent(
             : addPeriod(previous.currentPeriodEnd, interval);
         const customerCode = normalized.customerCode ?? previous.paystackCustomerCode;
         const subscriptionCode = normalized.subscriptionCode ?? previous.paystackSubscriptionCode;
+        let subscriptionDisabled = false;
+        if (subscriptionCode) {
+          const subDoc = await db
+            .collection('billingSubscriptions')
+            .doc(subscriptionCode)
+            .get()
+            .catch(() => null);
+          subscriptionDisabled =
+            subDoc?.exists === true && String((subDoc.data() as Record<string, unknown>)?.status ?? '') === 'disabled';
+        }
+        if (subscriptionDisabled) {
+          outcome = 'subscription_disabled_charge';
+          break;
+        }
         if (customerCode) {
           await db.collection('billingCustomers').doc(customerCode).set(
             { customerCode, tenantId, email: normalized.customerEmail, updatedAt: FieldValue.serverTimestamp() },
@@ -1218,13 +1816,21 @@ async function applyPaystackEvent(
             { merge: true },
           );
         }
+        const scheduledCancel = previous.cancelAtPeriodEnd === true;
+        const subscriptionPlan = await resolveSubscriptionPlanFromCode(
+          db,
+          subscriptionCode ?? previous.paystackSubscriptionCode,
+          previous.plan,
+        );
         await updateTenantBillingState(db, tenantId, {
           provider: 'paystack',
           status: 'active',
-          cancelAtPeriodEnd: false,
-          canceledAt: null,
+          // F02: a scheduled cancel-at-period-end or admin downgrade must
+          // survive a paid renewal invoice - never re-arm auto-renew.
+          cancelAtPeriodEnd: scheduledCancel || previous.cancelAtPeriodEnd === true,
+          canceledAt: scheduledCancel ? previous.canceledAt : null,
           trialEndsAt: null,
-          trialUsed: true,
+          trialUsed: previous.trialUsed === true,
           lastInvoiceId: normalized.invoiceId || previous.lastInvoiceId,
           lastPaymentStatus: 'paid',
           graceUntil: null,
@@ -1235,24 +1841,37 @@ async function applyPaystackEvent(
           currentPeriodEnd: periodEnd,
           paystackReference: normalized.paymentReference ?? previous.paystackReference,
         });
-        await updateTenantPlan(db, tenantId, previous.plan);
+        // F02: the plan follows the paid subscription plan code; a renewal must
+        // never silently resurrect a canceled/downgraded plan.
+        if (subscriptionPlan && subscriptionPlan !== previous.plan) {
+          await updateTenantPlan(db, tenantId, subscriptionPlan);
+          await updateTenantBillingState(db, tenantId, { plan: subscriptionPlan });
+        } else if (!scheduledCancel) {
+          await updateTenantPlan(db, tenantId, previous.plan);
+        }
         recordLedger('invoice.paid', {
           invoiceId: normalized.invoiceId,
           amountMinor,
           currency: normalized.currency,
+          plan: subscriptionPlan,
         });
         recordLedger('invoice.payment_succeeded', {
           invoiceId: normalized.invoiceId,
           amountMinor,
           currency: normalized.currency,
         });
-        recordLedger('subscription.renewed', {
-          plan: previous.plan,
-          interval,
-          amountMinor,
-          currency: normalized.currency,
-        });
+        if (!scheduledCancel) {
+          recordLedger('subscription.renewed', {
+            plan: subscriptionPlan ?? previous.plan,
+            interval,
+            amountMinor,
+            currency: normalized.currency,
+          });
+        }
         emailSummary = `THREADGLASS invoice ${normalized.number ?? normalized.invoiceId} paid for workspace ${tenantId}: ${amountMinor} ${normalized.currency}.`;
+        if (normalized.hostedInvoiceUrl || normalized.invoicePdf) {
+          emailSummary += ` Receipt: ${normalized.hostedInvoiceUrl ?? normalized.invoicePdf}`;
+        }
       } else if (event.event === 'invoice.update' || event.event === 'invoice.create') {
         recordLedger('invoice.created', {
           invoiceId: normalized.invoiceId,
@@ -1270,12 +1889,54 @@ async function applyPaystackEvent(
     case 'refund.pending':
     case 'refund.failed': {
       const status = event.event === 'refund.failed' ? 'failed' : event.event === 'refund.pending' ? 'pending' : 'processed';
+      const refundAmount = typeof data.amount === 'number' ? data.amount : undefined;
+      const refundReference = typeof data.reference === 'string' ? data.reference : undefined;
+      const transactionReference =
+        typeof data.transaction === 'object' && data.transaction
+          ? String((data.transaction as Record<string, unknown>).reference || '')
+          : typeof data.transaction === 'string'
+            ? data.transaction
+            : undefined;
       recordLedger('refund.created', {
-        amountMinor: typeof data.amount === 'number' ? data.amount : undefined,
+        amountMinor: refundAmount,
         currency: normalizePaystackCurrency(data.currency),
         status,
-        reference: typeof data.reference === 'string' ? data.reference : undefined,
+        reference: refundReference ?? transactionReference,
       });
+      if (status === 'processed' && refundAmount && transactionReference) {
+        // F13: reconcile a completed refund with entitlements - void the paid
+        // invoice and revert the workspace when the current period's charge was
+        // refunded in full.
+        const invoices = await listTenantInvoices(db, tenantId);
+        const paidInvoice = invoices.find(
+          (inv) => inv.paymentReference === transactionReference || inv.invoiceId === transactionReference,
+        );
+        if (paidInvoice && paidInvoice.status === 'paid') {
+          const voided = { ...paidInvoice, status: 'void' as const };
+          await upsertInvoiceRecord(db, tenantId, voided);
+          recordLedger('invoice.voided', {
+            invoiceId: paidInvoice.invoiceId ?? undefined,
+            reason: 'refunded',
+          });
+          const chargeMinor = paidInvoice.amountPaid || paidInvoice.amountDue;
+          if (refundAmount >= chargeMinor && chargeMinor > 0 && previous.provider === 'paystack') {
+            await updateTenantBillingState(db, tenantId, {
+              status: 'canceled',
+              plan: 'foundation',
+              interval: null,
+              cancelAtPeriodEnd: false,
+              canceledAt: new Date().toISOString(),
+              graceUntil: null,
+              lastPaymentStatus: 'refunded',
+            });
+            await updateTenantPlan(db, tenantId, 'foundation');
+            recordLedger('subscription.canceled', { plan: previous.plan, reason: 'refunded' });
+            recordLedger('plan.downgraded', { from: previous.plan, to: 'foundation', reason: 'refunded' });
+          } else {
+            await updateTenantBillingState(db, tenantId, { lastPaymentStatus: 'refunded' });
+          }
+        }
+      }
       break;
     }
     case 'charge.dispute.create':
@@ -1287,7 +1948,29 @@ async function applyPaystackEvent(
         status: typeof data.resolution === 'string' ? data.resolution : typeof data.status === 'string' ? data.status : undefined,
       });
       if (isOpen) {
+        // F13: an open dispute holds the payment - block entitlement renewal
+        // grace and surface the hold instead of leaving the charge as paid.
+        await updateTenantBillingState(db, tenantId, {
+          status: 'unpaid',
+          lastPaymentStatus: 'disputed',
+          graceUntil: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+        });
         emailSummary = `THREADGLASS Paystack payment dispute opened for workspace ${tenantId}.`;
+      } else {
+        const resolution = typeof data.resolution === 'string' ? data.resolution : '';
+        await updateTenantBillingState(db, tenantId, {
+          status: previous.status === 'unpaid' ? 'active' : previous.status,
+          lastPaymentStatus: resolution.toLowerCase().includes('refund') ? 'refunded' : previous.lastPaymentStatus,
+          graceUntil: null,
+        });
+        if (resolution.toLowerCase().includes('refund')) {
+          recordLedger('refund.created', {
+            amountMinor: typeof data.amount === 'number' ? data.amount : undefined,
+            currency: normalizePaystackCurrency(data.currency),
+            status: 'processed',
+            reason: 'dispute_resolution_refund',
+          });
+        }
       }
       break;
     }
@@ -1307,7 +1990,9 @@ async function applyPaystackEvent(
     });
   }
   if (emailSummary) {
-    emailNotifier.enqueue('billing_event', emailSummary);
+    const recipient =
+      previous.billingEmail ?? (typeof data.customer_email === 'string' ? data.customer_email : null) ?? null;
+    emailNotifier.enqueue('billing_event', emailSummary, recipient);
   }
   return {
     outcome,
@@ -1316,17 +2001,136 @@ async function applyPaystackEvent(
   };
 }
 
-function transactionCurrencyRate(currency: PaystackCurrency): number {
-  switch (currency) {
-    case 'NGN':
-      return 1580;
-    case 'GHS':
-      return 15.2;
-    case 'KES':
-      return 129;
-    case 'ZAR':
-      return 18.4;
-    default:
-      return 1;
+
+
+const PURGE_COLLECTIONS = ['evidence', 'auditLogs', 'simulations', 'remediations'];
+
+
+export async function emitRenewalUpcomingReminders(db: StoreDb): Promise<number> {
+  let reminded = 0;
+  try {
+    const tenants = await db.collection('tenants').get();
+    for (const doc of tenants.docs) {
+      const tenantId = doc.id;
+      const billing = await getTenantBillingState(db, tenantId).catch(() => null);
+      if (!billing) continue;
+      if (billing.provider !== 'paystack' || billing.status !== 'active') continue;
+      if (billing.cancelAtPeriodEnd) continue;
+      if (!billing.currentPeriodEnd) continue;
+      const endMs = Date.parse(billing.currentPeriodEnd);
+      if (!Number.isFinite(endMs)) continue;
+      const now = Date.now();
+      if (endMs <= now || endMs > now + 7 * 86_400_000) continue;
+      const dayKey = new Date().toISOString().slice(0, 10);
+      await appendBillingEvent(db, {
+        tenantId,
+        type: 'invoice.upcoming',
+        source: 'system',
+        providerEventId: `renewal-upcoming|${tenantId}|${dayKey}`,
+        summary: `Subscription renewal upcoming: ${billing.currentPeriodEnd}.`,
+        data: { currentPeriodEnd: billing.currentPeriodEnd, plan: billing.plan },
+      });
+      emailNotifier.enqueue(
+        'billing_event',
+        `THREADGLASS subscription renewal for workspace ${tenantId} is due ${billing.currentPeriodEnd}.`,
+        billing.billingEmail ?? null,
+      );
+      reminded += 1;
+    }
+  } catch {
+    return reminded;
   }
+  return reminded;
+}
+
+export async function purgeAgedRecords(db: StoreDb): Promise<number> {
+  let purged = 0;
+  try {
+    const tenants = await db.collection('tenants').get();
+    for (const doc of tenants.docs) {
+      const tenantId = doc.id;
+      const data = doc.data() as Record<string, unknown>;
+      const retentionDays = typeof data.retentionDays === 'number' && data.retentionDays > 0 ? data.retentionDays : 365;
+      const cutoffMs = Date.now() - retentionDays * 86_400_000;
+      for (const collection of PURGE_COLLECTIONS) {
+        try {
+          const snap = await db.collection('tenants').doc(tenantId).collection(collection).get();
+          for (const item of snap.docs) {
+            const itemData = item.data() as Record<string, unknown>;
+            const createdAtMs =
+              typeof itemData.createdAtMs === 'number'
+                ? itemData.createdAtMs
+                : typeof itemData.createdAt === 'string'
+                  ? Date.parse(itemData.createdAt)
+                  : NaN;
+            if (Number.isFinite(createdAtMs) && createdAtMs < cutoffMs) {
+              await db.collection('tenants').doc(tenantId).collection(collection).doc(item.id).delete();
+              purged += 1;
+            }
+          }
+        } catch {
+          /* per-collection purge failures are skipped */
+        }
+      }
+    }
+  } catch {
+    return purged;
+  }
+  return purged;
+}
+
+export async function emitTrialWillEndReminders(db: StoreDb): Promise<number> {
+  let reminded = 0;
+  try {
+    const tenants = await db.collection('tenants').get();
+    for (const doc of tenants.docs) {
+      const tenantId = doc.id;
+      const billing = await getTenantBillingState(db, tenantId).catch(() => null);
+      if (!billing) continue;
+      if (billing.provider !== 'trial' || billing.status !== 'trialing') continue;
+      if (!billing.trialEndsAt) continue;
+      const endMs = Date.parse(billing.trialEndsAt);
+      if (!Number.isFinite(endMs)) continue;
+      const now = Date.now();
+      if (endMs <= now || endMs > now + 3 * 86_400_000) continue;
+      const dayKey = new Date().toISOString().slice(0, 10);
+      const plan = billing.plan;
+      const trialDays = BILLING_CATALOG[plan]?.trialDays ?? 14;
+      await appendBillingEvent(db, {
+        tenantId,
+        type: 'subscription.trial_will_end',
+        source: 'system',
+        providerEventId: `trial-will-end|${tenantId}|${dayKey}`,
+        summary: `Subscription trial ends within 3 days (${billing.trialEndsAt}); workspace reverts to Foundation after ${trialDays} days.`,
+        data: { trialEndsAt: billing.trialEndsAt, plan },
+      });
+      let recipient: string | null = billing.billingEmail ?? null;
+      try {
+        const tenantSnap = await db.collection('tenants').doc(tenantId).get();
+        const ownerId = tenantSnap.exists ? String((tenantSnap.data() as Record<string, unknown>)?.ownerId ?? '') : '';
+        if (!recipient && ownerId) {
+          const userSnap = await db.collection('users').doc(ownerId).get();
+          const userEmail = userSnap.exists ? String((userSnap.data() as Record<string, unknown>)?.email ?? '') : '';
+          if (userEmail) recipient = userEmail;
+        }
+      } catch {
+        recipient = billing.billingEmail ?? null;
+      }
+      emailNotifier.enqueue(
+        'billing_event',
+        `THREADGLASS trial for workspace ${tenantId} ends ${billing.trialEndsAt}; renew to keep ${BILLING_CATALOG[plan]?.name ?? plan} entitlements.`,
+        recipient,
+      );
+      reminded += 1;
+    }
+  } catch {
+    return reminded;
+  }
+  return reminded;
+}
+
+function transactionCurrencyRate(currency: PaystackCurrency): number {
+  // Single fx source: the catalog PAYSTACK_CURRENCIES.rateFromUsd (F17).
+  const def = PAYSTACK_CURRENCIES[currency];
+  return def ? def.rateFromUsd : 1;
 }

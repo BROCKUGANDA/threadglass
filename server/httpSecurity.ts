@@ -7,6 +7,8 @@ export interface SecurityHeaderOptions {
   production?: boolean;
   /** Optional extra connect-src origins (space separated origins). */
   extraConnectSrc?: string;
+  /** Optional extra script-src sources (e.g. CSP hashes for inline JSON-LD). */
+  extraScriptSrc?: string;
 }
 
 export function buildSecurityHeaders(
@@ -24,25 +26,22 @@ export function buildSecurityHeaders(
   };
   if (production) {
     headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains';
-    const connectSrc = [
-      "'self'",
-      'https://*.googleapis.com',
-      'https://*.firebaseio.com',
-      'wss://*.firebaseio.com',
-      'https://*.firebaseapp.com',
-      'https://identitytoolkit.googleapis.com',
-      'https://securetoken.googleapis.com',
-      'https://firestore.googleapis.com',
-    ];
+  }
+  // CSP ships in every environment (dev/staging included); only HSTS is
+  // production-gated.
+  {
+    const connectSrc = ["'self'"];
     if (options.extraConnectSrc) connectSrc.push(options.extraConnectSrc);
+    const scriptSrc = ["'self'"];
+    if (options.extraScriptSrc) scriptSrc.push(options.extraScriptSrc);
     headers['Content-Security-Policy'] = [
       "default-src 'self'",
-      "script-src 'self' https://apis.google.com https://www.gstatic.com https://accounts.google.com",
+      `script-src ${scriptSrc.join(' ')}`,
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
       "font-src 'self' https://fonts.gstatic.com data:",
-      "img-src 'self' data: blob: https://*.googleusercontent.com https://*.gstatic.com",
+      "img-src 'self' data: blob:",
       `connect-src ${connectSrc.join(' ')}`,
-      "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com https://apis.google.com",
+      "frame-src 'none'",
       "worker-src 'self' blob:",
       "object-src 'none'",
       "base-uri 'self'",
@@ -93,12 +92,11 @@ export function isAllowedRequestOrigin(
     }
   }
 
-  if (!host) return false;
-  const expectedHost = host.trim().toLowerCase();
-  if (parsed.host.toLowerCase() !== expectedHost) return false;
-  if (parsed.protocol === 'https:') return true;
-  // Plain HTTP same-host requests are only trusted for local development.
-  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(expectedHost);
+  // Without APP_URL there is no configured allowlist, so the origin is pinned
+  // to loopback development origins only. The request Host header is
+  // attacker-influenced and is never used to decide origin equality.
+  if (parsed.protocol !== 'http:') return false;
+  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(parsed.host.toLowerCase());
 }
 
 /**
@@ -145,12 +143,32 @@ export interface RateLimitDecision {
  * single instance; swap for a shared store (Redis) when horizontally scaling.
  */
 export class FixedWindowRateLimiter {
-  private buckets = new Map<string, { count: number; resetAt: number }>();
+  private buckets = new Map<string, { prev: number; cur: number; start: number }>();
   constructor(
     public readonly limit: number,
     public readonly windowMs: number,
     private readonly maxKeys = 10_000,
   ) {}
+
+  private windowAt(bucket: { prev: number; cur: number; start: number }, now: number): void {
+    // Slide the window counter forward: the previous window's count decays as
+    // the current window progresses so a burst straddling the boundary is
+    // carried into the next window instead of resetting to zero.
+    const elapsed = now - bucket.start;
+    if (elapsed >= this.windowMs) {
+      const whole = Math.floor(elapsed / this.windowMs);
+      bucket.start = bucket.start + whole * this.windowMs;
+      bucket.prev = whole > 1 ? 0 : bucket.cur;
+      bucket.cur = 0;
+    }
+  }
+
+  private effective(bucket: { prev: number; cur: number; start: number }, now: number): number {
+    this.windowAt(bucket, now);
+    const elapsed = Math.max(0, now - bucket.start);
+    const decay = Math.max(0, 1 - elapsed / this.windowMs);
+    return bucket.prev * decay + bucket.cur;
+  }
 
   check(key: string, now: number = Date.now()): RateLimitDecision {
     // Reap expired windows before enforcing the key cap, then never evict a
@@ -159,32 +177,61 @@ export class FixedWindowRateLimiter {
     if (this.buckets.size >= this.maxKeys) this.prune(now);
     let effectiveKey = key;
     let bucket = this.buckets.get(effectiveKey);
-    if (!bucket || now >= bucket.resetAt) {
-      if (this.buckets.size >= this.maxKeys && !this.buckets.has(effectiveKey)) {
+    if (!bucket) {
+      if (this.buckets.size >= this.maxKeys) {
+        if (this.buckets.size >= this.maxKeys + 1) {
+          // No room even for the shared overflow bucket: reject cleanly instead
+          // of growing without bound.
+          return {
+            allowed: false,
+            limit: this.limit,
+            remaining: 0,
+            retryAfterSeconds: Math.max(1, Math.ceil(this.windowMs / 1000)),
+            resetAt: now + this.windowMs,
+          };
+        }
         effectiveKey = '__overflow__';
         bucket = this.buckets.get(effectiveKey);
       }
-      if (!bucket || now >= bucket.resetAt) {
-        bucket = { count: 0, resetAt: now + this.windowMs };
+      if (!bucket) {
+        bucket = { prev: 0, cur: 0, start: now };
         this.buckets.set(effectiveKey, bucket);
       }
     }
-    if (bucket.count >= this.limit) {
+    let score = this.effective(bucket, now);
+    let resetAt = bucket.start + this.windowMs;
+    if (score >= this.limit && effectiveKey === '__overflow__' && !this.buckets.has(key)) {
+      // The shared overflow bucket is saturated by a key flood: give this
+      // first-time key its own budget instead of sharing the exhausted bucket,
+      // evicting saturated buckets first so live legitimate budgets survive.
+      this.prune(now);
+      while (this.buckets.size >= this.maxKeys + 1) {
+        const victim = this.pickSaturated(now) ?? this.oldestOverall(now);
+        if (!victim) break;
+        this.buckets.delete(victim);
+      }
+      effectiveKey = key;
+      bucket = { prev: 0, cur: 0, start: now };
+      this.buckets.set(effectiveKey, bucket);
+      score = this.effective(bucket, now);
+      resetAt = bucket.start + this.windowMs;
+    }
+    if (score >= this.limit) {
       return {
         allowed: false,
         limit: this.limit,
         remaining: 0,
-        retryAfterSeconds: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)),
-        resetAt: bucket.resetAt,
+        retryAfterSeconds: Math.max(1, Math.ceil((resetAt - now) / 1000)),
+        resetAt,
       };
     }
-    bucket.count += 1;
+    bucket.cur += 1;
     return {
       allowed: true,
       limit: this.limit,
-      remaining: Math.max(0, this.limit - bucket.count),
+      remaining: Math.max(0, this.limit - Math.ceil(score + 1)),
       retryAfterSeconds: 0,
-      resetAt: bucket.resetAt,
+      resetAt,
     };
   }
 
@@ -199,8 +246,32 @@ export class FixedWindowRateLimiter {
 
   private prune(now: number): void {
     for (const [key, bucket] of this.buckets) {
-      if (now >= bucket.resetAt) this.buckets.delete(key);
+      if (now >= bucket.start + this.windowMs) this.buckets.delete(key);
     }
+  }
+
+  private pickSaturated(now: number): string | null {
+    let oldestKey: string | null = null;
+    let oldestStart = Infinity;
+    for (const [key, bucket] of this.buckets) {
+      if (this.effective(bucket, now) >= this.limit && bucket.start < oldestStart) {
+        oldestStart = bucket.start;
+        oldestKey = key;
+      }
+    }
+    return oldestKey;
+  }
+
+  private oldestOverall(now: number): string | null {
+    let oldestKey: string | null = null;
+    let oldestStart = Infinity;
+    for (const [key, bucket] of this.buckets) {
+      if (bucket.start < oldestStart) {
+        oldestStart = bucket.start;
+        oldestKey = key;
+      }
+    }
+    return oldestKey;
   }
 }
 
@@ -265,7 +336,7 @@ export function collectStartupWarnings(
   }
   if (env.NODE_ENV !== 'production') {
     warnings.push(
-      'NODE_ENV is not "production": Vite dev middleware will serve the SPA and strict CSP/HSTS headers are disabled.',
+      'NODE_ENV is not "production": Vite dev middleware will serve the SPA and strict HSTS headers are disabled (CSP is always on).',
     );
   } else {
     const appUrl = env.APP_URL;
@@ -282,13 +353,17 @@ export function collectStartupWarnings(
     }
     if (!appUrlValid) {
       warnings.push(
-        'APP_URL is not set to a valid absolute URL: API origin checks fall back to the request Host header.',
+        'APP_URL is not set to a valid absolute URL: API origin checks reject non-loopback origins.',
       );
     }
   }
   if (env.TRUST_PROXY !== '1' && env.TRUST_PROXY !== 'true') {
     warnings.push(
       'TRUST_PROXY is not enabled: behind Cloud Run or a reverse proxy all clients share one rate-limit bucket.',
+    );
+  } else if (!env.THREADGLASS_TRUSTED_PROXY_PEERS) {
+    warnings.push(
+      'TRUST_PROXY is enabled but THREADGLASS_TRUSTED_PROXY_PEERS is empty: X-Forwarded-For is ignored, so all clients share one rate-limit bucket.',
     );
   }
   return warnings;

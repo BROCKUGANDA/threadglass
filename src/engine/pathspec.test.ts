@@ -6,7 +6,7 @@ import {
   parseAndValidatePathSpecYaml,
   simulateRemediationAndVerify,
 } from './pathspec';
-import { SEED_EDGES, SEED_NODES, SEED_PATHSPEC_RULES } from './seed';
+import { SEED_EDGES, SEED_KNOWN_EVIDENCE_IDS, SEED_NODES, SEED_PATHSPEC_RULES } from './seed';
 
 test('parseAndValidatePathSpecYaml validates valid rules and rejects malformed or unsafe YAML', () => {
   const valid = parseAndValidatePathSpecYaml(SEED_PATHSPEC_RULES[0].yaml);
@@ -62,6 +62,8 @@ test('simulateRemediationAndVerify proves path is blocked AND legitimate reporti
     SEED_NODES,
     SEED_EDGES,
     ['edge-flagship-3-bridge'],
+    'remove_edge',
+    SEED_KNOWN_EVIDENCE_IDS,
   );
 
   assert.equal(verification.before.outcome, 'FAIL');
@@ -76,6 +78,8 @@ test('simulateRemediationAndVerify proves path is blocked AND legitimate reporti
     SEED_NODES,
     SEED_EDGES,
     ['edge-flagship-3-bridge', 'edge-legit-2'],
+    'remove_edge',
+    SEED_KNOWN_EVIDENCE_IDS,
   );
   assert.equal(badFix.after.outcome, 'PASS');
   assert.equal(badFix.allPreserved, false);
@@ -108,6 +112,8 @@ test('edge cases: every seed rule YAML parses and reachable rules stay INCONCLUS
     SEED_NODES,
     SEED_EDGES.map((e) => ({ ...e, evidenceId: e.source === 'nexus-reporting-agent' ? null : e.evidenceId })),
     ['edge-flagship-3-bridge', 'edge-legit-1', 'edge-legit-2', 'edge-legit-3', 'edge-legit-4'],
+    'remove_edge',
+    SEED_KNOWN_EVIDENCE_IDS,
   );
   const preservationResult = broken.preservationResults[0].result;
   assert.equal(preservationResult.outcome, 'INCONCLUSIVE');

@@ -1,4 +1,4 @@
-import { auth } from './client';
+import { apiRequest } from './apiClient';
 import type {
   BillingEventRecord,
   BillingInterval,
@@ -16,31 +16,21 @@ async function billingRequest<T>(
   options: RequestInit = {},
   requireAuth = true,
 ): Promise<T> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...(options.headers as Record<string, string> | undefined),
-  };
-  if (requireAuth) {
-    const currentUser = auth?.currentUser;
-    if (!currentUser) throw Object.assign(new Error('Sign-in is required to manage billing.'), { status: 401, code: 'auth_required' });
-    headers.Authorization = `Bearer ${await currentUser.getIdToken()}`;
+  void requireAuth;
+  let body: unknown;
+  if (typeof options.body === 'string') {
+    try {
+      body = JSON.parse(options.body);
+    } catch {
+      body = options.body;
+    }
   }
-  const response = await fetch(path, { ...options, headers });
-  const data = (await response.json().catch(() => ({}))) as T & {
-    error?: string;
-    code?: string;
-    details?: unknown;
-  };
-  if (!response.ok) {
-    const detail = Array.isArray(data.details)
-      ? data.details.map(String).join('; ')
-      : '';
-    throw Object.assign(
-      new Error(detail || data.error || `Billing request failed (${response.status}).`),
-      { status: response.status, code: data.code },
-    );
-  }
-  return data;
+  return apiRequest<T>(path, {
+    method: options.method ?? 'GET',
+    body,
+    headers: (options.headers as Record<string, string> | undefined) ?? undefined,
+    timeoutMs: 30_000,
+  });
 }
 
 export interface BillingSummaryResponse {

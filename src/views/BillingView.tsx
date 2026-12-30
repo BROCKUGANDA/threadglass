@@ -46,7 +46,7 @@ import {
   verifyBillingPayment,
   type BillingSummaryResponse,
   type PaystackCheckoutResponse,
-} from '../firebase/billingApi';
+} from '../lib/billingApi';
 
 const STATUS_LABELS: Record<BillingStatus, string> = {
   none: 'No subscription',
@@ -99,7 +99,7 @@ function daysUntil(iso: string | null | undefined): number | null {
 }
 
 export const BillingView: React.FC = () => {
-  const { activeTenant, user, showToast, nodes, rules } = useWorkspace();
+  const { activeTenant, user, showToast, nodes, rules, syncTenantPlan } = useWorkspace();
   const [summary, setSummary] = useState<BillingSummaryResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -128,6 +128,9 @@ export const BillingView: React.FC = () => {
         setSummary(next);
         setError(null);
         if (next.billing.interval) setInterval(next.billing.interval);
+        // Keep client-side feature gates aligned with the server's effective plan
+        // (trials, expiry, webhook-driven changes).
+        if (next.plan !== activeTenant.plan) syncTenantPlan(next.plan);
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unable to load billing summary.';
         if (!silent) setError(message);
@@ -135,7 +138,7 @@ export const BillingView: React.FC = () => {
         if (!silent) setLoading(false);
       }
     },
-    [activeTenant.id, isLocalTenant, user],
+    [activeTenant.id, activeTenant.plan, isLocalTenant, syncTenantPlan, user],
   );
 
   useEffect(() => {
@@ -240,7 +243,11 @@ export const BillingView: React.FC = () => {
   const paystackMode = summary?.paystack.mode ?? 'unconfigured';
   const paystackWebhookConfigured = summary?.paystack.webhookConfigured ?? false;
   const trialAvailable = Boolean(summary?.trialAvailable);
-  const trialDays = summary?.trialDays ?? BILLING_CATALOG.professional.trialDays;
+  const trialDays =
+    BILLING_CATALOG[effectivePlan]?.trialDays ?? summary?.trialDays ?? BILLING_CATALOG.professional.trialDays;
+  const firstPaidPlan: TenantPlan =
+    BILLING_PLAN_ORDER.find((p) => BILLING_CATALOG[p].paid) ?? 'professional';
+  const paidTrialDays = BILLING_CATALOG[firstPaidPlan].trialDays;
   const periodEndMs = billing?.currentPeriodEnd ? Date.parse(billing.currentPeriodEnd) : NaN;
   const activePaid =
     billing?.provider === 'paystack' &&
@@ -254,6 +261,9 @@ export const BillingView: React.FC = () => {
     periodEndMs > Date.now();
   const hasActiveAccess = activePaid || activeTrial;
   const planIndex = BILLING_PLAN_ORDER.indexOf(effectivePlan);
+  const annualToggleSavingsPct = computeQuote(effectivePlan, 'year', 0, currency).annualSavingsPercent;
+  const annualToggleLabel =
+    annualToggleSavingsPct > 0 ? `Annual · save ${annualToggleSavingsPct}%` : 'Annual';
   const periodDaysLeft = daysUntil(billing?.currentPeriodEnd);
   const trialDaysLeft = daysUntil(billing?.trialEndsAt);
 
@@ -326,7 +336,10 @@ export const BillingView: React.FC = () => {
           plan: target,
           interval,
         });
-        showToast('success', `${trialDays}-day trial started. Access ends ${formatDate(result.trialEndsAt)}.`);
+        showToast(
+          'success',
+          `${BILLING_CATALOG[target].trialDays}-day trial started. Access ends ${formatDate(result.trialEndsAt)}.`,
+        );
         await loadSummary(true);
       },
       'Could not start the trial.',
@@ -468,8 +481,10 @@ export const BillingView: React.FC = () => {
           <div className="flex items-start gap-2 leading-relaxed">
             <AlertTriangle className="w-4 h-4 text-[#E99A65] shrink-0 mt-0.5" />
             <span>
-              Paystack is not configured on this deployment yet. Plan entitlements and the 14-day trial are still
-              enforced; contact AI AZIMARA to activate live Paystack checkout.
+              Paystack is not configured on this deployment yet.{' '}
+              {trialDays > 0
+                ? `Plan entitlements and the ${trialDays}-day trial are still enforced; contact AI AZIMARA to activate live Paystack checkout.`
+                : 'Plan entitlements are still enforced; contact AI AZIMARA to activate live Paystack checkout.'}
             </span>
           </div>
           <a
@@ -734,7 +749,7 @@ export const BillingView: React.FC = () => {
             <h2 className="text-lg font-display font-semibold text-[#E9E7DF]">Plans</h2>
             <p className="text-xs text-[#A3B1AC] mt-1">
               Upgrade, downgrade or select billing currency. Paid plans are settled through Paystack; first-time
-              workspaces can start a {trialDays}-day trial.
+              workspaces can start a {paidTrialDays}-day trial.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 self-start">
@@ -760,7 +775,7 @@ export const BillingView: React.FC = () => {
                     interval === option ? 'bg-[#182326] text-[#E9E7DF]' : 'text-[#A3B1AC] hover:text-[#E9E7DF]'
                   }`}
                 >
-                  {option === 'month' ? 'Monthly' : 'Annual · save 17%'}
+                  {option === 'month' ? 'Monthly' : annualToggleLabel}
                 </button>
               ))}
             </div>
@@ -780,7 +795,7 @@ export const BillingView: React.FC = () => {
               : plan === 'foundation'
                 ? 'Downgrade to Foundation'
                 : canTrialThis
-                  ? `Start ${trialDays}-day trial`
+                  ? `Start ${definition.trialDays}-day trial`
                   : hasActiveAccess
                     ? higher || storedPlan !== plan
                       ? `Switch to ${definition.name} with Paystack`
@@ -831,7 +846,8 @@ export const BillingView: React.FC = () => {
                   </div>
                   {definition.paid && interval === 'year' && (
                     <div className="text-[11px] text-[#BCE4D3] mt-1">
-                      {formatCurrencyMinor(Math.round(quote.totalMinor / 12), currency)}/mo equivalent · save 17%
+                      {formatCurrencyMinor(Math.round(quote.totalMinor / 12), currency)}/mo equivalent
+                      {quote.annualSavingsPercent > 0 ? ` · save ${quote.annualSavingsPercent}%` : ''}
                     </div>
                   )}
                   {definition.paid && (

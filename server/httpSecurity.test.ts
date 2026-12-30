@@ -18,7 +18,8 @@ test('security headers include baseline hardening and production CSP/HSTS', () =
   assert.equal(dev['Referrer-Policy'], 'strict-origin-when-cross-origin');
   assert.ok(dev['Permissions-Policy']?.includes('camera=()'));
   assert.equal(dev['Strict-Transport-Security'], undefined);
-  assert.equal(dev['Content-Security-Policy'], undefined);
+  // CSP ships in every environment; only HSTS is production-gated.
+  assert.ok(dev['Content-Security-Policy']?.includes("default-src 'self'"));
 
   const prod = buildSecurityHeaders({ production: true });
   assert.ok(prod['Strict-Transport-Security']?.includes('max-age=31536000'));
@@ -52,9 +53,11 @@ test('origin guard allows same-host and APP_URL but blocks cross-site and null o
     isAllowedRequestOrigin('https://evil.example', 'evil.example', 'https://app.threadglass.io'),
     false,
   );
-  // Without APP_URL, plain HTTP on a non-loopback host is rejected.
+  // Without APP_URL, non-loopback origins are rejected: the request Host header
+  // is attacker-influenced and is never used to decide origin equality.
   assert.equal(isAllowedRequestOrigin('http://app.example.com', 'app.example.com'), false);
-  assert.equal(isAllowedRequestOrigin('https://app.example.com', 'app.example.com'), true);
+  assert.equal(isAllowedRequestOrigin('https://app.example.com', 'app.example.com'), false);
+  assert.equal(isAllowedRequestOrigin('https://evil.example', 'evil.example'), false);
 });
 
 test('parsePositiveIntEnv and parseBooleanFlag reject malformed values safely', () => {
@@ -122,6 +125,7 @@ test('startup warnings flag missing configuration without leaking secrets', () =
     APP_URL: 'https://threadglass.example.com',
     GEMINI_API_KEY: 'configured',
     TRUST_PROXY: '1',
+    THREADGLASS_TRUSTED_PROXY_PEERS: '10.0.0.0/8',
     RESEND_API_KEY: 're_123',
     EMAIL_TO: 'security@example.com',
   });

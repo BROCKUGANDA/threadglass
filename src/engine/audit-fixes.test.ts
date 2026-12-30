@@ -20,6 +20,7 @@ import { calculateNodeRisk, deriveFindingsFromGraph } from './risk';
 import {
   SEED_EDGES,
   SEED_INTEGRATIONS,
+  SEED_KNOWN_EVIDENCE_IDS,
   SEED_NODES,
   SEED_PATHSPEC_RULES,
   SEED_REMEDIATIONS,
@@ -85,7 +86,9 @@ test('compliance controls use real rule ids, fix zero-connector and ISO A.5.15 e
   const latestResults = Object.fromEntries(
     SEED_PATHSPEC_RULES.map((r) => [
       r.id,
-      evaluatePathSpecRule(r, SEED_NODES, SEED_EDGES, {}),
+      evaluatePathSpecRule(r, SEED_NODES, SEED_EDGES, {
+        knownEvidenceIds: SEED_KNOWN_EVIDENCE_IDS as Set<string>,
+      }),
     ]),
   );
   const base = evaluateComplianceFrameworks({
@@ -129,6 +132,7 @@ test('compliance controls use real rule ids, fix zero-connector and ISO A.5.15 e
       r.id,
       evaluatePathSpecRule(r, SEED_NODES, SEED_EDGES, {
         mitigatedEdgeIds: ['edge-flagship-3-bridge'],
+        knownEvidenceIds: SEED_KNOWN_EVIDENCE_IDS as Set<string>,
       }),
     ]),
   );
@@ -318,7 +322,9 @@ test('snapshot capture/diff ignores resolved findings and reports new findings a
   const latestResults = Object.fromEntries(
     SEED_PATHSPEC_RULES.map((r) => [
       r.id,
-      evaluatePathSpecRule(r, SEED_NODES, SEED_EDGES, {}),
+      evaluatePathSpecRule(r, SEED_NODES, SEED_EDGES, {
+        knownEvidenceIds: SEED_KNOWN_EVIDENCE_IDS as Set<string>,
+      }),
     ]),
   );
   const base = captureWorkspaceSnapshot({
@@ -456,8 +462,15 @@ severity: high
     edges[0],
     { ...edges[1], evidenceId: 'ev-ok' },
     edges[2],
-  ]);
+  ], { knownEvidenceIds: new Set(['ev', 'ev-ok']) });
   assert.equal(confirmed.outcome, 'PASS');
+  // An evidence id outside the known collection is never credited.
+  const unknown = evaluatePathSpecRule(rule, nodes, [
+    edges[0],
+    { ...edges[1], evidenceId: 'ev-fake' },
+    edges[2],
+  ]);
+  assert.equal(unknown.outcome, 'INCONCLUSIVE');
 
   const remediation = simulateRemediationAndVerify(
     rule,
@@ -473,6 +486,7 @@ severity: high
     [edges[0], { ...edges[1], evidenceId: 'ev-ok' }, edges[2]],
     ['bc', 'cd'],
     'restrict_scope',
+    new Set(['ev', 'ev-ok']),
   );
   assert.equal(remediation.action, 'restrict_scope');
   assert.equal(remediation.baselinePreservationPassed, true);

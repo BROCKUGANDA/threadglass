@@ -263,6 +263,10 @@ export const SEED_EDGES: GraphEdge[] = [
   mkEdge('growth-campaign-agent', 'internal-docs-wiki', 'READS', 'notion:brand_guidelines', 'staging', 'Notion', true, 'confirmed'),
 ];
 
+export const SEED_KNOWN_EVIDENCE_IDS: ReadonlySet<string> = new Set(
+  SEED_EDGES.map((e) => e.evidenceId).filter((id): id is string => Boolean(id)),
+);
+
 export const SEED_PATHSPEC_RULES: PathSpecRule[] = [
   {
     id: 'deny-reporting-agent-prod-ledger',

@@ -22,7 +22,7 @@ import { TenantWorkspace } from '../engine/types';
 export const AdministrationView: React.FC = () => {
   const {
     user,
-    firebaseReachable,
+    apiReachable,
     handleSignIn,
     handleSignOut,
     tenants,
@@ -41,7 +41,8 @@ export const AdministrationView: React.FC = () => {
     hasPermission,
   } = useWorkspace();
   const canManageSettings = hasPermission('manage_members');
-  const planEntitlements = getPlanEntitlements(activeTenant.plan);
+  const planEntitlements = getPlanEntitlements((activeTenant as any).effectivePlan ?? activeTenant.plan);
+  const aiAnalystOn = planEntitlements.aiAnalyst && activeTenant.aiEnabled;
 
   const handleResetLocalState = () => {
     if (
@@ -121,7 +122,7 @@ export const AdministrationView: React.FC = () => {
               Organization Workspaces
             </div>
             <span className="text-[11px] font-mono text-[#BCE4D3]">
-              {firebaseReachable ? 'Firestore Connected' : 'Local Mode'}
+              {apiReachable ? 'API Connected' : 'Offline Mode'}
             </span>
           </div>
 
@@ -223,7 +224,7 @@ export const AdministrationView: React.FC = () => {
               <div className="text-[11px] font-mono text-[#A3B1AC]">
                 {user
                   ? `UID: ${user.uid.slice(0, 12)}… · Cloud Persistence Active`
-                  : 'Sign in with Google to save workspaces & PathSpec rules to Firestore'}
+                  : 'Sign in to save workspaces & PathSpec rules to the cloud'}
               </div>
             </div>
             {user ? (
@@ -242,7 +243,7 @@ export const AdministrationView: React.FC = () => {
                 disabled={signingBusy}
                 className="px-3 py-1.5 rounded bg-[#E99A65] text-[#0B1012] font-semibold shrink-0 whitespace-nowrap disabled:opacity-40"
               >
-                Sign in with Google
+                Sign in
               </button>
             )}
           </div>
@@ -311,14 +312,16 @@ export const AdministrationView: React.FC = () => {
                     ? 'Requires Owner or CISO role'
                     : undefined
               }
-              onClick={() => handleToggleSetting({ aiEnabled: !activeTenant.aiEnabled })}
+              onClick={() =>
+                handleToggleSetting({ aiEnabled: planEntitlements.aiAnalyst && !activeTenant.aiEnabled })
+              }
               className={`px-3 py-1.5 rounded font-mono text-[11px] font-semibold ${
-                activeTenant.aiEnabled && planEntitlements.aiAnalyst
+                aiAnalystOn
                   ? 'bg-[#BCE4D3] text-[#0B1012]'
                   : 'border border-[#293638] text-[#A3B1AC]'
               } disabled:opacity-40`}
             >
-              {planEntitlements.aiAnalyst ? (activeTenant.aiEnabled ? 'ENABLED' : 'DISABLED') : 'PRO+'}
+              {planEntitlements.aiAnalyst ? (aiAnalystOn ? 'ENABLED' : 'DISABLED') : 'PRO+'}
             </button>
           </div>
 

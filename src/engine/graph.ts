@@ -358,6 +358,12 @@ export function detectCircularDelegations(
   const nodeMap = new Map((nodes ?? []).map((n) => [n.id, n]));
   const cycles: string[][] = [];
   const seenCycleKeys = new Set<string>();
+  // Fan-out guard: identity->identity DFS resets its on-stack set on backtrack,
+  // so a high out-degree bundle explodes before the depth/cycle caps return.
+  // Budgeting edge examinations bounds every start node's traversal up front.
+  const maxStepsPerStart = 1024;
+  const maxStepsTotal = 16384;
+  let totalSteps = 0;
 
   const canonicalCycleKey = (seq: string[]): string => {
     // Rotation-invariant key: same loop reported from any entry node dedupes,
@@ -374,10 +380,15 @@ export function detectCircularDelegations(
     if (!startNode || startNode.kind !== 'identity') continue;
     const stack: string[] = [startNode.id];
     const visitedOnStack = new Set<string>([startNode.id]);
+    let stepsThisStart = 0;
 
     const walk = (curr: string, depth: number) => {
       if (depth > 5 || cycles.length >= 10) return;
+      if (stepsThisStart >= maxStepsPerStart || totalSteps >= maxStepsTotal) return;
       for (const edge of adj.get(curr) ?? []) {
+        stepsThisStart += 1;
+        totalSteps += 1;
+        if (stepsThisStart >= maxStepsPerStart || totalSteps >= maxStepsTotal) return;
         const targetNode = nodeMap.get(edge.target);
         if (!targetNode || targetNode.kind !== 'identity') continue;
         if (edge.target === startNode.id) {

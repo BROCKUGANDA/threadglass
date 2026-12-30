@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
-import type { Firestore } from 'firebase-admin/firestore';
+import type { StoreDb } from './store.ts';
 import { parsePositiveIntEnv } from './httpSecurity.ts';
 
-let sharedEmailDb: Firestore | null = null;
+let sharedEmailDb: StoreDb | null = null;
 
-/** Enables the multi-instance Firestore-backed email queue when Admin is configured. */
-export function configureSharedEmailQueue(db: Firestore | null): void {
+/** Enables the shared store-backed email queue when the database is configured. */
+export function configureSharedEmailQueue(db: StoreDb | null): void {
   sharedEmailDb = db;
 }
 
@@ -24,6 +24,7 @@ export interface EmailEvent {
   createdAt: string;
   summary: string;
   recipient: string | null;
+  correlationId?: string | null;
   status: EmailEventStatus;
   attempts: number;
   lastError: string | null;
@@ -70,7 +71,12 @@ function readEnv(name: string): string | undefined {
 }
 
 export interface EmailNotifier {
-  enqueue(type: EmailEventType, summary: string, recipient?: string | null): EmailEvent;
+  enqueue(
+    type: EmailEventType,
+    summary: string,
+    recipient?: string | null,
+    correlationId?: string | null,
+  ): EmailEvent;
   start(): void;
   stop(): void;
   flushOnce(): Promise<{ attempted: number; sent: number; failed: number; skipped: number }>;
@@ -168,7 +174,7 @@ export function createEmailNotifier(): EmailNotifier {
     }
   }
 
-  async function reserveSharedSend(db: Firestore, now: number): Promise<boolean> {
+  async function reserveSharedSend(db: StoreDb, now: number): Promise<boolean> {
     const ref = db.collection('emailState').doc('budget');
     return db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
@@ -192,7 +198,9 @@ export function createEmailNotifier(): EmailNotifier {
     if (!db || flushing) return result;
     flushing = true;
     try {
-      const reason = misconfiguredReason();
+      // F14: only a missing API key blocks delivery outright; a missing ops
+      // fallback recipient must not block customer-addressed billing mail.
+      const reason = apiKey() ? null : 'RESEND_API_KEY is not configured.';
       const controlSnap = await db.collection('emailState').doc('control').get();
       const sharedPaused = paused || controlSnap.data()?.paused === true;
       if (sharedPaused) {
@@ -207,7 +215,7 @@ export function createEmailNotifier(): EmailNotifier {
         .get();
       const docs = pendingSnap.docs
         .slice()
-        .sort((a, b) => Number(a.data().createdAtMs ?? 0) - Number(b.data().createdAtMs ?? 0))
+        .sort((a, b) => Number(a.data()?.createdAtMs ?? 0) - Number(b.data()?.createdAtMs ?? 0))
         .slice(0, batchCap);
       for (const docSnap of docs) {
         const ref = docSnap.ref;
@@ -286,7 +294,9 @@ export function createEmailNotifier(): EmailNotifier {
     }
     flushing = true;
     try {
-      const reason = misconfiguredReason();
+      // F14: only a missing API key blocks delivery outright; a missing ops
+      // fallback recipient must not block customer-addressed billing mail.
+      const reason = apiKey() ? null : 'RESEND_API_KEY is not configured.';
       const pending = events.filter((e) => e.status === 'pending');
       const pendingTotal = pending.length;
       for (const event of pending.slice(0, batchCap)) {
@@ -335,7 +345,7 @@ export function createEmailNotifier(): EmailNotifier {
   }
 
   return {
-    enqueue(type, summary, recipient) {
+    enqueue(type, summary, recipient, correlationId) {
       const event: EmailEvent = {
         id: `evt-${createHash('sha256')
           .update(`${type}:${summary}:${isoNow()}:${Math.random()}`)
@@ -345,6 +355,7 @@ export function createEmailNotifier(): EmailNotifier {
         createdAt: isoNow(),
         summary: truncate(summary, 2000),
         recipient: recipient ?? null,
+        correlationId: correlationId ?? null,
         status: 'pending',
         attempts: 0,
         lastError: null,
@@ -387,6 +398,7 @@ export function createEmailNotifier(): EmailNotifier {
         const queued: string[] = [];
         for (const docSnap of snap.docs) {
           const data = docSnap.data();
+          if (!data) continue;
           if (data.status !== 'failed' && data.status !== 'pending' && data.status !== 'sending') continue;
           if (eventIds && eventIds.length > 0 && !eventIds.includes(docSnap.id)) continue;
           await docSnap.ref.update({ status: 'pending', attempts: 0, lastError: null });

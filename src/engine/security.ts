@@ -25,12 +25,90 @@ const SECRET_PATTERN_SOURCES: Array<{ source: string; flags: string }> = [
   { source: String.raw`(Bearer\s+[A-Za-z0-9\-._~+/]+=*)`, flags: 'gi' },
   { source: String.raw`\bBasic\s+[A-Za-z0-9+/=]{12,}`, flags: 'gi' },
   {
-    source: String.raw`\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token)\s*[:=]\s*["']?[^\s"',;]{6,}`,
+    source: String.raw`\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token)\s*[:=]\s*["']?[^\s"']{4,}["']?`,
     flags: 'gi',
   },
 ];
 
 const ZERO_WIDTH_CHARS = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g;
+
+const HOMOGLYPH_FOLD: Readonly<Record<string, string>> = {
+  '\u0131': 'i',
+  '\u0261': 'g',
+  '\u0391': 'a',
+  '\u0399': 'i',
+  '\u039a': 'k',
+  '\u039c': 'm',
+  '\u039d': 'n',
+  '\u039f': 'o',
+  '\u03a1': 'p',
+  '\u03a4': 't',
+  '\u03a7': 'x',
+  '\u03b1': 'a',
+  '\u03b2': 'b',
+  '\u03b5': 'e',
+  '\u03b7': 'n',
+  '\u03b9': 'i',
+  '\u03ba': 'k',
+  '\u03bc': 'u',
+  '\u03bd': 'v',
+  '\u03bf': 'o',
+  '\u03c1': 'p',
+  '\u03c2': 's',
+  '\u03c4': 't',
+  '\u03c5': 'u',
+  '\u03c7': 'x',
+  '\u03c9': 'w',
+  '\u0404': 'e',
+  '\u0405': 's',
+  '\u0406': 'i',
+  '\u0407': 'i',
+  '\u0408': 'j',
+  '\u0410': 'a',
+  '\u0412': 'b',
+  '\u0415': 'e',
+  '\u041a': 'k',
+  '\u041c': 'm',
+  '\u041d': 'n',
+  '\u041e': 'o',
+  '\u0420': 'p',
+  '\u0421': 'c',
+  '\u0422': 't',
+  '\u0423': 'y',
+  '\u0425': 'x',
+  '\u0430': 'a',
+  '\u0432': 'b',
+  '\u0435': 'e',
+  '\u043a': 'k',
+  '\u043c': 'm',
+  '\u043d': 'n',
+  '\u043e': 'o',
+  '\u0440': 'p',
+  '\u0441': 'c',
+  '\u0442': 't',
+  '\u0443': 'y',
+  '\u0445': 'x',
+  '\u0454': 'e',
+  '\u0455': 's',
+  '\u0456': 'i',
+  '\u0457': 'i',
+  '\u0458': 'j',
+  '\u04cf': 'i',
+};
+
+/** Fold script homoglyphs (Cyrillic/Greek lookalikes) to ASCII so directive
+ * patterns match directive-like text regardless of script. NFKC cannot fold
+ * non-compatibility homoglyphs such as Cyrillic і, so matching runs on the
+ * folded copy while edits land on the original text at identical offsets.
+ */
+function foldHomoglyphs(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    out += HOMOGLYPH_FOLD[ch] ?? ch;
+  }
+  return out;
+}
 
 export function sanitizeUntrustedMetadata(input: string, maxLength = 320): string {
   if (!input) return '';
@@ -44,7 +122,22 @@ export function sanitizeUntrustedMetadata(input: string, maxLength = 320): strin
     .replace(/[ \t]{2,}/g, ' ')
     .trim();
   for (const pattern of INJECTION_PATTERNS) {
-    clean = clean.replace(pattern, '[FILTERED_DIRECTIVE]');
+    // Match on the homoglyph-folded copy so Cyrillic/Greek lookalikes cannot
+    // smuggle directive words past ASCII-only patterns; offsets are identical
+    // because folding is one code unit in, one code unit out.
+    const folded = foldHomoglyphs(clean);
+    const reFlags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
+    const re = new RegExp(pattern.source, reFlags);
+    const spans: Array<[number, number]> = [];
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(folded)) !== null) {
+      spans.push([match.index, match.index + match[0].length]);
+      if (match[0].length === 0) re.lastIndex += 1;
+    }
+    for (let i = spans.length - 1; i >= 0; i -= 1) {
+      const [start, end] = spans[i];
+      clean = `${clean.slice(0, start)}[FILTERED_DIRECTIVE]${clean.slice(end)}`;
+    }
   }
   const capRaw = typeof maxLength === 'number' && Number.isFinite(maxLength) ? Math.floor(maxLength) : 320;
   const cap = Math.max(0, capRaw);

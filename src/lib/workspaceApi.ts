@@ -1,20 +1,11 @@
-import { User } from 'firebase/auth';
-import {
-  auth,
-  collection,
-  db,
-  doc,
-  getDoc,
-  getDocs,
-  handleFirestoreError,
-  limit,
-  OperationType,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-} from './client';
+/**
+ * Workspace cloud persistence client.
+ *
+ * Every cloud read/write is mediated by the THREADGLASS API using the
+ * HttpOnly session cookie; the browser never talks to a database directly.
+ */
+import type { AuthUser } from './authClient';
+import { apiRequest as sharedApiRequest } from './apiClient';
 import {
   AuditEvent,
   EvidenceRecord,
@@ -25,51 +16,26 @@ import {
   TenantWorkspace,
 } from '../engine/types';
 import { parseAndValidatePathSpecYaml } from '../engine/pathspec';
-import { computeTamperEvidentHash } from '../engine/security';
 
-export interface CloudWorkspaceSnapshot {
-  tenants: TenantWorkspace[];
-  rules: PathSpecRule[];
-  simulations: SimulationScenario[];
-  remediations: RemediationPlan[];
-  evidence: EvidenceRecord[];
-  auditLogs: AuditEvent[];
-}
-
-async function apiRequest<T>(
-  path: string,
-  options: RequestInit = {},
-): Promise<T> {
-  const currentUser = auth?.currentUser;
-  if (!currentUser) throw new Error('Sign-in is required for cloud workspace operations.');
-  const token = await currentUser.getIdToken();
-  const response = await fetch(path, {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-      ...(options.headers ?? {}),
-    },
-  });
-  const data = (await response.json().catch(() => ({}))) as T & {
-    error?: string;
-    code?: string;
-    details?: unknown;
-  };
-  if (!response.ok) {
-    const detail = Array.isArray((data as { details?: unknown }).details)
-      ? (data as { details: unknown[] }).details.map(String).join('; ')
-      : '';
-    throw Object.assign(
-      new Error(detail || data.error || `Cloud request failed (${response.status}).`),
-      { status: response.status, code: data.code },
-    );
+async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+  let body: unknown;
+  if (typeof options.body === 'string') {
+    try {
+      body = JSON.parse(options.body);
+    } catch {
+      body = options.body;
+    }
   }
-  return data;
+  return sharedApiRequest<T>(path, {
+    method: options.method ?? 'GET',
+    body,
+    headers: (options.headers as Record<string, string> | undefined) ?? undefined,
+    timeoutMs: 30_000,
+  });
 }
 
 export async function bootstrapUserAndDefaultTenant(
-  _user: User,
+  _user: AuthUser,
   orgName = 'NORTHSTAR INDUSTRIES',
 ): Promise<TenantWorkspace | null> {
   try {
@@ -85,20 +51,15 @@ export async function bootstrapUserAndDefaultTenant(
 }
 
 export async function createCustomTenant(
-  _user: User,
+  _user: AuthUser,
   orgName: string,
-  plan: TenantWorkspace['plan'],
+  _plan: TenantWorkspace['plan'],
 ): Promise<TenantWorkspace | null> {
-  try {
-    const data = await apiRequest<{ tenant: TenantWorkspace }>('/api/v1/tenants', {
-      method: 'POST',
-      body: JSON.stringify({ name: orgName.slice(0, 120), plan }),
-    });
-    return data.tenant;
-  } catch (error) {
-    if ((error as { status?: number }).status === 403) throw error;
-    throw error;
-  }
+  const data = await apiRequest<{ tenant: TenantWorkspace }>('/api/v1/tenants', {
+    method: 'POST',
+    body: JSON.stringify({ name: orgName.slice(0, 120) }),
+  });
+  return data.tenant;
 }
 
 export async function loadUserTenants(_uid: string): Promise<TenantWorkspace[]> {
@@ -138,77 +99,47 @@ export async function savePathSpecRuleToCloud(
 
 export async function saveSimulationToCloud(
   tenantId: string,
-  uid: string,
+  _uid: string,
   sim: SimulationScenario,
   reachableCount: number,
   criticalCount: number,
 ): Promise<void> {
-  if (!db) return;
-  const path = `tenants/${tenantId}/simulations/${sim.id}`;
-  try {
-    await setDoc(doc(db, 'tenants', tenantId, 'simulations', sim.id), {
+  await apiRequest(`/api/v1/workspace/${encodeURIComponent(tenantId)}/simulations`, {
+    method: 'POST',
+    body: JSON.stringify({
       id: sim.id,
-      tenantId,
       name: sim.name.slice(0, 140),
       compromisedId: sim.compromisedId.slice(0, 128),
       scenarioType: sim.scenarioType.slice(0, 80),
-      reachableCount,
-      criticalCount,
-      maxHops: sim.maxHops,
+      reachableCount: Math.max(0, Math.min(100_000, Math.round(reachableCount))),
+      criticalCount: Math.max(0, Math.min(100_000, Math.round(criticalCount))),
+      maxHops: Math.min(16, Math.max(1, Math.round(sim.maxHops))),
       mitigatedEdgeIds: sim.mitigatedEdgeIds.slice(0, 50),
-      createdBy: uid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+    }),
+  });
 }
 
 export async function saveRemediationToCloud(
   tenantId: string,
-  uid: string,
+  _uid: string,
   rem: RemediationPlan,
 ): Promise<void> {
-  if (!db) return;
-  const path = `tenants/${tenantId}/remediations/${rem.id}`;
-  try {
-    await setDoc(doc(db, 'tenants', tenantId, 'remediations', rem.id), {
+  await apiRequest(`/api/v1/workspace/${encodeURIComponent(tenantId)}/remediations`, {
+    method: 'POST',
+    body: JSON.stringify({
       id: rem.id,
-      tenantId,
       findingId: rem.findingId.slice(0, 128),
       title: rem.title.slice(0, 160),
       targetEdgeId: rem.targetEdgeId.slice(0, 128),
       proposedAction: rem.proposedAction,
       status: rem.status === 'proposed' || rem.status === 'simulated' ? rem.status : 'proposed',
-      proposedBy: uid,
       idempotencyKey: rem.idempotencyKey.slice(0, 128),
       rollbackPlan: rem.rollbackInstructions.slice(0, 1000),
       beforePathCount: rem.beforePathCount,
       afterPathCount: rem.afterPathCount,
       preservationPassed: rem.preservationChecks.every((c) => c.passed),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
-
-function timestampMillis(value: unknown): number {
-  if (value && typeof value === 'object' && typeof (value as { toMillis?: () => number }).toMillis === 'function') {
-    try {
-      return (value as { toMillis: () => number }).toMillis();
-    } catch {
-      return 0;
-    }
-  }
-  if (typeof value === 'string') {
-    const parsed = Date.parse(value);
-    return Number.isFinite(parsed) ? parsed : 0;
-  }
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  return 0;
+    }),
+  });
 }
 
 export async function appendAuditAndEvidenceToCloud(
@@ -247,37 +178,43 @@ export async function updateRemediationTransitionInCloud(
   remId: string,
   transition: RemediationCloudTransition,
 ): Promise<void> {
-  if (!db) return;
-  const path = `tenants/${tenantId}/remediations/${remId}`;
   const fields: Record<string, unknown> = {
     status: transition.status,
-    updatedAt: serverTimestamp(),
   };
-  if (transition.approvedByUid !== undefined) fields.approvedBy = transition.approvedByUid.slice(0, 128);
-  if (transition.beforePathCount !== undefined) fields.beforePathCount = Math.max(0, Math.min(10000, Math.round(transition.beforePathCount)));
-  if (transition.afterPathCount !== undefined) fields.afterPathCount = Math.max(0, Math.min(10000, Math.round(transition.afterPathCount)));
-  if (transition.preservationPassed !== undefined) fields.preservationPassed = Boolean(transition.preservationPassed);
-  try {
-    await updateDoc(doc(db, 'tenants', tenantId, 'remediations', remId), fields);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+  if (transition.approvedByUid !== undefined) fields.approvedByUid = transition.approvedByUid.slice(0, 128);
+  if (transition.beforePathCount !== undefined) {
+    fields.beforePathCount = Math.max(0, Math.min(10000, Math.round(transition.beforePathCount)));
   }
+  if (transition.afterPathCount !== undefined) {
+    fields.afterPathCount = Math.max(0, Math.min(10000, Math.round(transition.afterPathCount)));
+  }
+  if (transition.preservationPassed !== undefined) {
+    fields.preservationPassed = Boolean(transition.preservationPassed);
+  }
+  await apiRequest(
+    `/api/v1/workspace/${encodeURIComponent(tenantId)}/remediations/${encodeURIComponent(remId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(fields),
+    },
+  );
 }
 
 export async function updateTenantSettingsInCloud(
   tenantId: string,
   updates: { name?: string; plan?: TenantWorkspace['plan']; retentionDays?: number; aiEnabled?: boolean },
 ): Promise<void> {
-  if (!db) return;
-  const path = `tenants/${tenantId}`;
-  try {
-    await updateDoc(doc(db, 'tenants', tenantId), {
-      ...updates,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  const payload: Record<string, unknown> = {};
+  if (updates.name !== undefined) payload.name = updates.name.slice(0, 120);
+  if (updates.retentionDays !== undefined) payload.retentionDays = Math.round(updates.retentionDays);
+  if (updates.aiEnabled !== undefined) payload.aiEnabled = Boolean(updates.aiEnabled);
+  // Plan changes are intentionally not accepted here: they are server-managed
+  // through Paystack billing or a platform-admin override.
+  if (Object.keys(payload).length === 0) return;
+  await apiRequest(`/api/v1/tenants/${encodeURIComponent(tenantId)}/settings`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
 }
 
 export interface CloudTenantHydration {
@@ -289,6 +226,10 @@ export interface CloudTenantHydration {
 }
 
 function cloudTimestampToIso(value: unknown): string {
+  if (typeof value === 'string' && value) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : new Date().toISOString();
+  }
   if (value && typeof value === 'object' && typeof (value as { toDate?: () => Date }).toDate === 'function') {
     try {
       return (value as { toDate: () => Date }).toDate().toISOString();
@@ -296,52 +237,45 @@ function cloudTimestampToIso(value: unknown): string {
       return new Date().toISOString();
     }
   }
-  if (typeof value === 'string' && value) return value;
   return new Date().toISOString();
 }
 
-async function readCloudCollection(
-  tenantId: string,
-  subcollection: 'pathspecRules' | 'simulations' | 'remediations' | 'evidence' | 'auditLogs',
-): Promise<Array<Record<string, unknown>>> {
-  if (!db) return [];
-  try {
-    // Rules require a tenantId equality filter on every list query. Sorting is
-    // done client-side so no composite index is needed.
-    const snap = await getDocs(
-      query(
-        collection(db, 'tenants', tenantId, subcollection),
-        where('tenantId', '==', tenantId),
-      ),
-    );
-    return snap.docs
-      .map((d) => d.data() as Record<string, unknown>)
-      .sort((a, b) => timestampMillis(b.createdAt) - timestampMillis(a.createdAt))
-      .slice(0, 300);
-  } catch (error) {
-    console.warn('[tg-cloud-hydration]', subcollection, error instanceof Error ? error.message : String(error));
-    return [];
-  }
-}
-
 /**
- * Reads previously saved cloud workspace records for a tenant so signed-in
- * users can hydrate rules, simulations, remediation drafts, and vault history
- * after sign-in or tenant switch instead of cloud writes being write-only.
+ * Reads previously saved workspace records for a tenant so signed-in users can
+ * hydrate rules, simulations, remediation drafts, and vault history after
+ * sign-in or tenant switch instead of cloud writes being write-only.
  */
 export async function loadTenantCloudWorkspace(
   tenantId: string,
 ): Promise<CloudTenantHydration> {
-  if (!db) {
-    return { rules: [], simulations: [], remediations: [], evidence: [], auditLogs: [] };
+  const empty: CloudTenantHydration = {
+    rules: [],
+    simulations: [],
+    remediations: [],
+    evidence: [],
+    auditLogs: [],
+  };
+  let raw: {
+    rules?: Array<Record<string, unknown>>;
+    simulations?: Array<Record<string, unknown>>;
+    remediations?: Array<Record<string, unknown>>;
+    evidence?: Array<Record<string, unknown>>;
+    auditLogs?: Array<Record<string, unknown>>;
+  };
+  try {
+    raw = await apiRequest(`/api/v1/workspace/${encodeURIComponent(tenantId)}/hydrate`);
+  } catch (error) {
+    console.warn(
+      '[tg-cloud-hydration]',
+      error instanceof Error ? error.message : String(error),
+    );
+    return empty;
   }
-  const [rawRules, rawSims, rawRems, rawEvidence, rawAudit] = await Promise.all([
-    readCloudCollection(tenantId, 'pathspecRules'),
-    readCloudCollection(tenantId, 'simulations'),
-    readCloudCollection(tenantId, 'remediations'),
-    readCloudCollection(tenantId, 'evidence'),
-    readCloudCollection(tenantId, 'auditLogs'),
-  ]);
+  const rawRules = Array.isArray(raw.rules) ? raw.rules : [];
+  const rawSims = Array.isArray(raw.simulations) ? raw.simulations : [];
+  const rawRems = Array.isArray(raw.remediations) ? raw.remediations : [];
+  const rawEvidence = Array.isArray(raw.evidence) ? raw.evidence : [];
+  const rawAudit = Array.isArray(raw.auditLogs) ? raw.auditLogs : [];
 
   const rules: PathSpecRule[] = [];
   for (const r of rawRules) {
@@ -381,7 +315,7 @@ export async function loadTenantCloudWorkspace(
         )
           ? r.proposedAction
           : 'remove_edge') as RemediationPlan['proposedAction'],
-        businessJustification: 'Hydrated from Firestore remediation record.',
+        businessJustification: 'Hydrated from cloud remediation record.',
         riskReductionEstimate: 0,
         status: (['proposed', 'simulated', 'in_review', 'approved', 'applied_sim', 'verified', 'rolled_back'].includes(
           String(r.status),
