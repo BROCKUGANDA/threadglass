@@ -1646,23 +1646,11 @@ async function startServer() {
         // Email notification is best-effort and must never fail the import itself.
       }
     }
-    if (parsed.data.tenantId) {
-      try {
-        // F09: meter the import server-side so repeated imports cannot slip
-        // past pre-flight against a stale client-reported counter.
-        const meterDb = getStore();
-        if (meterDb) {
-          await meterDb
-            .collection('tenants')
-            .doc(parsed.data.tenantId)
-            .collection('billing')
-            .doc('usage')
-            .update({ identities: FieldValue.increment(importedNodes.length) });
-        }
-      } catch {
-        /* metering must never fail the import */
-      }
-    }
+    // Identity usage is NOT incremented here: imported nodes are projected to
+    // the client graph and are not persisted server-side, so incrementing on
+    // every (possibly repeated) import accumulated phantom identities and
+    // eventually blocked legitimate re-imports. The client reports the
+    // authoritative merged graph size via POST /billing/usage after import.
     return res.json({
       status: 'projected',
       sourceName: sanitizeUntrustedMetadata(parsed.data.sourceName, 80),
