@@ -14,7 +14,8 @@
     "clean": "node -e \"const fs=require('fs');for(const p of ['dist','server.js'])fs.rmSync(p,{recursive:true,force:true})\"",
     "lint": "tsc --noEmit",
     "test": "tsx --test src/engine/*.test.ts server/*.test.ts tests/*.test.ts",
-    "test:all": "npm run lint && npm test"
+    "test:all": "npm run lint && npm test",
+    "admin:grant": "tsx scripts/grant-platform-admin.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

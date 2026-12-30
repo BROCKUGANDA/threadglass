@@ -7,6 +7,8 @@ import {
   authenticateUser,
   createSession,
   getSessionUser,
+  getUserByUid,
+  grantPlatformAdmin,
   registerUser,
   revokeAllSessions,
   revokeSession,
@@ -93,6 +95,31 @@ test('password updates invalidate old credentials', () => {
   assert.equal(updateUserPassword(user!.uid, 'newpassword789'), true);
   assert.equal(authenticateUser('rotate@example.com', 'initialpass1'), null);
   assert.ok(authenticateUser('rotate@example.com', 'newpassword789'));
+});
+
+test('platform admin env list promotes existing accounts and grantPlatformAdmin works', () => {
+  const created = registerUser({ email: 'promote@example.com', password: 'password123' });
+  assert.equal(created.ok, true);
+  if (!created.ok) return;
+  assert.equal(created.user.platformAdmin, false);
+
+  process.env.THREADGLASS_PLATFORM_ADMINS = 'promote@example.com';
+  try {
+    const promoted = getUserByUid(created.user.uid);
+    assert.equal(promoted?.platformAdmin, true);
+    assert.equal(promoted?.privilege, 'admin');
+  } finally {
+    delete process.env.THREADGLASS_PLATFORM_ADMINS;
+  }
+
+  const other = registerUser({ email: 'manual-admin@example.com', password: 'password123' });
+  assert.equal(other.ok, true);
+  if (!other.ok) return;
+  assert.equal(other.user.platformAdmin, false);
+  const granted = grantPlatformAdmin('manual-admin@example.com');
+  assert.equal(granted.ok, true);
+  if (granted.ok) assert.equal(granted.user.platformAdmin, true);
+  assert.equal(grantPlatformAdmin('missing@example.com').ok, false);
 });
 
 test.after(() => {

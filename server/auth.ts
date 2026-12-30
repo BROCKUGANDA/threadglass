@@ -109,6 +109,42 @@ function rowToUser(row: UserRow): AuthUser {
   };
 }
 
+/**
+ * Keeps account flags aligned with THREADGLASS_PLATFORM_ADMINS: an existing
+ * account whose email is added to the admin list is promoted on its next
+ * session check or sign-in (no manual database edit needed).
+ */
+function syncEnvPlatformAdmin(user: AuthUser): AuthUser {
+  if (user.platformAdmin && user.privilege === 'admin') return user;
+  if (!platformAdminEmails().has(user.email)) return user;
+  ensureSchema();
+  getDb()
+    .sqlite.prepare("UPDATE auth_users SET privilege = 'admin', platform_admin = 1 WHERE uid = ?")
+    .run(user.uid);
+  return { ...user, privilege: 'admin', platformAdmin: true };
+}
+
+/** Promotes an existing account to platform admin (used by the admin:grant CLI). */
+export function grantPlatformAdmin(
+  email: string,
+): { ok: true; user: AuthUser } | { ok: false; error: string } {
+  ensureSchema();
+  const normalized = normalizeEmail(email);
+  const row = getDb()
+    .sqlite.prepare('SELECT * FROM auth_users WHERE email = ?')
+    .get(normalized) as UserRow | undefined;
+  if (!row) {
+    return {
+      ok: false,
+      error: `No account exists for ${normalized}. Register it first, then run this command again.`,
+    };
+  }
+  getDb()
+    .sqlite.prepare("UPDATE auth_users SET privilege = 'admin', platform_admin = 1 WHERE uid = ?")
+    .run(row.uid);
+  return { ok: true, user: { ...rowToUser(row), privilege: 'admin', platformAdmin: true } };
+}
+
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
@@ -128,7 +164,7 @@ export function getUserByUid(uid: string): AuthUser | null {
   const row = getDb().sqlite.prepare('SELECT * FROM auth_users WHERE uid = ?').get(uid) as
     | UserRow
     | undefined;
-  return row ? rowToUser(row) : null;
+  return row ? syncEnvPlatformAdmin(rowToUser(row)) : null;
 }
 
 export function getUserByEmail(email: string): AuthUser | null {
@@ -216,7 +252,7 @@ export function authenticateUser(email: string, password: string): AuthUser | nu
     return null;
   }
   if (!verifyPassword(String(password ?? ''), row.password_hash)) return null;
-  return rowToUser(row);
+  return syncEnvPlatformAdmin(rowToUser(row));
 }
 
 function hashToken(token: string): string {
