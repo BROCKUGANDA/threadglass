@@ -187,7 +187,7 @@ export function createEmailNotifier(): EmailNotifier {
       }
       if (count >= maxPerHour) return false;
       count += 1;
-      tx.set(ref, { windowStart, count, updatedAt: now });
+      await tx.set(ref, { windowStart, count, updatedAt: now });
       return true;
     });
   }

@@ -23,6 +23,8 @@ process.env.THREADGLASS_DB_PATH = path.join(
   `threadglass-auth-test-${process.pid}-${Date.now()}.sqlite`,
 );
 delete process.env.THREADGLASS_PLATFORM_ADMINS;
+delete process.env.THREADGLASS_DATABASE_URL;
+delete process.env.DATABASE_URL;
 try {
   fs.rmSync(process.env.THREADGLASS_DB_PATH, { force: true });
 } catch {
@@ -39,19 +41,19 @@ test('password hashing uses salted scrypt and verifies safely', () => {
   assert.notEqual(hashPassword('same-password'), hashPassword('same-password'));
 });
 
-test('first registered account becomes platform admin and duplicate emails are rejected', () => {
-  const first = registerUser({ email: 'Owner@Example.com', password: 'password123', displayName: 'Owner' });
+test('first registered account becomes platform admin and duplicate emails are rejected', async () => {
+  const first = await registerUser({ email: 'Owner@Example.com', password: 'password123', displayName: 'Owner' });
   assert.equal(first.ok, true);
   if (!first.ok) return;
   assert.equal(first.user.email, 'owner@example.com');
   assert.equal(first.user.platformAdmin, true);
   assert.equal(first.user.privilege, 'admin');
 
-  const duplicate = registerUser({ email: 'owner@example.com', password: 'password123' });
+  const duplicate = await registerUser({ email: 'owner@example.com', password: 'password123' });
   assert.equal(duplicate.ok, false);
   if (!duplicate.ok) assert.equal(duplicate.code, 'email_in_use');
 
-  const second = registerUser({ email: 'analyst@example.com', password: 'password456' });
+  const second = await registerUser({ email: 'analyst@example.com', password: 'password456' });
   assert.equal(second.ok, true);
   if (second.ok) {
     assert.equal(second.user.platformAdmin, false);
@@ -59,67 +61,67 @@ test('first registered account becomes platform admin and duplicate emails are r
   }
 });
 
-test('registration validates email and password strength', () => {
-  const badEmail = registerUser({ email: 'not-an-email', password: 'password123' });
+test('registration validates email and password strength', async () => {
+  const badEmail = await registerUser({ email: 'not-an-email', password: 'password123' });
   assert.equal(badEmail.ok, false);
   if (!badEmail.ok) assert.equal(badEmail.code, 'invalid_email');
 
-  const weak = registerUser({ email: 'weak@example.com', password: 'short' });
+  const weak = await registerUser({ email: 'weak@example.com', password: 'short' });
   assert.equal(weak.ok, false);
   if (!weak.ok) assert.equal(weak.code, 'weak_password');
 });
 
-test('sessions are opaque, revocable and expire cleanly', () => {
-  const login = authenticateUser('owner@example.com', 'password123');
+test('sessions are opaque, revocable and expire cleanly', async () => {
+  const login = await authenticateUser('owner@example.com', 'password123');
   assert.ok(login);
-  assert.equal(authenticateUser('owner@example.com', 'wrong-password'), null);
+  assert.equal(await authenticateUser('owner@example.com', 'wrong-password'), null);
 
-  const session = createSession(login!.uid);
-  assert.equal(getSessionUser(session.token)?.uid, login!.uid);
-  assert.equal(getSessionUser('x'.repeat(64)), null);
+  const session = await createSession(login!.uid);
+  assert.equal((await getSessionUser(session.token))?.uid, login!.uid);
+  assert.equal(await getSessionUser('x'.repeat(64)), null);
 
-  revokeSession(session.token);
-  assert.equal(getSessionUser(session.token), null);
+  await revokeSession(session.token);
+  assert.equal(await getSessionUser(session.token), null);
 
-  const second = createSession(login!.uid);
-  revokeAllSessions(login!.uid);
-  assert.equal(getSessionUser(second.token), null);
+  const second = await createSession(login!.uid);
+  await revokeAllSessions(login!.uid);
+  assert.equal(await getSessionUser(second.token), null);
 });
 
-test('password updates invalidate old credentials', () => {
-  const created = registerUser({ email: 'rotate@example.com', password: 'initialpass1' });
+test('password updates invalidate old credentials', async () => {
+  const created = await registerUser({ email: 'rotate@example.com', password: 'initialpass1' });
   assert.equal(created.ok, true);
-  const user = authenticateUser('rotate@example.com', 'initialpass1');
+  const user = await authenticateUser('rotate@example.com', 'initialpass1');
   assert.ok(user);
-  assert.equal(updateUserPassword(user!.uid, 'short'), false);
-  assert.equal(updateUserPassword(user!.uid, 'newpassword789'), true);
-  assert.equal(authenticateUser('rotate@example.com', 'initialpass1'), null);
-  assert.ok(authenticateUser('rotate@example.com', 'newpassword789'));
+  assert.equal(await updateUserPassword(user!.uid, 'short'), false);
+  assert.equal(await updateUserPassword(user!.uid, 'newpassword789'), true);
+  assert.equal(await authenticateUser('rotate@example.com', 'initialpass1'), null);
+  assert.ok(await authenticateUser('rotate@example.com', 'newpassword789'));
 });
 
-test('platform admin env list promotes existing accounts and grantPlatformAdmin works', () => {
-  const created = registerUser({ email: 'promote@example.com', password: 'password123' });
+test('platform admin env list promotes existing accounts and grantPlatformAdmin works', async () => {
+  const created = await registerUser({ email: 'promote@example.com', password: 'password123' });
   assert.equal(created.ok, true);
   if (!created.ok) return;
   assert.equal(created.user.platformAdmin, false);
 
   process.env.THREADGLASS_PLATFORM_ADMINS = 'promote@example.com';
   try {
-    const promoted = getUserByUid(created.user.uid);
+    const promoted = await getUserByUid(created.user.uid);
     assert.equal(promoted?.platformAdmin, true);
     assert.equal(promoted?.privilege, 'admin');
   } finally {
     delete process.env.THREADGLASS_PLATFORM_ADMINS;
   }
 
-  const other = registerUser({ email: 'manual-admin@example.com', password: 'password123' });
+  const other = await registerUser({ email: 'manual-admin@example.com', password: 'password123' });
   assert.equal(other.ok, true);
   if (!other.ok) return;
   assert.equal(other.user.platformAdmin, false);
-  const granted = grantPlatformAdmin('manual-admin@example.com');
+  const granted = await grantPlatformAdmin('manual-admin@example.com');
   assert.equal(granted.ok, true);
   if (granted.ok) assert.equal(granted.user.platformAdmin, true);
-  assert.equal(grantPlatformAdmin('missing@example.com').ok, false);
+  assert.equal((await grantPlatformAdmin('missing@example.com')).ok, false);
 });
 
 test.after(() => {

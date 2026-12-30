@@ -204,3 +204,60 @@
   animation: tgSlideFromLeft 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+
+.tg-flip-card {
+  perspective: 760px;
+}
+.tg-flip-card:hover .tg-flip-inner,
+.tg-flip-card.is-flipped .tg-flip-inner {
+  transform: rotateY(180deg);
+}
+.tg-flip-inner {
+  transform-style: preserve-3d;
+  transition: transform 0.45s cubic-bezier(0.2, 0.8, 0.2, 1);
+  position: relative;
+}
+.tg-flip-front {
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  overflow: hidden;
+}
+.tg-flip-back {
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  padding: 0.875rem;
+  box-sizing: border-box;
+}
+.tg-flip-back {
+  transform: rotateY(180deg);
+}
+.tg-flip-card:hover .tg-badge {
+  animation: tgBadgePop 0.35s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+@keyframes tgBadgePop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.tg-nav-in {
+  animation: tgNavIn 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+@keyframes tgNavIn {
+  from {
+    opacity: 0;
+    transform: translate3d(-8px, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}

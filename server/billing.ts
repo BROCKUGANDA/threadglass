@@ -557,7 +557,7 @@ export async function updateTenantBillingState(
       ...patch,
       updatedAt: new Date().toISOString(),
     };
-    tx.set(
+    await tx.set(
       ref,
       {
         ...next,
@@ -1357,7 +1357,7 @@ export async function processPaystackEvent(
       }
     }
     claimed = true;
-    tx.set(
+    await tx.set(
       eventRef,
       {
         id: event.id,

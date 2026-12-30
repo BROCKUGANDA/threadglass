@@ -22,6 +22,7 @@ import {
   validateTeamInviteEmail,
 } from '../engine/onboarding';
 import { TenantRole } from '../engine/types';
+import { CAPABILITY_META, roleCapabilities, ROLE_LABEL, TENANT_ROLES } from '../engine/rbac';
 
 export const OnboardingHubView: React.FC = () => {
   const {
@@ -37,9 +38,12 @@ export const OnboardingHubView: React.FC = () => {
     removeTeamInvite,
     navigate,
     activeTenant,
+    activeOperator,
     hasPermission,
   } = useWorkspace();
   const canInvite = hasPermission('manage_members');
+  const canInviteOwner = activeOperator.role === 'owner';
+  const INVITEABLE_ROLES = TENANT_ROLES.filter((r) => r !== 'owner' || canInviteOwner);
 
   const [categoryFilter, setCategoryFilter] = useState<
     'All' | OnboardingChecklistStep['category']
@@ -191,30 +195,61 @@ export const OnboardingHubView: React.FC = () => {
           </span>
         </div>
 
-        <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
-          {ONBOARDING_ROLE_PROFILES.map((profile) => {
+        <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-3 tg-flip-cards">
+          {ONBOARDING_ROLE_PROFILES.map((profile, index) => {
             const active = profile.id === onboardingPersona;
+            const roleCaps = roleCapabilities(profile.mappedTenantRole);
             return (
-              <button
-                key={profile.id}
-                type="button"
-                onClick={() => setOnboardingPersona(profile.id)}
-                className={`text-left rounded-xl border p-3.5 transition-colors space-y-1.5 ${
-                  active
-                    ? 'border-[#22D3EE] bg-[#15242B]'
-                    : 'border-[#293638] bg-[#0B1012] hover:border-[#86C7CF]/50'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-[#E9E7DF]">
-                    {profile.label}
-                  </span>
-                  {active && <CheckCircle2 className="w-3.5 h-3.5 text-[#22D3EE]" />}
-                </div>
-                <div className="text-[11px] text-[#A3B1AC] line-clamp-2">
-                  {profile.focusAreas[0]}
-                </div>
-              </button>
+              <div key={profile.id} className="tg-flip-card" style={{ animationDelay: `${index * 70}ms` }}>
+                <button
+                  type="button"
+                  onClick={() => setOnboardingPersona(profile.id)}
+                  className={`tg-flip-inner w-full text-left rounded-xl border p-3.5 transition-colors space-y-1.5 ${
+                    active
+                      ? 'border-[#22D3EE] bg-[#15242B]'
+                      : 'border-[#293638] bg-[#0B1012] hover:border-[#86C7CF]/50'
+                  }`}
+                >
+                  <div className="tg-flip-front">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#E9E7DF]">
+                        {profile.label}
+                      </span>
+                      {active && <CheckCircle2 className="w-3.5 h-3.5 text-[#22D3EE] shrink-0" />}
+                    </div>
+                    <div className="mt-1 text-[10px] font-mono text-[#86C7CF] uppercase tracking-wide truncate">
+                      {profile.roleTitle}
+                    </div>
+                    <div className="text-[11px] text-[#A3B1AC] line-clamp-2 mt-1.5">
+                      {profile.focusAreas[0]}
+                    </div>
+                    <div className="mt-2 text-[10px] font-mono text-[#E99A65]">
+                      → {profile.mappedTenantRole.toUpperCase()}
+                    </div>
+                  </div>
+                  <div className="tg-flip-back">
+                    <div className="text-[10px] font-mono uppercase tracking-wide text-[#22D3EE] mb-1.5">
+                      Capability badges
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {roleCaps.map((cap, capIndex) => (
+                        <span
+                          key={cap}
+                          style={{ animationDelay: `${capIndex * 60}ms` }}
+                          className={`tg-badge inline-flex items-center gap-1 rounded-full border border-[#22D3EE]/30 bg-[#0B1012] px-1.5 py-0.5 text-[9px] font-mono text-[#A3B1AC] ${
+                            active ? 'text-[#22D3EE] border-[#22D3EE]/60' : ''
+                          }`}
+                        >
+                          {CAPABILITY_META[cap].short}
+                        </span>
+                      ))}
+                    </div>
+                    <div className="mt-2 text-[9px] text-[#A3B1AC] line-clamp-3">
+                      {profile.summary.slice(0, 110)}
+                    </div>
+                  </div>
+                </button>
+              </div>
             );
           })}
         </div>
@@ -375,18 +410,49 @@ export const OnboardingHubView: React.FC = () => {
                   aria-label="Teammate email address"
                   className="flex-1 min-w-[160px] px-3 py-2 rounded-md border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] focus:outline-none focus:border-[#22D3EE]"
                 />
-                <select
-                  value={inviteRole}
-                  onChange={(e) => setInviteRole(e.target.value as TenantRole)}
-                  aria-label="Invite RBAC role"
-                  className="px-2.5 py-2 rounded-md border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF]"
-                >
-                  <option value="engineer">Engineer</option>
-                  <option value="ciso">CISO</option>
-                  <option value="auditor">Auditor</option>
-                  <option value="analyst">Analyst</option>
-                  <option value="observer">Observer</option>
-                </select>
+                <div className="flex-1 min-w-[200px] flex flex-wrap gap-1.5">
+                  {INVITEABLE_ROLES.map((role) => {
+                    const picked = inviteRole === role;
+                    const caps = roleCapabilities(role);
+                    const ownerLocked = role === 'owner' && activeOperator.role !== 'owner';
+                    return (
+                      <div key={role} className="tg-flip-card shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setInviteRole(role)}
+                          disabled={!canInvite || ownerLocked}
+                          title={ownerLocked ? 'Only the workspace owner may invite a co-owner' : ROLE_LABEL[role]}
+                          className={`tg-flip-inner w-[104px] text-left rounded-lg border p-2 transition-colors ${
+                            picked && canInvite
+                              ? 'border-[#22D3EE] bg-[#15242B]'
+                              : 'border-[#293638] bg-[#0B1012] hover:border-[#86C7CF]/50'
+                          } ${!canInvite || ownerLocked ? 'opacity-45 cursor-not-allowed' : ''}`}
+                        >
+                          <div className="tg-flip-front space-y-0.5">
+                            <div className="text-[10px] font-semibold text-[#E9E7DF] truncate">
+                              {ROLE_LABEL[role]}
+                            </div>
+                            <div className="text-[8px] font-mono text-[#86C7CF] truncate">
+                              {role.toUpperCase()}
+                            </div>
+                          </div>
+                          <div className="tg-flip-back space-y-1">
+                            <div className="flex flex-wrap gap-0.5">
+                              {caps.slice(0, 5).map((cap) => (
+                                <span
+                                  key={cap}
+                                  className="tg-badge rounded-full border border-[#22D3EE]/30 px-1 py-0.5 text-[7px] font-mono text-[#A3B1AC]"
+                                >
+                                  {CAPABILITY_META[cap].short}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
                 <button
                   type="submit"
                   disabled={!canInvite}

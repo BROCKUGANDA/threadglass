@@ -59,7 +59,7 @@ test('batches commit atomically and transactions roll back on failure', async ()
     db.runTransaction(async (tx) => {
       const ref = db.collection('a').doc('1');
       const snap = await tx.get(ref);
-      tx.set(ref, { v: Number(snap.data()?.v) + 10 });
+      await tx.set(ref, { v: Number(snap.data()?.v) + 10 });
       throw new Error('boom');
     }),
     /boom/,
@@ -69,7 +69,7 @@ test('batches commit atomically and transactions roll back on failure', async ()
   await db.runTransaction(async (tx) => {
     const ref = db.collection('a').doc('1');
     const snap = await tx.get(ref);
-    tx.set(ref, { v: Number(snap.data()?.v) + 10 });
+    await tx.set(ref, { v: Number(snap.data()?.v) + 10 });
   });
   assert.equal((await db.collection('a').doc('1').get()).data()?.v, 11);
 });
@@ -80,4 +80,25 @@ test('increment field values apply against the existing document', async () => {
   await ref.set({ count: 2 });
   await ref.set({ count: FieldValue.increment(3) }, { merge: true });
   assert.equal((await ref.get()).data()?.count, 5);
+});
+
+test('sql executor supports auth-style statements', async () => {
+  const db = createMemoryDb();
+  await db.sql.exec(`
+    CREATE TABLE IF NOT EXISTS sample_auth (uid TEXT PRIMARY KEY, email TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+  `);
+  const inserted = await db.sql.run('INSERT INTO sample_auth (uid, email, active) VALUES (?, ?, ?)', [
+    'u1',
+    'a@example.com',
+    1,
+  ]);
+  assert.equal(inserted.changes, 1);
+  const row = await db.sql.get<{ uid: string; email: string; active: number }>(
+    'SELECT * FROM sample_auth WHERE email = ?',
+    ['a@example.com'],
+  );
+  assert.equal(row?.uid, 'u1');
+  assert.equal(Number(row?.active), 1);
+  const rows = await db.sql.all('SELECT * FROM sample_auth');
+  assert.equal(rows.length, 1);
 });

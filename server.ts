@@ -118,6 +118,12 @@ import {
   SEED_NODES,
   SEED_PATHSPEC_RULES,
 } from './src/engine/seed.ts';
+import {
+  effectiveHasCapability,
+  isTenantRole,
+  tenantRoleVerdict,
+  type Capability,
+} from './src/engine/rbac.ts';
 import type { GraphEdge, GraphNode, PathSpecRule } from './src/engine/types.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -325,7 +331,7 @@ function createSharedRateLimiter(
             };
           }
           count += 1;
-          tx.set(ref, { count, prevCount, windowStart, resetAt, scope, updatedAt: FieldValue.serverTimestamp() });
+          await tx.set(ref, { count, prevCount, windowStart, resetAt, scope, updatedAt: FieldValue.serverTimestamp() });
           return {
             allowed: true,
             limit,
@@ -390,11 +396,10 @@ function privilegeOf(decoded: { privilege?: unknown }): PrivilegeLevel {
 }
 
 function isPlatformAdmin(decoded: { privilege?: unknown; admin?: unknown; role?: unknown }): boolean {
-  return (
-    decoded.privilege === 'admin' ||
-    decoded.admin === true ||
-    decoded.role === 'platform_admin'
-  );
+  // Platform administration is separate from tenant roles and fails closed: only
+  // the account flag (or its privilege mirror) grants it; a role claim such as
+  // "platform_admin" is never trusted.
+  return decoded.admin === true || decoded.privilege === 'admin';
 }
 
 async function resolveCaller(req: Request): Promise<{
@@ -419,7 +424,7 @@ async function resolveCaller(req: Request): Promise<{
     };
   }
   try {
-    const user = getSessionUser(token);
+    const user = await getSessionUser(token);
     if (!user) {
       return {
         authenticated: false,
@@ -981,8 +986,9 @@ async function startServer() {
     ) {
       return next();
     }
-    refreshSessionCookieIfNeeded(req, res, isProduction);
-    return next();
+    void refreshSessionCookieIfNeeded(req, res, isProduction)
+      .catch(() => undefined)
+      .finally(() => next());
   });
 
   app.get('/api/v1/health', (_req: Request, res: Response) => {
@@ -1049,14 +1055,14 @@ async function startServer() {
           details: parsed.error.issues.map((issue) => issue.message),
         });
       }
-      const result = registerUser(parsed.data);
+      const result = await registerUser(parsed.data);
       if (!result.ok) {
         return res.status(result.code === 'email_in_use' ? 409 : 400).json({
           error: result.error,
           code: result.code,
         });
       }
-      const session = createSession(result.user.uid);
+      const session = await createSession(result.user.uid);
       setSessionCookie(
         res,
         session.token,
@@ -1085,7 +1091,7 @@ async function startServer() {
       if (!isValidEmail(parsed.data.email)) {
         return res.status(400).json({ error: 'Enter a valid email address.', code: 'invalid_email' });
       }
-      const user = authenticateUser(parsed.data.email, parsed.data.password);
+      const user = await authenticateUser(parsed.data.email, parsed.data.password);
       if (!user) {
         // Per-account brute-force throttling: only failed attempts count, so a
         // shared NAT never locks out other users and a correct password still
@@ -1107,7 +1113,7 @@ async function startServer() {
           code: 'invalid_credentials',
         });
       }
-      const session = createSession(user.uid);
+      const session = await createSession(user.uid);
       setSessionCookie(
         res,
         session.token,
@@ -1122,7 +1128,7 @@ async function startServer() {
     '/api/v1/auth/logout',
     asyncHandler(async (req: Request, res: Response) => {
       const token = extractSessionToken(req);
-      if (token) revokeSession(token);
+      if (token) await revokeSession(token);
       clearSessionCookie(res, shouldUseSecureCookie(req, isProduction));
       return res.json({ signedOut: true });
     }),
@@ -1135,7 +1141,7 @@ async function startServer() {
       if (!caller.authenticated || !caller.uid) {
         return res.json({ user: null });
       }
-      const user = getUserByUid(caller.uid);
+      const user = await getUserByUid(caller.uid);
       return res.json({ user: user ? authUserPayload(user) : null });
     }),
   );
@@ -1159,13 +1165,13 @@ async function startServer() {
           code: 'weak_password',
         });
       }
-      const user = authenticateUser(caller.email, parsed.data.currentPassword);
+      const user = await authenticateUser(caller.email, parsed.data.currentPassword);
       if (!user || user.uid !== caller.uid) {
         return res.status(401).json({ error: 'Current password is incorrect.', code: 'invalid_credentials' });
       }
-      updateUserPassword(caller.uid, parsed.data.newPassword);
-      revokeAllSessions(caller.uid);
-      const session = createSession(caller.uid);
+      await updateUserPassword(caller.uid, parsed.data.newPassword);
+      await revokeAllSessions(caller.uid);
+      const session = await createSession(caller.uid);
       setSessionCookie(
         res,
         session.token,
@@ -1304,15 +1310,18 @@ async function startServer() {
       }
       const { tenantId, id, ...ruleFields } = parsed.data;
       const membership = await getTenantMembership(caller.uid, tenantId);
-      const canAuthor =
-        caller.platformAdmin ||
-        (membership?.status === 'active' &&
-          ['owner', 'ciso', 'analyst', 'engineer'].includes(membership.role));
-      if (!canAuthor) {
-        return res.status(403).json({
+      const authorVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'remediate',
+        {
           error: 'Owner, CISO, Analyst or Engineer membership is required to author PathSpec rules.',
           code: 'insufficient_privilege',
-        });
+        },
+      );
+      if (!authorVerdict.allowed) {
+        return res.status(authorVerdict.status).json({ error: authorVerdict.error, code: authorVerdict.code });
       }
       const context = await getTenantBillingContext(tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found', code: 'tenant_not_found' });
@@ -1421,19 +1430,42 @@ async function startServer() {
             retryable: true,
           });
         }
-        const membership = await tenantMembershipStatus(importCaller.uid, parsed.data.tenantId);
-        if (membership === 'error') {
+        let importMembership: { role: string; status: string } | null = null;
+        let importCheckFailed = false;
+        if (!importCaller?.uid) {
+          importMembership = null;
+        } else {
+          try {
+            importMembership = await getTenantMembership(importCaller.uid, parsed.data.tenantId);
+          } catch {
+            importCheckFailed = true;
+          }
+        }
+        if (importCheckFailed) {
           return res.status(503).json({
             error: 'Unable to verify tenant membership. Please retry shortly.',
             code: 'membership_unavailable',
             retryable: true,
           });
         }
-        if (membership !== 'active') {
+        if (!importMembership || importMembership.status !== 'active') {
           return res.status(403).json({
             error: 'You are not an active member of the requested tenant workspace.',
             code: 'tenant_membership_required',
           });
+        }
+        const importVerdict = tenantRoleVerdict(
+          importMembership.role,
+          importMembership.status,
+          importCaller.platformAdmin,
+          'manage_integrations',
+          {
+            error: 'Integration Admin, CISO or Owner membership is required to import integration snapshots.',
+            code: 'insufficient_privilege',
+          },
+        );
+        if (!importVerdict.allowed) {
+          return res.status(importVerdict.status).json({ error: importVerdict.error, code: importVerdict.code });
         }
         const context = await getTenantBillingContext(parsed.data.tenantId);
         if (!context) {
@@ -1656,19 +1688,32 @@ async function startServer() {
     if (caller.authenticated && caller.uid && !isDemoTenant) {
       // Authorization always comes from workspace membership, never from a
       // client-chosen identifier prefix.
-      const membership = await tenantMembershipStatus(caller.uid, tenantId);
-      if (membership === 'error') {
+      let analystMembership: { role: string; status: string } | null = null;
+      let analystCheckFailed = false;
+      try {
+        analystMembership = await getTenantMembership(caller.uid, tenantId);
+      } catch {
+        analystCheckFailed = true;
+      }
+      if (analystCheckFailed) {
         return res.status(503).json({
           error: 'Unable to verify tenant membership. Please retry shortly.',
           code: 'membership_unavailable',
           retryable: true,
         });
       }
-      if (membership !== 'active') {
-        return res.status(403).json({
+      const analystVerdict = tenantRoleVerdict(
+        analystMembership?.role,
+        analystMembership?.status,
+        caller.platformAdmin,
+        'read_graphs',
+        {
           error: 'You are not an active member of the requested tenant workspace.',
           code: 'tenant_membership_required',
-        });
+        },
+      );
+      if (!analystVerdict.allowed) {
+        return res.status(analystVerdict.status).json({ error: analystVerdict.error, code: analystVerdict.code });
       }
     }
     if (caller.authenticated && !isDemoTenant) {
@@ -2722,14 +2767,29 @@ Analyst question: ${safeQuery}`;
       if (!caller) return;
       const parsed = InviteCreateSchema.safeParse(req.body ?? {});
       if (!parsed.success) return res.status(400).json({ error: 'Invalid invite request', details: parsed.error.issues });
+      if (!isTenantRole(parsed.data.role)) {
+        return res.status(403).json({ error: 'Unknown tenant role.', code: 'unknown_role' });
+      }
       const db = getStore();
       if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
       const tenantId = req.params.tenantId;
       if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId)) return res.status(400).json({ error: 'Invalid tenant id' });
       const membership = await getTenantMembership(caller.uid, tenantId);
-      const privileged = caller.platformAdmin || (membership?.status === 'active' && ['owner', 'ciso'].includes(membership.role));
-      if (!privileged) return res.status(403).json({ error: 'Owner or CISO membership is required to invite teammates.', code: 'tenant_admin_required' });
-      if (parsed.data.role === 'owner' && !(caller.platformAdmin || membership?.role === 'owner')) {
+      const inviteVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'invite_members',
+        {
+          error: 'Owner or CISO membership is required to invite teammates.',
+          code: 'tenant_admin_required',
+        },
+      );
+      if (!inviteVerdict.allowed) {
+        return res.status(inviteVerdict.status).json({ error: inviteVerdict.error, code: inviteVerdict.code });
+      }
+      const coOwnerOk = caller.platformAdmin || (isTenantRole(membership?.role) && membership?.role === 'owner' && membership?.status === 'active');
+      if (parsed.data.role === 'owner' && !coOwnerOk) {
         return res.status(403).json({ error: 'Only an owner may invite a co-owner.', code: 'insufficient_privilege' });
       }
       const tenant = await getTenantRecord(tenantId);
@@ -2801,8 +2861,15 @@ Analyst question: ${safeQuery}`;
       const tenantId = req.params.tenantId;
       if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId)) return res.status(400).json({ error: 'Invalid tenant id' });
       const membership = await getTenantMembership(caller.uid, tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && ['owner', 'ciso'].includes(membership.role))) {
-        return res.status(403).json({ error: 'Owner or CISO membership is required.', code: 'tenant_admin_required' });
+      const invitesVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'invite_members',
+        { error: 'Owner or CISO membership is required.', code: 'tenant_admin_required' },
+      );
+      if (!invitesVerdict.allowed) {
+        return res.status(invitesVerdict.status).json({ error: invitesVerdict.error, code: invitesVerdict.code });
       }
       const snap = await db.collection('invites').where('tenantId', '==', tenantId).get();
       return res.json({
@@ -2834,8 +2901,15 @@ Analyst question: ${safeQuery}`;
         return res.status(400).json({ error: 'Invalid invite reference' });
       }
       const membership = await getTenantMembership(caller.uid, tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && ['owner', 'ciso'].includes(membership.role))) {
-        return res.status(403).json({ error: 'Owner or CISO membership is required.', code: 'tenant_admin_required' });
+      const invitesVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'invite_members',
+        { error: 'Owner or CISO membership is required.', code: 'tenant_admin_required' },
+      );
+      if (!invitesVerdict.allowed) {
+        return res.status(invitesVerdict.status).json({ error: invitesVerdict.error, code: invitesVerdict.code });
       }
       const ref = db.collection('invites').doc(inviteId);
       const snap = await ref.get();
@@ -2877,6 +2951,9 @@ Analyst question: ${safeQuery}`;
       );
       const memberTargetRef = tenantRef.collection('members').doc(caller.uid);
       const role = String(invite.role || 'observer');
+      if (!isTenantRole(role)) {
+        return res.status(403).json({ error: 'Unknown tenant role on invitation.', code: 'unknown_role' });
+      }
       const displayName = (caller.email.split('@')[0] || 'Teammate').slice(0, 100);
       await db.runTransaction(async (tx) => {
         const freshInvite = await tx.get(inviteRef);
@@ -2906,7 +2983,7 @@ Analyst question: ${safeQuery}`;
             );
           }
         }
-        tx.set(memberTargetRef, {
+        await tx.set(memberTargetRef, {
           uid: caller.uid,
           tenantId,
           role,
@@ -2915,14 +2992,14 @@ Analyst question: ${safeQuery}`;
           createdAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
         });
-        tx.set(db.collection('users').doc(caller.uid).collection('memberships').doc(tenantId), {
+        await tx.set(db.collection('users').doc(caller.uid).collection('memberships').doc(tenantId), {
           tenantId,
           role,
           status: 'active',
           createdAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
         });
-        tx.update(inviteRef, {
+        await tx.update(inviteRef, {
           status: 'accepted',
           acceptedBy: caller.uid,
           acceptedAtMs: Date.now(),
@@ -2954,19 +3031,21 @@ Analyst question: ${safeQuery}`;
       if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
       const { tenantId, action, targetType, targetId, summary, category } = parsed.data;
       const membership = await getTenantMembership(caller.uid, tenantId);
-      if (membership?.status !== 'active' && !caller.platformAdmin) {
-        return res.status(403).json({ error: 'Active tenant membership is required.', code: 'tenant_membership_required' });
-      }
-      // Audit+evidence append is restricted to remediation-capable roles (and
-      // platform admins); read-only roles (auditor, observer) must never forge
-      // audit or evidence records.
-      const AUDIT_APPEND_ROLES = ['owner', 'ciso', 'analyst', 'engineer'];
-      const membershipRole = membership?.role;
-      if (!caller.platformAdmin && (!membershipRole || !AUDIT_APPEND_ROLES.includes(membershipRole))) {
-        return res.status(403).json({
+      // Audit+evidence append is restricted by the RBAC matrix to
+      // remediation-capable roles (and platform admins); read-only roles
+      // (auditor, observer) must never forge audit or evidence records.
+      const appendVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'audit_append',
+        {
           error: 'Your role is not allowed to append audit or evidence records.',
           code: 'audit_append_not_allowed',
-        });
+        },
+      );
+      if (!appendVerdict.allowed) {
+        return res.status(appendVerdict.status).json({ error: appendVerdict.error, code: appendVerdict.code });
       }
 
       // F07: Evidence Vault is a Professional+ entitlement - enforce the
@@ -3009,7 +3088,7 @@ Analyst question: ${safeQuery}`;
           `evidence|${tenantId}|${caller.uid}|${targetType}|${targetId}|${summary}`,
           evidencePrevHash,
         );
-        tx.set(auditRef, {
+        await tx.set(auditRef, {
           id: logId,
           tenantId,
           actorUid: caller.uid,
@@ -3021,12 +3100,12 @@ Analyst question: ${safeQuery}`;
           correlationId: String(res.locals?.correlationId ?? res.getHeader('X-Correlation-Id') ?? 'tg-none'),
           createdAt: FieldValue.serverTimestamp(),
         });
-        tx.set(auditHeadRef, {
+        await tx.set(auditHeadRef, {
           id: 'auditLogs',
           hash: auditHash,
           updatedAt: FieldValue.serverTimestamp(),
         });
-        tx.set(evidenceRef, {
+        await tx.set(evidenceRef, {
           id: evId,
           tenantId,
           category,
@@ -3040,7 +3119,7 @@ Analyst question: ${safeQuery}`;
           correlationId: String(res.locals?.correlationId ?? res.getHeader('X-Correlation-Id') ?? 'tg-none'),
           createdAt: FieldValue.serverTimestamp(),
         });
-        tx.set(evidenceHeadRef, {
+        await tx.set(evidenceHeadRef, {
           id: 'evidence',
           hash: evidenceHash,
           updatedAt: FieldValue.serverTimestamp(),
@@ -3052,7 +3131,6 @@ Analyst question: ${safeQuery}`;
   );
 
   // --- Workspace persistence (server-mediated; browsers never touch the DB) ---
-  const TENANT_EDITOR_ROLES = new Set(['owner', 'ciso', 'analyst', 'engineer']);
   const TenantIdParam = z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/);
   const EntityIdParam = z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:-]+$/);
   const SimulationSaveSchema = z.object({
@@ -3101,8 +3179,15 @@ Analyst question: ${safeQuery}`;
       if (!parsedTenant.success) return res.status(400).json({ error: 'Invalid tenant id', code: 'invalid_tenant' });
       const tenantId = parsedTenant.data;
       const membership = await getTenantMembership(caller.uid, tenantId);
-      if (!caller.platformAdmin && membership?.status !== 'active') {
-        return res.status(403).json({ error: 'Active tenant membership is required.', code: 'tenant_membership_required' });
+      const hydrateVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'read_graphs',
+        { error: 'Active tenant membership is required.', code: 'tenant_membership_required' },
+      );
+      if (!hydrateVerdict.allowed) {
+        return res.status(hydrateVerdict.status).json({ error: hydrateVerdict.error, code: hydrateVerdict.code });
       }
       const db = getStore();
       const tenantRef = db.collection('tenants').doc(tenantId);
@@ -3163,8 +3248,18 @@ Analyst question: ${safeQuery}`;
       if (!parsed.success) return res.status(400).json({ error: 'Invalid simulation payload', code: 'invalid_payload', details: parsed.error.issues });
       const tenantId = parsedTenant.data;
       const membership = await getTenantMembership(caller.uid, tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && TENANT_EDITOR_ROLES.has(membership.role))) {
-        return res.status(403).json({ error: 'Owner, CISO, Analyst or Engineer membership is required to save simulations.', code: 'insufficient_privilege' });
+      const editorVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'remediate',
+        {
+          error: 'Owner, CISO, Analyst or Engineer membership is required to save simulations.',
+          code: 'insufficient_privilege',
+        },
+      );
+      if (!editorVerdict.allowed) {
+        return res.status(editorVerdict.status).json({ error: editorVerdict.error, code: editorVerdict.code });
       }
       const context = await getTenantBillingContext(tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found', code: 'tenant_not_found' });
@@ -3201,8 +3296,18 @@ Analyst question: ${safeQuery}`;
       if (!parsed.success) return res.status(400).json({ error: 'Invalid remediation payload', code: 'invalid_payload', details: parsed.error.issues });
       const tenantId = parsedTenant.data;
       const membership = await getTenantMembership(caller.uid, tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && TENANT_EDITOR_ROLES.has(membership.role))) {
-        return res.status(403).json({ error: 'Owner, CISO, Analyst or Engineer membership is required to save remediations.', code: 'insufficient_privilege' });
+      const editorVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'remediate',
+        {
+          error: 'Owner, CISO, Analyst or Engineer membership is required to save remediations.',
+          code: 'insufficient_privilege',
+        },
+      );
+      if (!editorVerdict.allowed) {
+        return res.status(editorVerdict.status).json({ error: editorVerdict.error, code: editorVerdict.code });
       }
       const context = await getTenantBillingContext(tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found', code: 'tenant_not_found' });
@@ -3242,8 +3347,18 @@ Analyst question: ${safeQuery}`;
       if (!parsed.success) return res.status(400).json({ error: 'Invalid remediation transition', code: 'invalid_payload', details: parsed.error.issues });
       const tenantId = parsedTenant.data;
       const membership = await getTenantMembership(caller.uid, tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && TENANT_EDITOR_ROLES.has(membership.role))) {
-        return res.status(403).json({ error: 'Owner, CISO, Analyst or Engineer membership is required to update remediations.', code: 'insufficient_privilege' });
+      const editorVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'remediate',
+        {
+          error: 'Owner, CISO, Analyst or Engineer membership is required to update remediations.',
+          code: 'insufficient_privilege',
+        },
+      );
+      if (!editorVerdict.allowed) {
+        return res.status(editorVerdict.status).json({ error: editorVerdict.error, code: editorVerdict.code });
       }
       const context = await getTenantBillingContext(tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found', code: 'tenant_not_found' });
@@ -3283,10 +3398,18 @@ Analyst question: ${safeQuery}`;
       if (!parsed.success) return res.status(400).json({ error: 'Invalid workspace settings', code: 'invalid_payload', details: parsed.error.issues });
       const tenantId = parsedTenant.data;
       const membership = await getTenantMembership(caller.uid, tenantId);
-      const canManage =
-        caller.platformAdmin || (membership?.status === 'active' && ['owner', 'ciso'].includes(membership.role));
-      if (!canManage) {
-        return res.status(403).json({ error: 'Owner or CISO membership is required to change workspace settings.', code: 'tenant_admin_required' });
+      const settingsVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'approve',
+        {
+          error: 'Owner or CISO membership is required to change workspace settings.',
+          code: 'tenant_admin_required',
+        },
+      );
+      if (!settingsVerdict.allowed) {
+        return res.status(settingsVerdict.status).json({ error: settingsVerdict.error, code: settingsVerdict.code });
       }
       const context = await getTenantBillingContext(tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found', code: 'tenant_not_found' });
@@ -3592,12 +3715,19 @@ Analyst question: ${safeQuery}`;
       const tenantId = typeof req.query.tenantId === 'string' ? req.query.tenantId : '';
       if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId)) return res.status(400).json({ error: 'Invalid tenant id' });
       const membership = await getTenantMembership(caller.uid, tenantId);
-      if (!caller.platformAdmin && membership?.status !== 'active') {
-        return res.status(403).json({ error: 'Active tenant membership is required.', code: 'tenant_membership_required' });
+      const usageVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'read_graphs',
+        { error: 'Active tenant membership is required.', code: 'tenant_membership_required' },
+      );
+      if (!usageVerdict.allowed) {
+        return res.status(usageVerdict.status).json({ error: usageVerdict.error, code: usageVerdict.code });
       }
       const context = await getTenantBillingContext(tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found' });
-      const canManageBilling = caller.platformAdmin || membership?.role === 'owner';
+      const canManageBilling = effectiveHasCapability(membership?.role, membership?.status === 'active', caller.platformAdmin, 'billing_admin');
       const ownerId = typeof context.record.ownerId === 'string' ? context.record.ownerId : null;
       const [usage, invoices, events] = await Promise.all([
         loadTenantUsageSnapshot(db, tenantId, ownerId),
@@ -3653,8 +3783,18 @@ Analyst question: ${safeQuery}`;
       const db = getStore();
       if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
       const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
-        return res.status(403).json({ error: 'Workspace owner membership is required to report usage.', code: 'billing_admin_required' });
+      const billingVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'billing_admin',
+        {
+          error: 'Workspace owner membership is required to report usage.',
+          code: 'billing_admin_required',
+        },
+      );
+      if (!billingVerdict.allowed) {
+        return res.status(billingVerdict.status).json({ error: billingVerdict.error, code: billingVerdict.code });
       }
       const context = await getTenantBillingContext(parsed.data.tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found' });
@@ -3705,8 +3845,18 @@ Analyst question: ${safeQuery}`;
       const db = getStore();
       if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
       const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
-        return res.status(403).json({ error: 'Workspace owner membership is required to manage billing.', code: 'billing_admin_required' });
+      const billingVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'billing_admin',
+        {
+          error: 'Workspace owner membership is required to manage billing.',
+          code: 'billing_admin_required',
+        },
+      );
+      if (!billingVerdict.allowed) {
+        return res.status(billingVerdict.status).json({ error: billingVerdict.error, code: billingVerdict.code });
       }
       const context = await getTenantBillingContext(parsed.data.tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found' });
@@ -3796,8 +3946,18 @@ Analyst question: ${safeQuery}`;
       const db = getStore();
       if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
       const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && ['owner', 'ciso'].includes(membership.role))) {
-        return res.status(403).json({ error: 'Owner or CISO membership is required to open a support ticket.', code: 'tenant_admin_required' });
+      const ticketVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'approve',
+        {
+          error: 'Owner or CISO membership is required to open a support ticket.',
+          code: 'tenant_admin_required',
+        },
+      );
+      if (!ticketVerdict.allowed) {
+        return res.status(ticketVerdict.status).json({ error: ticketVerdict.error, code: ticketVerdict.code });
       }
       const context = await getTenantBillingContext(parsed.data.tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found', code: 'tenant_not_found' });
@@ -3846,8 +4006,18 @@ Analyst question: ${safeQuery}`;
       const db = getStore();
       if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
       const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
-        return res.status(403).json({ error: 'Workspace owner membership is required to purchase addons.', code: 'billing_admin_required' });
+      const billingVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'billing_admin',
+        {
+          error: 'Workspace owner membership is required to purchase addons.',
+          code: 'billing_admin_required',
+        },
+      );
+      if (!billingVerdict.allowed) {
+        return res.status(billingVerdict.status).json({ error: billingVerdict.error, code: billingVerdict.code });
       }
       const context = await getTenantBillingContext(parsed.data.tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found' });
@@ -3936,8 +4106,18 @@ Analyst question: ${safeQuery}`;
       const db = getStore();
       if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
       const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
-        return res.status(403).json({ error: 'Workspace owner membership is required to manage billing.', code: 'billing_admin_required' });
+      const billingVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'billing_admin',
+        {
+          error: 'Workspace owner membership is required to manage billing.',
+          code: 'billing_admin_required',
+        },
+      );
+      if (!billingVerdict.allowed) {
+        return res.status(billingVerdict.status).json({ error: billingVerdict.error, code: billingVerdict.code });
       }
       const context = await getTenantBillingContext(parsed.data.tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found' });
@@ -3967,8 +4147,15 @@ Analyst question: ${safeQuery}`;
       const db = getStore();
       if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
       const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
-      if (!caller.platformAdmin && membership?.status !== 'active') {
-        return res.status(403).json({ error: 'Active tenant membership is required.', code: 'tenant_membership_required' });
+      const verifyVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'read_graphs',
+        { error: 'Active tenant membership is required.', code: 'tenant_membership_required' },
+      );
+      if (!verifyVerdict.allowed) {
+        return res.status(verifyVerdict.status).json({ error: verifyVerdict.error, code: verifyVerdict.code });
       }
       const txSnap = await db.collection('billingTransactions').doc(parsed.data.reference).get();
       if (!txSnap.exists || txSnap.data()?.tenantId !== parsed.data.tenantId) {
@@ -4039,8 +4226,18 @@ Analyst question: ${safeQuery}`;
       const db = getStore();
       if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
       const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
-        return res.status(403).json({ error: 'Workspace owner membership is required to manage billing.', code: 'billing_admin_required' });
+      const billingVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'billing_admin',
+        {
+          error: 'Workspace owner membership is required to manage billing.',
+          code: 'billing_admin_required',
+        },
+      );
+      if (!billingVerdict.allowed) {
+        return res.status(billingVerdict.status).json({ error: billingVerdict.error, code: billingVerdict.code });
       }
       const context = await getTenantBillingContext(parsed.data.tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found' });
@@ -4080,8 +4277,18 @@ Analyst question: ${safeQuery}`;
       const db = getStore();
       if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
       const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
-        return res.status(403).json({ error: 'Workspace owner membership is required to manage billing.', code: 'billing_admin_required' });
+      const billingVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'billing_admin',
+        {
+          error: 'Workspace owner membership is required to manage billing.',
+          code: 'billing_admin_required',
+        },
+      );
+      if (!billingVerdict.allowed) {
+        return res.status(billingVerdict.status).json({ error: billingVerdict.error, code: billingVerdict.code });
       }
       const context = await getTenantBillingContext(parsed.data.tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found' });
@@ -4186,8 +4393,18 @@ Analyst question: ${safeQuery}`;
       const db = getStore();
       if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
       const membership = await getTenantMembership(caller.uid, parsed.data.tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
-        return res.status(403).json({ error: 'Workspace owner membership is required to manage billing.', code: 'billing_admin_required' });
+      const billingVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'billing_admin',
+        {
+          error: 'Workspace owner membership is required to manage billing.',
+          code: 'billing_admin_required',
+        },
+      );
+      if (!billingVerdict.allowed) {
+        return res.status(billingVerdict.status).json({ error: billingVerdict.error, code: billingVerdict.code });
       }
       const context = await getTenantBillingContext(parsed.data.tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found' });
@@ -4232,8 +4449,18 @@ Analyst question: ${safeQuery}`;
       const tenantId = typeof req.query.tenantId === 'string' ? req.query.tenantId : '';
       if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId)) return res.status(400).json({ error: 'Invalid tenant id' });
       const membership = await getTenantMembership(caller.uid, tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
-        return res.status(403).json({ error: 'Workspace owner membership is required to view invoices.', code: 'billing_admin_required' });
+      const billingVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'billing_admin',
+        {
+          error: 'Workspace owner membership is required to view invoices.',
+          code: 'billing_admin_required',
+        },
+      );
+      if (!billingVerdict.allowed) {
+        return res.status(billingVerdict.status).json({ error: billingVerdict.error, code: billingVerdict.code });
       }
       return res.json({ invoices: await listTenantInvoices(db, tenantId) });
     }),
@@ -4251,8 +4478,18 @@ Analyst question: ${safeQuery}`;
       const invoiceId = typeof req.query.invoiceId === 'string' ? req.query.invoiceId : '';
       if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId) || !invoiceId) return res.status(400).json({ error: 'Invalid tenant or invoice id' });
       const membership = await getTenantMembership(caller.uid, tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
-        return res.status(403).json({ error: 'Workspace owner membership is required to download invoices.', code: 'billing_admin_required' });
+      const billingVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'billing_admin',
+        {
+          error: 'Workspace owner membership is required to download invoices.',
+          code: 'billing_admin_required',
+        },
+      );
+      if (!billingVerdict.allowed) {
+        return res.status(billingVerdict.status).json({ error: billingVerdict.error, code: billingVerdict.code });
       }
       const snap = await db.collection('tenants').doc(tenantId).collection('invoices').doc(invoiceId).get().catch(() => null);
       if (!snap?.exists) return res.status(404).json({ error: 'Invoice not found' });
@@ -4277,8 +4514,18 @@ Analyst question: ${safeQuery}`;
       const tenantId = typeof req.query.tenantId === 'string' ? req.query.tenantId : '';
       if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId)) return res.status(400).json({ error: 'Invalid tenant id' });
       const membership = await getTenantMembership(caller.uid, tenantId);
-      if (!caller.platformAdmin && !(membership?.status === 'active' && membership.role === 'owner')) {
-        return res.status(403).json({ error: 'Workspace owner membership is required to view billing events.', code: 'billing_admin_required' });
+      const billingVerdict = tenantRoleVerdict(
+        membership?.role,
+        membership?.status,
+        caller.platformAdmin,
+        'billing_admin',
+        {
+          error: 'Workspace owner membership is required to view billing events.',
+          code: 'billing_admin_required',
+        },
+      );
+      if (!billingVerdict.allowed) {
+        return res.status(billingVerdict.status).json({ error: billingVerdict.error, code: billingVerdict.code });
       }
       // M12: cursor pagination for large ledgers.
       const before = typeof req.query.before === 'string' && req.query.before ? req.query.before : null;

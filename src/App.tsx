@@ -39,6 +39,9 @@ import { ThreadglassLogo } from './components/ThreadglassLogo';
 import { AiAnalystPanel } from './components/AiAnalystPanel';
 import { PlanFeatureGate } from './components/PlanFeatureGate';
 import { getPlanEntitlements } from './engine/plans';
+import { roleCapabilities } from './engine/rbac';
+import type { Capability } from './engine/rbac';
+import type { TenantRole } from './engine/types';
 import { OnboardingTourOverlay } from './components/OnboardingTourOverlay';
 import { AuthModal } from './components/AuthModal';
 import { AsyncBoundary, PageSkeleton, TopProgressBar } from './components/AsyncBoundary';
@@ -90,6 +93,9 @@ const AdministrationView = React.lazy(() =>
 );
 const Telemetry3DDashboardView = React.lazy(() =>
   import('./views/Telemetry3DDashboardView').then((m) => ({ default: m.Telemetry3DDashboardView })),
+);
+const ReadOnlyRestrictedView = React.lazy(() =>
+  import('./views/ReadOnlyRestrictedView').then((m) => ({ default: m.ReadOnlyRestrictedView })),
 );
 const ConfigurationWizardView = React.lazy(() =>
   import('./views/ConfigurationWizardView').then((m) => ({ default: m.ConfigurationWizardView })),
@@ -147,6 +153,39 @@ const NAV_ITEMS: Array<{
   { id: 'billing', label: 'Billing & Plan', Icon: CreditCard },
   { id: 'admin', label: 'Administration', Icon: Settings },
 ];
+
+// Role-aware routing: every workspace page demands one capability from the RBAC
+// matrix (src/engine/rbac.ts). Unauthorized deep links redirect to the role
+// home instead of rendering a blank 403 page.
+const PAGE_CAPABILITY: Record<WorkspacePageId, Capability> = {
+  overview: 'read_graphs',
+  onboarding: 'read_graphs',
+  capabilities: 'audit_read',
+  'telemetry-3d': 'read_graphs',
+  'config-wizard': 'read_graphs',
+  identities: 'read_graphs',
+  'thread-map': 'read_graphs',
+  'exposure-paths': 'read_graphs',
+  counterfactual: 'remediate',
+  pathspec: 'remediate',
+  findings: 'read_graphs',
+  remediation: 'remediate',
+  evidence: 'audit_read',
+  integrations: 'manage_integrations',
+  reports: 'audit_read',
+  billing: 'billing_admin',
+  admin: 'invite_members',
+};
+
+const ROLE_HOME: Record<TenantRole, WorkspacePageId> = {
+  owner: 'overview',
+  ciso: 'overview',
+  analyst: 'counterfactual',
+  engineer: 'pathspec',
+  integration_admin: 'integrations',
+  auditor: 'evidence',
+  observer: 'overview',
+};
 
 const WorkspaceShell: React.FC = () => {
   const {
@@ -347,6 +386,20 @@ const WorkspaceShell: React.FC = () => {
     };
   }, [cmdQuery, nodes, rules, findings, quickActions]);
 
+  // Role-aware routing: an unauthorized page redirects (replace) to the role
+  // home instead of rendering a blank 403 shell.
+  const roleCaps = roleCapabilities(activeOperator.role);
+  const pageCap = PAGE_CAPABILITY[activePage];
+  const pageAllowed = pageCap ? roleCaps.includes(pageCap) : false;
+  const roleHome = ROLE_HOME[activeOperator.role as TenantRole] ?? 'overview';
+  const effectivePage: WorkspacePageId = pageAllowed ? activePage : roleHome;
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (!pageAllowed && effectivePage !== activePage) {
+      navigate(roleHome, { replace: true });
+    }
+  }, [pageAllowed, effectivePage, activePage, roleHome, navigate]);
+
   if (!enteredWorkspace) {
     return (
       <ErrorBoundary name="landing">
@@ -355,16 +408,16 @@ const WorkspaceShell: React.FC = () => {
     );
   }
 
-  const currentNav = NAV_ITEMS.find((n) => n.id === activePage) ?? NAV_ITEMS[0];
+  const currentNav = NAV_ITEMS.find((n) => n.id === effectivePage) ?? NAV_ITEMS[0];
   const accentStyle = ACCENT_STYLES[workspaceThemeAccent];
 
   const planEntitlements = getPlanEntitlements((activeTenant as any).effectivePlan ?? activeTenant.plan);
   const gatedFeature =
-    activePage === 'counterfactual'
+    effectivePage === 'counterfactual'
       ? 'counterfactualLab'
-      : activePage === 'remediation'
+      : effectivePage === 'remediation'
         ? 'remediationStudio'
-        : activePage === 'evidence'
+        : effectivePage === 'evidence'
           ? 'evidenceVault'
           : null;
   if (gatedFeature && !planEntitlements[gatedFeature]) {
@@ -378,9 +431,9 @@ const WorkspaceShell: React.FC = () => {
   }
 
   const renderPage = () => {
-    switch (activePage) {
+    switch (effectivePage) {
       case 'overview':
-        return <CommandOverviewView />;
+        return activeOperator.role === 'observer' ? <ReadOnlyRestrictedView /> : <CommandOverviewView />;
       case 'onboarding':
         return <OnboardingHubView />;
       case 'capabilities':
@@ -436,14 +489,18 @@ const WorkspaceShell: React.FC = () => {
         </div>
 
         <nav className="flex-1 overflow-y-auto p-3 space-y-1" aria-label="Workspace navigation">
-          {NAV_ITEMS.map(({ id, label, Icon }) => {
-            const active = activePage === id;
+          {NAV_ITEMS.filter((item) => {
+            const cap = PAGE_CAPABILITY[item.id];
+            return cap ? roleCaps.includes(cap) : false;
+          }).map(({ id, label, Icon }, index) => {
+            const active = effectivePage === id;
             return (
               <button
                 key={id}
                 type="button"
                 onClick={() => navigate(id)}
-                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                style={{ animationDelay: `${index * 35}ms` }}
+                className={`tg-nav-in w-full flex items-center gap-2.5 px-3 py-2 rounded-md text-xs font-medium transition-all duration-200 whitespace-nowrap hover:translate-x-0.5 ${
                   active
                     ? accentStyle.activeNav
                     : 'text-[#A3B1AC] hover:text-[#E9E7DF] hover:bg-[#182326]/60'
@@ -511,7 +568,10 @@ const WorkspaceShell: React.FC = () => {
               </button>
             </div>
             <nav className="flex-1 overflow-y-auto p-3 space-y-1">
-              {NAV_ITEMS.map(({ id, label, Icon }) => (
+              {NAV_ITEMS.filter((item) => {
+                const cap = PAGE_CAPABILITY[item.id];
+                return cap ? roleCaps.includes(cap) : false;
+              }).map(({ id, label, Icon }, index) => (
                 <button
                   key={id}
                   type="button"
@@ -519,8 +579,9 @@ const WorkspaceShell: React.FC = () => {
                     navigate(id);
                     setMobileNavOpen(false);
                   }}
-                  className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-md text-xs font-medium ${
-                    activePage === id ? accentStyle.activeNav : 'text-[#A3B1AC]'
+                  style={{ animationDelay: `${index * 35}ms` }}
+                  className={`tg-nav-in w-full flex items-center gap-2.5 px-3 py-2 rounded-md text-xs font-medium transition-all duration-200 hover:translate-x-0.5 ${
+                    effectivePage === id ? accentStyle.activeNav : 'text-[#A3B1AC]'
                   }`}
                 >
                   <Icon className="w-4 h-4 shrink-0" />

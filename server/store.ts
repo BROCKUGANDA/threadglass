@@ -1,19 +1,22 @@
 /**
  * THREADGLASS server-owned document store.
  *
- * A small, dependency-free, SQLite-backed document database that replaces the
- * former third-party database dependency. It intentionally implements the subset of the
- * Firestore Admin API the server already uses (collection/doc/where/orderBy/
- * limit/get/set/update/delete, batches, transactions and server timestamps) so
- * business logic stays focused on THREADGLASS instead of database plumbing.
+ * Two interchangeable backends implement the same small document API:
+ * - PostgreSQL (THREADGLASS_DATABASE_URL / DATABASE_URL) for durable production
+ *   storage (e.g. Render PostgreSQL).
+ * - SQLite via Node's built-in node:sqlite for local development, tests and
+ *   single-instance deployments (THREADGLASS_DB_PATH, default
+ *   ./data/threadglass.sqlite).
  *
- * Data lives in a single SQLite file (THREADGLASS_DB_PATH, default
- * ./data/threadglass.sqlite). Tests can use ":memory:".
+ * The surface mirrors the subset of document operations the server needs:
+ * collection/doc/where/orderBy/limit/get/set/update/delete, batches,
+ * transactions and server timestamps.
  */
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import pg from 'pg';
 
 type DocData = Record<string, unknown>;
 
@@ -96,10 +99,8 @@ function applyMerge(existing: DocData | undefined, incoming: DocData, merge: boo
   const merged: DocData = { ...existing };
   for (const [key, value] of Object.entries(resolvedIncoming)) {
     if (value === null) {
-      // Explicit null is a stored value (Firestore merge semantics).
       merged[key] = null;
     } else if (isPlainObject(value) && isPlainObject(merged[key])) {
-      // Nested maps merge field-by-field, matching setDoc(..., {merge: true}).
       merged[key] = { ...(merged[key] as DocData), ...value };
     } else {
       merged[key] = value;
@@ -174,6 +175,363 @@ function splitDocPath(docPath: string): { collectionPath: string; id: string } {
   return { collectionPath: parts.slice(0, -1).join('/'), id };
 }
 
+/** Async SQL executor used by first-party auth tables. */
+export interface SqlExecutor {
+  all<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
+  get<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined>;
+  run(sql: string, params?: unknown[]): Promise<{ changes: number }>;
+  exec(sql: string): Promise<void>;
+}
+
+interface DocumentBackend {
+  readonly kind: 'sqlite' | 'postgres';
+  readonly sql: SqlExecutor;
+  loadCollection(collectionPath: string): Promise<Array<{ id: string; data: DocData }>>;
+  readDoc(collectionPath: string, id: string): Promise<DocData | undefined>;
+  writeDoc(collectionPath: string, id: string, data: DocData, merge: boolean): Promise<void>;
+  updateDoc(collectionPath: string, id: string, patch: DocData): Promise<void>;
+  deleteDoc(collectionPath: string, id: string): Promise<void>;
+  runTransaction<T>(fn: (tx: DocumentBackend) => Promise<T>): Promise<T>;
+  close(): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// SQLite backend (local development / tests / single-instance deployments)
+// ---------------------------------------------------------------------------
+
+function normalizeSqliteParam(value: unknown): string | number | bigint | null | Uint8Array {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (typeof value === 'number' || typeof value === 'string' || typeof value === 'bigint') return value;
+  if (value instanceof Uint8Array) return value;
+  return JSON.stringify(value);
+}
+
+class SqliteBackend implements DocumentBackend {
+  readonly kind = 'sqlite' as const;
+  readonly sql: SqlExecutor;
+  private txQueue: Promise<unknown> = Promise.resolve();
+
+  constructor(private readonly sqlite: DatabaseSync) {
+    this.sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS documents (
+        collection_path TEXT NOT NULL,
+        doc_id TEXT NOT NULL,
+        data TEXT NOT NULL,
+        PRIMARY KEY (collection_path, doc_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_documents_collection ON documents(collection_path);
+    `);
+    this.sql = {
+      all: async <T>(statement: string, params: unknown[] = []) =>
+        this.sqlite
+          .prepare(statement)
+          .all(...params.map(normalizeSqliteParam)) as T[],
+      get: async <T>(statement: string, params: unknown[] = []) =>
+        this.sqlite
+          .prepare(statement)
+          .get(...params.map(normalizeSqliteParam)) as T | undefined,
+      run: async (statement: string, params: unknown[] = []) => {
+        const result = this.sqlite.prepare(statement).run(...params.map(normalizeSqliteParam));
+        return { changes: Number(result.changes ?? 0) };
+      },
+      exec: async (script: string) => {
+        this.sqlite.exec(script);
+      },
+    };
+  }
+
+  async loadCollection(collectionPath: string): Promise<Array<{ id: string; data: DocData }>> {
+    const rows = this.sqlite
+      .prepare('SELECT doc_id, data FROM documents WHERE collection_path = ? ORDER BY doc_id ASC')
+      .all(collectionPath) as Array<{ doc_id: string; data: string }>;
+    const out: Array<{ id: string; data: DocData }> = [];
+    for (const row of rows) {
+      try {
+        out.push({ id: row.doc_id, data: JSON.parse(row.data) as DocData });
+      } catch {
+        // Skip corrupt rows instead of failing every read in the collection.
+      }
+    }
+    return out;
+  }
+
+  async readDoc(collectionPath: string, id: string): Promise<DocData | undefined> {
+    const row = this.sqlite
+      .prepare('SELECT data FROM documents WHERE collection_path = ? AND doc_id = ?')
+      .get(collectionPath, id) as { data: string } | undefined;
+    if (!row) return undefined;
+    try {
+      return JSON.parse(row.data) as DocData;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async writeDoc(collectionPath: string, id: string, data: DocData, merge: boolean): Promise<void> {
+    const existing = merge ? await this.readDoc(collectionPath, id) : undefined;
+    const finalData = applyMerge(existing, data, merge);
+    this.sqlite
+      .prepare(
+        `INSERT INTO documents (collection_path, doc_id, data) VALUES (?, ?, ?)
+         ON CONFLICT(collection_path, doc_id) DO UPDATE SET data = excluded.data`,
+      )
+      .run(collectionPath, id, JSON.stringify(finalData));
+  }
+
+  async updateDoc(collectionPath: string, id: string, patch: DocData): Promise<void> {
+    const existing = await this.readDoc(collectionPath, id);
+    if (!existing) {
+      throw new StoreError('not-found', `Document ${collectionPath}/${id} does not exist.`, 404);
+    }
+    const merged = applyMerge(existing, patch, true);
+    this.sqlite
+      .prepare(
+        `INSERT INTO documents (collection_path, doc_id, data) VALUES (?, ?, ?)
+         ON CONFLICT(collection_path, doc_id) DO UPDATE SET data = excluded.data`,
+      )
+      .run(collectionPath, id, JSON.stringify(merged));
+  }
+
+  async deleteDoc(collectionPath: string, id: string): Promise<void> {
+    this.sqlite
+      .prepare('DELETE FROM documents WHERE collection_path = ? AND doc_id = ?')
+      .run(collectionPath, id);
+  }
+
+  async runTransaction<T>(fn: (tx: DocumentBackend) => Promise<T>): Promise<T> {
+    const run = async (): Promise<T> => {
+      let result!: T;
+      let failure: unknown;
+      this.sqlite.exec('BEGIN IMMEDIATE');
+      try {
+        result = await fn(this);
+      } catch (error) {
+        failure = error;
+      }
+      if (failure !== undefined) {
+        this.sqlite.exec('ROLLBACK');
+        throw failure;
+      }
+      this.sqlite.exec('COMMIT');
+      return result;
+    };
+    const next = this.txQueue.then(run, run);
+    this.txQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  async close(): Promise<void> {
+    try {
+      this.sqlite.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PostgreSQL backend (durable production storage)
+// ---------------------------------------------------------------------------
+
+function toPgPlaceholders(sql: string): string {
+  let index = 0;
+  return sql.replace(/\?/g, () => `$${++index}`);
+}
+
+function parsePgData(raw: unknown): DocData | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw) as DocData;
+    } catch {
+      return undefined;
+    }
+  }
+  if (typeof raw === 'object') return raw as DocData;
+  return undefined;
+}
+
+type PgQueryable = pg.Pool | pg.PoolClient;
+
+class PostgresBackend implements DocumentBackend {
+  readonly kind = 'postgres' as const;
+  readonly sql: SqlExecutor;
+  private readonly pool: pg.Pool | null;
+  private readonly client: pg.PoolClient | null;
+  private schemaPromise: Promise<void> | null = null;
+
+  constructor(config: { connectionString?: string; client?: pg.PoolClient; pool?: pg.Pool }) {
+    if (config.client) {
+      this.client = config.client;
+      this.pool = null;
+    } else {
+      const connectionString = config.connectionString ?? '';
+      const needsSsl =
+        process.env.THREADGLASS_PGSSL === '1' ||
+        /[?&]sslmode=require/.test(connectionString) ||
+        /\.render\.com(:\d+)?\//.test(connectionString);
+      this.pool = new pg.Pool({
+        connectionString,
+        max: 10,
+        idleTimeoutMillis: 30_000,
+        connectionTimeoutMillis: 15_000,
+        ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
+      });
+      this.pool.on('error', (error) => {
+        console.error('[tg-pg-pool-error]', error.message);
+      });
+      this.client = null;
+    }
+    const runner = this.runner();
+    this.sql = {
+      all: async <T>(statement: string, params: unknown[] = []) => {
+        const result = await runner.query(toPgPlaceholders(statement), params);
+        return result.rows as T[];
+      },
+      get: async <T>(statement: string, params: unknown[] = []) => {
+        const result = await runner.query(toPgPlaceholders(statement), params);
+        return result.rows[0] as T | undefined;
+      },
+      run: async (statement: string, params: unknown[] = []) => {
+        const result = await runner.query(toPgPlaceholders(statement), params);
+        return { changes: Number(result.rowCount ?? 0) };
+      },
+      exec: async (script: string) => {
+        await runner.query(script);
+      },
+    };
+  }
+
+  private runner(): PgQueryable {
+    return this.client ?? (this.pool as pg.Pool);
+  }
+
+  private ensureSchema(): Promise<void> {
+    if (this.client) return Promise.resolve();
+    if (!this.schemaPromise) {
+      this.schemaPromise = (async () => {
+        const runner = this.runner();
+        await runner.query(`
+          CREATE TABLE IF NOT EXISTS documents (
+            collection_path TEXT NOT NULL,
+            doc_id TEXT NOT NULL,
+            data JSONB NOT NULL,
+            PRIMARY KEY (collection_path, doc_id)
+          );
+          CREATE INDEX IF NOT EXISTS idx_documents_collection ON documents(collection_path);
+        `);
+      })().catch((error) => {
+        this.schemaPromise = null;
+        throw error;
+      });
+    }
+    return this.schemaPromise;
+  }
+
+  async loadCollection(collectionPath: string): Promise<Array<{ id: string; data: DocData }>> {
+    await this.ensureSchema();
+    const result = await this.runner().query(
+      'SELECT doc_id, data FROM documents WHERE collection_path = $1 ORDER BY doc_id ASC',
+      [collectionPath],
+    );
+    const out: Array<{ id: string; data: DocData }> = [];
+    for (const row of result.rows as Array<{ doc_id: string; data: unknown }>) {
+      const data = parsePgData(row.data);
+      if (data) out.push({ id: row.doc_id, data });
+    }
+    return out;
+  }
+
+  async readDoc(collectionPath: string, id: string): Promise<DocData | undefined> {
+    await this.ensureSchema();
+    const result = await this.runner().query(
+      'SELECT data FROM documents WHERE collection_path = $1 AND doc_id = $2',
+      [collectionPath, id],
+    );
+    const row = result.rows[0] as { data: unknown } | undefined;
+    return row ? parsePgData(row.data) : undefined;
+  }
+
+  async writeDoc(collectionPath: string, id: string, data: DocData, merge: boolean): Promise<void> {
+    await this.ensureSchema();
+    const existing = merge ? await this.readDoc(collectionPath, id) : undefined;
+    const finalData = applyMerge(existing, data, merge);
+    await this.runner().query(
+      `INSERT INTO documents (collection_path, doc_id, data) VALUES ($1, $2, $3::jsonb)
+       ON CONFLICT (collection_path, doc_id) DO UPDATE SET data = EXCLUDED.data`,
+      [collectionPath, id, JSON.stringify(finalData)],
+    );
+  }
+
+  async updateDoc(collectionPath: string, id: string, patch: DocData): Promise<void> {
+    await this.ensureSchema();
+    const existing = await this.readDoc(collectionPath, id);
+    if (!existing) {
+      throw new StoreError('not-found', `Document ${collectionPath}/${id} does not exist.`, 404);
+    }
+    const merged = applyMerge(existing, patch, true);
+    await this.runner().query(
+      `INSERT INTO documents (collection_path, doc_id, data) VALUES ($1, $2, $3::jsonb)
+       ON CONFLICT (collection_path, doc_id) DO UPDATE SET data = EXCLUDED.data`,
+      [collectionPath, id, JSON.stringify(merged)],
+    );
+  }
+
+  async deleteDoc(collectionPath: string, id: string): Promise<void> {
+    await this.ensureSchema();
+    await this.runner().query(
+      'DELETE FROM documents WHERE collection_path = $1 AND doc_id = $2',
+      [collectionPath, id],
+    );
+  }
+
+  async runTransaction<T>(fn: (tx: DocumentBackend) => Promise<T>): Promise<T> {
+    await this.ensureSchema();
+    if (!this.pool) {
+      // Already inside a transaction client: run inline.
+      return fn(this);
+    }
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Serialize read-modify-write transactions (rate limits, chain heads,
+      // invite acceptance) so concurrent requests cannot fork state.
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('threadglass_store_tx'))");
+      const txBackend = new PostgresBackend({ client });
+      const result = await fn(txBackend);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // ignore rollback failures
+      }
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.pool) {
+      try {
+        await this.pool.end();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Public document API (backend-agnostic)
+// ---------------------------------------------------------------------------
+
 export interface DocSnapshot {
   exists: boolean;
   id: string;
@@ -235,8 +593,8 @@ export class Query {
     return next;
   }
 
-  protected runQuery(): Array<{ id: string; data: DocData }> {
-    const rows = this.db.loadCollection(this.collectionPath);
+  async get(): Promise<QuerySnapshot> {
+    const rows = await this.db.backend.loadCollection(this.collectionPath);
     let results = rows.filter((row) =>
       this.filters.every((filter) => matchesFilter(row.data, filter.field, filter.op, filter.value)),
     );
@@ -250,12 +608,7 @@ export class Query {
       });
     }
     if (this.maxResults !== null) results = results.slice(0, this.maxResults);
-    return results;
-  }
-
-  async get(): Promise<QuerySnapshot> {
-    const rows = this.runQuery();
-    const docs = rows.map(
+    const docs = results.map(
       (row) =>
         new DocSnapshotImpl(
           new DocumentRef(this.db, `${this.collectionPath}/${row.id}`, this.collectionPath, row.id),
@@ -299,20 +652,20 @@ export class DocumentRef {
   }
 
   async get(): Promise<DocSnapshot> {
-    const data = this.db.readDoc(this.collectionPath, this.id);
+    const data = await this.db.backend.readDoc(this.collectionPath, this.id);
     return new DocSnapshotImpl(this, data ? cloneJson(data) : undefined);
   }
 
   async set(data: DocData, options?: { merge?: boolean }): Promise<void> {
-    this.db.writeDoc(this.collectionPath, this.id, data, options?.merge === true);
+    await this.db.backend.writeDoc(this.collectionPath, this.id, data, options?.merge === true);
   }
 
   async update(patch: DocData): Promise<void> {
-    this.db.updateDoc(this.collectionPath, this.id, patch);
+    await this.db.backend.updateDoc(this.collectionPath, this.id, patch);
   }
 
   async delete(): Promise<void> {
-    this.db.deleteDoc(this.collectionPath, this.id);
+    await this.db.backend.deleteDoc(this.collectionPath, this.id);
   }
 }
 
@@ -337,80 +690,50 @@ class DocSnapshotImpl implements DocSnapshot {
 
 export interface Transaction {
   get(ref: DocumentRef): Promise<DocSnapshot>;
-  set(ref: DocumentRef, data: DocData, options?: { merge?: boolean }): void;
-  update(ref: DocumentRef, patch: DocData): void;
-  delete(ref: DocumentRef): void;
+  set(ref: DocumentRef, data: DocData, options?: { merge?: boolean }): Promise<void>;
+  update(ref: DocumentRef, patch: DocData): Promise<void>;
+  delete(ref: DocumentRef): Promise<void>;
 }
 
 export class WriteBatch {
-  private readonly ops: Array<() => void> = [];
+  private readonly ops: Array<(db: StoreDb) => Promise<void>> = [];
 
   constructor(private readonly db: StoreDb) {}
 
   set(ref: DocumentRef, data: DocData, options?: { merge?: boolean }): WriteBatch {
-    this.ops.push(() => this.db.writeDoc(ref.collectionPath, ref.id, data, options?.merge === true));
+    this.ops.push((txDb) => txDb.doc(ref.path).set(data, options));
     return this;
   }
 
   update(ref: DocumentRef, patch: DocData): WriteBatch {
-    this.ops.push(() => this.db.updateDoc(ref.collectionPath, ref.id, patch));
+    this.ops.push((txDb) => txDb.doc(ref.path).update(patch));
     return this;
   }
 
   delete(ref: DocumentRef): WriteBatch {
-    this.ops.push(() => this.db.deleteDoc(ref.collectionPath, ref.id));
+    this.ops.push((txDb) => txDb.doc(ref.path).delete());
     return this;
   }
 
   async commit(): Promise<void> {
-    this.db.withSqlTransaction(() => {
-      for (const op of this.ops) op();
+    await this.db.backend.runTransaction(async (txBackend) => {
+      const txDb = new StoreDb(txBackend);
+      for (const op of this.ops) {
+        await op(txDb);
+      }
     });
   }
 }
 
 export class StoreDb {
-  readonly sqlite: DatabaseSync;
-  private readonly selectAll;
-  private readonly selectOne;
-  private readonly upsert;
-  private readonly deleteStmt;
-  private txQueue: Promise<unknown> = Promise.resolve();
+  constructor(readonly backend: DocumentBackend) {}
 
-  constructor(databasePath: string) {
-    if (databasePath !== ':memory:') {
-      fs.mkdirSync(path.dirname(databasePath), { recursive: true });
-    }
-    this.sqlite = new DatabaseSync(databasePath);
-    if (databasePath !== ':memory:') {
-      try {
-        this.sqlite.exec('PRAGMA journal_mode = WAL');
-      } catch {
-        // WAL is an optimization; ignore on filesystems that reject it.
-      }
-    }
-    this.sqlite.exec(`
-      CREATE TABLE IF NOT EXISTS documents (
-        collection_path TEXT NOT NULL,
-        doc_id TEXT NOT NULL,
-        data TEXT NOT NULL,
-        PRIMARY KEY (collection_path, doc_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_documents_collection ON documents(collection_path);
-    `);
-    this.selectAll = this.sqlite.prepare(
-      'SELECT doc_id, data FROM documents WHERE collection_path = ? ORDER BY doc_id ASC',
-    );
-    this.selectOne = this.sqlite.prepare(
-      'SELECT data FROM documents WHERE collection_path = ? AND doc_id = ?',
-    );
-    this.upsert = this.sqlite.prepare(
-      `INSERT INTO documents (collection_path, doc_id, data) VALUES (?, ?, ?)
-       ON CONFLICT(collection_path, doc_id) DO UPDATE SET data = excluded.data`,
-    );
-    this.deleteStmt = this.sqlite.prepare(
-      'DELETE FROM documents WHERE collection_path = ? AND doc_id = ?',
-    );
+  get kind(): 'sqlite' | 'postgres' {
+    return this.backend.kind;
+  }
+
+  get sql(): SqlExecutor {
+    return this.backend.sql;
   }
 
   collection(collectionPath: string): CollectionRef {
@@ -427,101 +750,24 @@ export class StoreDb {
   }
 
   async runTransaction<T>(fn: (tx: Transaction) => Promise<T> | T): Promise<T> {
-    const run = async (): Promise<T> => {
-      let result!: T;
-      let failure: unknown;
-      this.sqlite.exec('BEGIN IMMEDIATE');
+    return this.backend.runTransaction(async (txBackend) => {
+      const txDb = new StoreDb(txBackend);
       const tx: Transaction = {
-        get: async (ref) => ref.get(),
-        set: (ref, data, options) => {
-          this.writeDoc(ref.collectionPath, ref.id, data, options?.merge === true);
-        },
-        update: (ref, patch) => {
-          this.updateDoc(ref.collectionPath, ref.id, patch);
-        },
-        delete: (ref) => {
-          this.deleteDoc(ref.collectionPath, ref.id);
-        },
+        get: (ref) => txDb.doc(ref.path).get(),
+        set: (ref, data, options) => txDb.doc(ref.path).set(data, options),
+        update: (ref, patch) => txDb.doc(ref.path).update(patch),
+        delete: (ref) => txDb.doc(ref.path).delete(),
       };
-      try {
-        result = await fn(tx);
-      } catch (error) {
-        failure = error;
-      }
-      if (failure !== undefined) {
-        this.sqlite.exec('ROLLBACK');
-        throw failure;
-      }
-      this.sqlite.exec('COMMIT');
-      return result;
-    };
-    const next = this.txQueue.then(run, run);
-    this.txQueue = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
+      return fn(tx);
+    });
   }
 
-  withSqlTransaction<T>(fn: () => T): T {
-    this.sqlite.exec('BEGIN IMMEDIATE');
-    try {
-      const result = fn();
-      this.sqlite.exec('COMMIT');
-      return result;
-    } catch (error) {
-      this.sqlite.exec('ROLLBACK');
-      throw error;
-    }
-  }
-
-  loadCollection(collectionPath: string): Array<{ id: string; data: DocData }> {
-    const rows = this.selectAll.all(collectionPath) as Array<{ doc_id: string; data: string }>;
-    const out: Array<{ id: string; data: DocData }> = [];
-    for (const row of rows) {
-      try {
-        out.push({ id: row.doc_id, data: JSON.parse(row.data) as DocData });
-      } catch {
-        // Skip corrupt rows instead of failing every read in the collection.
-      }
-    }
-    return out;
-  }
-
-  readDoc(collectionPath: string, id: string): DocData | undefined {
-    const row = this.selectOne.get(collectionPath, id) as { data: string } | undefined;
-    if (!row) return undefined;
-    try {
-      return JSON.parse(row.data) as DocData;
-    } catch {
-      return undefined;
-    }
-  }
-
-  writeDoc(collectionPath: string, id: string, data: DocData, merge: boolean): void {
-    const existing = merge ? this.readDoc(collectionPath, id) : undefined;
-    const finalData = applyMerge(existing, data, merge);
-    this.upsert.run(collectionPath, id, JSON.stringify(finalData));
-  }
-
-  updateDoc(collectionPath: string, id: string, patch: DocData): void {
-    const existing = this.readDoc(collectionPath, id);
-    if (!existing) {
-      throw new StoreError('not-found', `Document ${collectionPath}/${id} does not exist.`, 404);
-    }
-    const merged = applyMerge(existing, patch, true);
-    this.upsert.run(collectionPath, id, JSON.stringify(merged));
-  }
-
-  deleteDoc(collectionPath: string, id: string): void {
-    this.deleteStmt.run(collectionPath, id);
+  async close(): Promise<void> {
+    await this.backend.close();
   }
 }
 
 export type Db = StoreDb;
-
-let cachedDb: StoreDb | null = null;
-let cachedPath: string | null = null;
 
 export function resolveDatabasePath(): string {
   const configured = process.env.THREADGLASS_DB_PATH?.trim();
@@ -529,36 +775,52 @@ export function resolveDatabasePath(): string {
   return path.join(process.cwd(), 'data', 'threadglass.sqlite');
 }
 
-/** Returns the process-wide document store (SQLite, lazily created). */
-export function getDb(): StoreDb {
-  const target = resolveDatabasePath();
-  if (cachedDb && cachedPath === target) return cachedDb;
-  if (cachedDb) {
+export function resolvePostgresUrl(): string | null {
+  const raw = (process.env.THREADGLASS_DATABASE_URL || process.env.DATABASE_URL || '').trim();
+  return raw || null;
+}
+
+function openSqliteStore(databasePath: string): StoreDb {
+  if (databasePath !== ':memory:') {
+    fs.mkdirSync(path.dirname(databasePath), { recursive: true });
+  }
+  const sqlite = new DatabaseSync(databasePath);
+  if (databasePath !== ':memory:') {
     try {
-      cachedDb.sqlite.close();
+      sqlite.exec('PRAGMA journal_mode = WAL');
     } catch {
-      // ignore close errors during swap
+      // WAL is an optimization; ignore on filesystems that reject it.
     }
   }
-  cachedDb = new StoreDb(target);
-  cachedPath = target;
+  return new StoreDb(new SqliteBackend(sqlite));
+}
+
+let cachedDb: StoreDb | null = null;
+let cachedKey: string | null = null;
+
+/** Returns the process-wide document store (PostgreSQL if configured, else SQLite). */
+export function getDb(): StoreDb {
+  const pgUrl = resolvePostgresUrl();
+  const key = pgUrl ? `postgres:${pgUrl}` : `sqlite:${resolveDatabasePath()}`;
+  if (cachedDb && cachedKey === key) return cachedDb;
+  if (cachedDb) {
+    void cachedDb.close();
+  }
+  cachedDb = pgUrl ? new StoreDb(new PostgresBackend({ connectionString: pgUrl })) : openSqliteStore(resolveDatabasePath());
+  cachedKey = key;
   return cachedDb;
 }
 
-/** Test helper: open an isolated in-memory store. */
+/** Test helper: open an isolated in-memory SQLite store. */
 export function createMemoryDb(): StoreDb {
-  return new StoreDb(':memory:');
+  return openSqliteStore(':memory:');
 }
 
-/** Test helper: force the singleton to reopen (e.g. after changing THREADGLASS_DB_PATH). */
+/** Test helper: force the singleton to reopen (e.g. after changing env). */
 export function resetDbForTests(): void {
   if (cachedDb) {
-    try {
-      cachedDb.sqlite.close();
-    } catch {
-      // ignore
-    }
+    void cachedDb.close();
   }
   cachedDb = null;
-  cachedPath = null;
+  cachedKey = null;
 }

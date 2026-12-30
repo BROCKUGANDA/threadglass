@@ -19,8 +19,10 @@ if (!email) {
   process.exit(1);
 }
 
-console.log(`Database: ${resolveDatabasePath()}`);
-const result = grantPlatformAdmin(email);
+const { resolvePostgresUrl } = await import('../server/store.ts');
+const target = resolvePostgresUrl() ? 'PostgreSQL (THREADGLASS_DATABASE_URL)' : resolveDatabasePath();
+console.log(`Database: ${target}`);
+const result = await grantPlatformAdmin(email);
 if (!result.ok) {
   console.error(result.error);
   process.exit(1);

@@ -1,9 +1,9 @@
 /**
  * First-party account + session authentication for THREADGLASS.
  *
- * Replaces Firebase Authentication with email/password accounts backed by the
- * server-owned SQLite store and opaque HttpOnly session cookies (also accepted
- * as Bearer tokens for CLI/API clients).
+ * Email/password accounts backed by the server-owned document store
+ * (PostgreSQL in production, SQLite locally) with opaque HttpOnly session
+ * cookies (also accepted as Bearer tokens for CLI/API clients).
  */
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { Request, Response } from 'express';
@@ -38,10 +38,10 @@ interface UserRow {
 
 const schemaReady = new WeakSet<object>();
 
-function ensureSchema(): void {
-  const { sqlite } = getDb();
-  if (schemaReady.has(sqlite)) return;
-  sqlite.exec(`
+async function ensureSchema(): Promise<void> {
+  const store = getDb();
+  if (schemaReady.has(store)) return;
+  await store.sql.exec(`
     CREATE TABLE IF NOT EXISTS auth_users (
       uid TEXT PRIMARY KEY,
       email TEXT NOT NULL UNIQUE,
@@ -60,7 +60,7 @@ function ensureSchema(): void {
     );
     CREATE INDEX IF NOT EXISTS idx_auth_sessions_uid ON auth_sessions(uid);
   `);
-  schemaReady.add(sqlite);
+  schemaReady.add(store);
 }
 
 function platformAdminEmails(): Set<string> {
@@ -102,9 +102,9 @@ function rowToUser(row: UserRow): AuthUser {
     uid: row.uid,
     email: row.email,
     displayName: row.display_name,
-    emailVerified: row.email_verified === 1,
+    emailVerified: Number(row.email_verified) === 1,
     privilege,
-    platformAdmin: row.platform_admin === 1,
+    platformAdmin: Number(row.platform_admin) === 1,
     createdAt: row.created_at,
   };
 }
@@ -114,34 +114,34 @@ function rowToUser(row: UserRow): AuthUser {
  * account whose email is added to the admin list is promoted on its next
  * session check or sign-in (no manual database edit needed).
  */
-function syncEnvPlatformAdmin(user: AuthUser): AuthUser {
+async function syncEnvPlatformAdmin(user: AuthUser): Promise<AuthUser> {
   if (user.platformAdmin && user.privilege === 'admin') return user;
   if (!platformAdminEmails().has(user.email)) return user;
-  ensureSchema();
-  getDb()
-    .sqlite.prepare("UPDATE auth_users SET privilege = 'admin', platform_admin = 1 WHERE uid = ?")
-    .run(user.uid);
+  await ensureSchema();
+  await getDb().sql.run(
+    "UPDATE auth_users SET privilege = 'admin', platform_admin = 1 WHERE uid = ?",
+    [user.uid],
+  );
   return { ...user, privilege: 'admin', platformAdmin: true };
 }
 
 /** Promotes an existing account to platform admin (used by the admin:grant CLI). */
-export function grantPlatformAdmin(
+export async function grantPlatformAdmin(
   email: string,
-): { ok: true; user: AuthUser } | { ok: false; error: string } {
-  ensureSchema();
+): Promise<{ ok: true; user: AuthUser } | { ok: false; error: string }> {
+  await ensureSchema();
   const normalized = normalizeEmail(email);
-  const row = getDb()
-    .sqlite.prepare('SELECT * FROM auth_users WHERE email = ?')
-    .get(normalized) as UserRow | undefined;
+  const row = await getDb().sql.get<UserRow>('SELECT * FROM auth_users WHERE email = ?', [normalized]);
   if (!row) {
     return {
       ok: false,
       error: `No account exists for ${normalized}. Register it first, then run this command again.`,
     };
   }
-  getDb()
-    .sqlite.prepare("UPDATE auth_users SET privilege = 'admin', platform_admin = 1 WHERE uid = ?")
-    .run(row.uid);
+  await getDb().sql.run(
+    "UPDATE auth_users SET privilege = 'admin', platform_admin = 1 WHERE uid = ?",
+    [row.uid],
+  );
   return { ok: true, user: { ...rowToUser(row), privilege: 'admin', platformAdmin: true } };
 }
 
@@ -153,25 +153,25 @@ export function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && email.length <= 254;
 }
 
-export function userCount(): number {
-  ensureSchema();
-  const row = getDb().sqlite.prepare('SELECT COUNT(*) AS count FROM auth_users').get() as { count: number };
+export async function userCount(): Promise<number> {
+  await ensureSchema();
+  const row = await getDb().sql.get<{ count: number | string }>(
+    'SELECT COUNT(*) AS count FROM auth_users',
+  );
   return Number(row?.count ?? 0);
 }
 
-export function getUserByUid(uid: string): AuthUser | null {
-  ensureSchema();
-  const row = getDb().sqlite.prepare('SELECT * FROM auth_users WHERE uid = ?').get(uid) as
-    | UserRow
-    | undefined;
+export async function getUserByUid(uid: string): Promise<AuthUser | null> {
+  await ensureSchema();
+  const row = await getDb().sql.get<UserRow>('SELECT * FROM auth_users WHERE uid = ?', [uid]);
   return row ? syncEnvPlatformAdmin(rowToUser(row)) : null;
 }
 
-export function getUserByEmail(email: string): AuthUser | null {
-  ensureSchema();
-  const row = getDb()
-    .sqlite.prepare('SELECT * FROM auth_users WHERE email = ?')
-    .get(normalizeEmail(email)) as UserRow | undefined;
+export async function getUserByEmail(email: string): Promise<AuthUser | null> {
+  await ensureSchema();
+  const row = await getDb().sql.get<UserRow>('SELECT * FROM auth_users WHERE email = ?', [
+    normalizeEmail(email),
+  ]);
   return row ? rowToUser(row) : null;
 }
 
@@ -185,8 +185,8 @@ export type RegisterResult =
   | { ok: true; user: AuthUser }
   | { ok: false; code: string; error: string };
 
-export function registerUser(input: RegisterInput): RegisterResult {
-  ensureSchema();
+export async function registerUser(input: RegisterInput): Promise<RegisterResult> {
+  await ensureSchema();
   const email = normalizeEmail(input.email);
   if (!isValidEmail(email)) {
     return { ok: false, code: 'invalid_email', error: 'Enter a valid email address.' };
@@ -198,7 +198,7 @@ export function registerUser(input: RegisterInput): RegisterResult {
       error: 'Password must be between 8 and 200 characters.',
     };
   }
-  if (getUserByEmail(email)) {
+  if (await getUserByEmail(email)) {
     return {
       ok: false,
       code: 'email_in_use',
@@ -209,43 +209,51 @@ export function registerUser(input: RegisterInput): RegisterResult {
   // Platform admins come from THREADGLASS_PLATFORM_ADMINS. When that list is
   // not configured, the very first registered account bootstraps the install
   // as platform admin so a fresh deployment is immediately manageable.
-  const isFirstUser = userCount() === 0;
+  const isFirstUser = (await userCount()) === 0;
   const platformAdmin = admins.has(email) || (admins.size === 0 && isFirstUser);
-  // Accounts are created through the first-party registration flow, which
-  // proves control of the address at sign-up; there is no separate inbox step.
   const emailVerified = 1;
   const uid = `u-${randomBytes(12).toString('hex')}`;
   const displayName =
     (input.displayName ?? '').trim().slice(0, 100) || email.split('@')[0].slice(0, 100) || 'Operator';
   const now = new Date().toISOString();
-  getDb()
-    .sqlite.prepare(
+  try {
+    await getDb().sql.run(
       `INSERT INTO auth_users (uid, email, display_name, password_hash, email_verified, privilege, platform_admin, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      uid,
-      email,
-      displayName,
-      hashPassword(input.password),
-      emailVerified,
-      platformAdmin ? 'admin' : 'standard',
-      platformAdmin ? 1 : 0,
-      now,
+      [
+        uid,
+        email,
+        displayName,
+        hashPassword(input.password),
+        emailVerified,
+        platformAdmin ? 'admin' : 'standard',
+        platformAdmin ? 1 : 0,
+        now,
+      ],
     );
-  const user = getUserByUid(uid);
+  } catch (error) {
+    // Unique-constraint race on concurrent registrations for the same email.
+    const message = error instanceof Error ? error.message : String(error);
+    if (/unique|duplicate/i.test(message)) {
+      return {
+        ok: false,
+        code: 'email_in_use',
+        error: 'An account already exists for this email. Sign in instead.',
+      };
+    }
+    throw error;
+  }
+  const user = await getUserByUid(uid);
   if (!user) {
     return { ok: false, code: 'registration_failed', error: 'Could not create the account.' };
   }
   return { ok: true, user };
 }
 
-export function authenticateUser(email: string, password: string): AuthUser | null {
-  ensureSchema();
+export async function authenticateUser(email: string, password: string): Promise<AuthUser | null> {
+  await ensureSchema();
   const normalized = normalizeEmail(email);
-  const row = getDb().sqlite.prepare('SELECT * FROM auth_users WHERE email = ?').get(normalized) as
-    | UserRow
-    | undefined;
+  const row = await getDb().sql.get<UserRow>('SELECT * FROM auth_users WHERE email = ?', [normalized]);
   if (!row) {
     // Constant-ish work factor to reduce account enumeration timing signal.
     verifyPassword(String(password ?? ''), hashPassword('not-a-real-password'));
@@ -259,16 +267,15 @@ function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
 
-export function createSession(uid: string): { token: string; expiresAt: string } {
-  ensureSchema();
+export async function createSession(uid: string): Promise<{ token: string; expiresAt: string }> {
+  await ensureSchema();
   const token = randomBytes(32).toString('hex');
   const now = Date.now();
   const expiresAt = new Date(now + SESSION_TTL_MS).toISOString();
-  getDb()
-    .sqlite.prepare(
-      'INSERT INTO auth_sessions (token_hash, uid, created_at, expires_at) VALUES (?, ?, ?, ?)',
-    )
-    .run(hashToken(token), uid, new Date(now).toISOString(), expiresAt);
+  await getDb().sql.run(
+    'INSERT INTO auth_sessions (token_hash, uid, created_at, expires_at) VALUES (?, ?, ?, ?)',
+    [hashToken(token), uid, new Date(now).toISOString(), expiresAt],
+  );
   return { token, expiresAt };
 }
 
@@ -277,25 +284,26 @@ export interface SessionRecord {
   expiresAt: string;
 }
 
-export function getSession(token: string): SessionRecord | null {
+export async function getSession(token: string): Promise<SessionRecord | null> {
   if (!token || token.length < 32) return null;
-  ensureSchema();
+  await ensureSchema();
   const tokenHash = hashToken(token);
-  const session = getDb()
-    .sqlite.prepare('SELECT uid, expires_at FROM auth_sessions WHERE token_hash = ?')
-    .get(tokenHash) as { uid: string; expires_at: string } | undefined;
+  const session = await getDb().sql.get<{ uid: string; expires_at: string }>(
+    'SELECT uid, expires_at FROM auth_sessions WHERE token_hash = ?',
+    [tokenHash],
+  );
   if (!session) return null;
   if (Date.parse(session.expires_at) <= Date.now()) {
-    revokeSession(token);
+    await revokeSession(token);
     return null;
   }
-  const user = getUserByUid(session.uid);
+  const user = await getUserByUid(session.uid);
   if (!user) return null;
   return { user, expiresAt: session.expires_at };
 }
 
-export function getSessionUser(token: string): AuthUser | null {
-  return getSession(token)?.user ?? null;
+export async function getSessionUser(token: string): Promise<AuthUser | null> {
+  return (await getSession(token))?.user ?? null;
 }
 
 /**
@@ -303,37 +311,38 @@ export function getSessionUser(token: string): AuthUser | null {
  * issue a fresh token, revoke the old one and return the new cookie payload.
  * Fresh sessions are left untouched so the token does not churn on every call.
  */
-export function rotateSessionIfNeeded(
+export async function rotateSessionIfNeeded(
   token: string,
   nowMs: number = Date.now(),
-): { token: string; expiresAt: string; rotated: boolean } | null {
-  const session = getSession(token);
+): Promise<{ token: string; expiresAt: string; rotated: boolean } | null> {
+  const session = await getSession(token);
   if (!session) return null;
   const remainingMs = Date.parse(session.expiresAt) - nowMs;
   if (remainingMs > SESSION_RENEW_WINDOW_MS) {
     return { token, expiresAt: session.expiresAt, rotated: false };
   }
-  const next = createSession(session.user.uid);
-  revokeSession(token);
+  const next = await createSession(session.user.uid);
+  await revokeSession(token);
   return { ...next, rotated: true };
 }
 
-export function revokeSession(token: string): void {
-  ensureSchema();
-  getDb().sqlite.prepare('DELETE FROM auth_sessions WHERE token_hash = ?').run(hashToken(token));
+export async function revokeSession(token: string): Promise<void> {
+  await ensureSchema();
+  await getDb().sql.run('DELETE FROM auth_sessions WHERE token_hash = ?', [hashToken(token)]);
 }
 
-export function revokeAllSessions(uid: string): void {
-  ensureSchema();
-  getDb().sqlite.prepare('DELETE FROM auth_sessions WHERE uid = ?').run(uid);
+export async function revokeAllSessions(uid: string): Promise<void> {
+  await ensureSchema();
+  await getDb().sql.run('DELETE FROM auth_sessions WHERE uid = ?', [uid]);
 }
 
-export function updateUserPassword(uid: string, newPassword: string): boolean {
-  ensureSchema();
+export async function updateUserPassword(uid: string, newPassword: string): Promise<boolean> {
+  await ensureSchema();
   if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 200) return false;
-  getDb()
-    .sqlite.prepare('UPDATE auth_users SET password_hash = ? WHERE uid = ?')
-    .run(hashPassword(newPassword), uid);
+  await getDb().sql.run('UPDATE auth_users SET password_hash = ? WHERE uid = ?', [
+    hashPassword(newPassword),
+    uid,
+  ]);
   return true;
 }
 
@@ -434,22 +443,22 @@ export function clearSessionCookie(res: Response, isProduction: boolean): void {
 }
 
 /**
- * Express middleware: transparently renews an expiring cookie session so
- * active users are not signed out mid-work, and never interferes with
+ * Express middleware helper: transparently renews an expiring cookie session
+ * so active users are not signed out mid-work, and never interferes with
  * Bearer-token API clients or unauthenticated requests.
  */
-export function refreshSessionCookieIfNeeded(
+export async function refreshSessionCookieIfNeeded(
   req: Request,
   res: Response,
   isProduction: boolean,
-): void {
+): Promise<void> {
   if (res.headersSent) return;
   const authHeader = req.headers.authorization;
   if (authHeader?.startsWith('Bearer ')) return;
   const token = extractCookieSessionToken(req);
   if (!token) return;
   try {
-    const result = rotateSessionIfNeeded(token);
+    const result = await rotateSessionIfNeeded(token);
     if (result?.rotated) {
       setSessionCookie(res, result.token, isProduction, result.expiresAt);
     }

@@ -1,15 +1,19 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, ArrowRight, Lock, Mail, ShieldCheck, UserPlus, X } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { ONBOARDING_ROLE_PROFILES } from '../engine/onboarding';
+import type { OnboardingPersonaId } from '../engine/onboarding';
+import { CAPABILITY_META, roleCapabilities } from '../engine/rbac';
 
 export const AuthModal: React.FC = () => {
-  const { authModalOpen, closeAuthModal, submitAuth } = useWorkspace();
+  const { authModalOpen, closeAuthModal, submitAuth, setOnboardingPersona } = useWorkspace();
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [signupPersona, setSignupPersona] = useState<OnboardingPersonaId>('sec_eng');
   const emailRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -52,6 +56,13 @@ export const AuthModal: React.FC = () => {
       setError(result.message);
     } else {
       setPassword('');
+      if (mode === 'signup' && signupPersona) {
+        try {
+          setOnboardingPersona(signupPersona);
+        } catch {
+          // Persona sync is cosmetic onboarding polish; never fail sign-up.
+        }
+      }
     }
   };
 
@@ -181,6 +192,57 @@ export const AuthModal: React.FC = () => {
             >
               <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
               <span>{error}</span>
+            </div>
+          )}
+
+          {mode === 'signup' && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-[#A3B1AC]">Pick your role persona</span>
+                <span className="text-[10px] font-mono text-[#86C7CF]">
+                  {signupPersona ? 'assigned → role assigned at sign-up' : 'pick one'}
+                </span>
+              </div>
+              <div className="grid grid-cols-5 gap-1.5 tg-flip-cards">
+                {ONBOARDING_ROLE_PROFILES.map((profile) => {
+                  const picked = signupPersona === profile.id;
+                  const roleCaps = roleCapabilities(profile.mappedTenantRole);
+                  return (
+                    <div key={profile.id} className="tg-flip-card">
+                      <button
+                        type="button"
+                        onClick={() => setSignupPersona(profile.id)}
+                        className={`tg-flip-inner w-full text-left rounded-lg border p-1.5 transition-colors ${
+                          picked
+                            ? 'border-[#22D3EE] bg-[#15242B]'
+                            : 'border-[#293638] bg-[#0B1012] hover:border-[#86C7CF]/50'
+                        }`}
+                      >
+                        <div className="tg-flip-front space-y-0.5">
+                          <div className="text-[9px] font-semibold text-[#E9E7DF] leading-tight line-clamp-2">
+                            {profile.label}
+                          </div>
+                          <div className="text-[8px] font-mono text-[#E99A65] truncate">
+                            {profile.mappedTenantRole.toUpperCase()}
+                          </div>
+                        </div>
+                        <div className="tg-flip-back space-y-1">
+                          <div className="flex flex-wrap gap-0.5">
+                            {roleCaps.slice(0, 4).map((cap) => (
+                              <span
+                                key={cap}
+                                className="tg-badge rounded-full border border-[#22D3EE]/30 px-1 py-0.5 text-[7px] font-mono text-[#A3B1AC]"
+                              >
+                                {CAPABILITY_META[cap].short}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
 

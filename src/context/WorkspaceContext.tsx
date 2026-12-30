@@ -48,6 +48,7 @@ import {
   sanitizeUntrustedMetadata,
   WorkspacePermission,
 } from '../engine/security';
+import { isTenantRole } from '../engine/rbac';
 import { auditChainPayload, evidenceChainPayload } from '../engine/integrity';
 import {
   browserStorage,
@@ -187,6 +188,12 @@ export const OPERATOR_PERSONAS: OperatorPersona[] = [
     role: 'observer',
     title: 'Read-Only Stakeholder',
   },
+  {
+    id: 'analyst-exposure-sim',
+    name: 'Analyst (Exposure Lab)',
+    role: 'analyst',
+    title: 'Exposure & Counterfactual Analyst',
+  },
 ];
 
 export interface NavigationOptions {
@@ -195,6 +202,8 @@ export interface NavigationOptions {
   ruleId?: string;
   remediationId?: string;
   capTab?: CapabilitiesTabId;
+  /** Replace the current history entry instead of pushing (role redirects). */
+  replace?: boolean;
 }
 
 interface ActionResult {
@@ -1149,7 +1158,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
       setActivePage(page);
       setEnteredWorkspace(true);
       recordPageVisit(page);
-      syncBrowserPath(pathForPage(page));
+      syncBrowserPath(pathForPage(page), opts?.replace === true ? 'replace' : 'push');
     },
     [recordPageVisit, syncBrowserPath],
   );
@@ -1342,6 +1351,19 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
           applyTenantSlice(readSliceForTenant(targetId));
         }
         showToast('success', `Invitation accepted. Joined "${result.tenant?.name ?? targetId}" as ${result.role}.`);
+        const joinedRole = result.role as TenantRole | undefined;
+        if (isTenantRole(joinedRole)) {
+          const personaMatch = ONBOARDING_ROLE_PROFILES.find(
+            (p) => p.mappedTenantRole === joinedRole,
+          );
+          const currentPersona = ONBOARDING_ROLE_PROFILES.find((p) => p.id === onboardingPersona);
+          if (
+            personaMatch &&
+            (!currentPersona || currentPersona.mappedTenantRole !== joinedRole)
+          ) {
+            setOnboardingPersona(personaMatch.id);
+          }
+        }
       } catch (err) {
         if (!cancelled) {
           showToast('error', friendlyErrorMessage(err, 'Invitation could not be accepted.'));

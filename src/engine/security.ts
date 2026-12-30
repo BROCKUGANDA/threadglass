@@ -1,5 +1,7 @@
 import { TenantRole } from './types';
 import { sha256Hex } from './crypto';
+import { hasCapability } from './rbac';
+import type { Capability } from './rbac';
 
 const INJECTION_PATTERNS = [
   /\b(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+)?(?:previous|prior|above|earlier|system)\s+(?:instructions?|prompts?|rules?|directives?)\b/gi,
@@ -205,49 +207,19 @@ export type WorkspacePermission =
   | 'manage_billing'
   | 'export_reports';
 
-const ROLE_PERMISSIONS: Record<TenantRole, WorkspacePermission[]> = {
-  owner: [
-    'view_workspace',
-    'run_simulation',
-    'author_pathspec',
-    'propose_remediation',
-    'approve_remediation',
-    'manage_integrations',
-    'manage_members',
-    'manage_billing',
-    'export_reports',
-  ],
-  ciso: [
-    'view_workspace',
-    'run_simulation',
-    'author_pathspec',
-    'propose_remediation',
-    'approve_remediation',
-    'manage_integrations',
-    'manage_members',
-    'export_reports',
-  ],
-  analyst: [
-    'view_workspace',
-    'run_simulation',
-    'author_pathspec',
-    'propose_remediation',
-    'export_reports',
-  ],
-  engineer: [
-    'view_workspace',
-    'run_simulation',
-    'author_pathspec',
-    'propose_remediation',
-    'export_reports',
-  ],
-  integration_admin: [
-    'view_workspace',
-    'manage_integrations',
-    'export_reports',
-  ],
-  auditor: ['view_workspace', 'export_reports'],
-  observer: ['view_workspace'],
+// Workspace-level permission vocabulary is a view over the single capability
+// matrix in ./rbac: every permission resolves to one capability so role logic
+// lives in exactly one place (src/engine/rbac.ts) instead of a scattered copy.
+const PERMISSION_TO_CAPABILITY: Record<WorkspacePermission, Capability> = {
+  view_workspace: 'read_graphs',
+  run_simulation: 'remediate',
+  author_pathspec: 'remediate',
+  propose_remediation: 'remediate',
+  approve_remediation: 'approve',
+  manage_integrations: 'manage_integrations',
+  manage_members: 'invite_members',
+  manage_billing: 'billing_admin',
+  export_reports: 'audit_read',
 };
 
 export function canPerformAction(
@@ -255,11 +227,11 @@ export function canPerformAction(
   permission: WorkspacePermission,
 ): boolean {
   if (typeof role !== 'string') return false;
-  // Own-property lookup prevents prototype keys such as "constructor" or
-  // "__proto__" from being treated as valid roles at runtime.
-  if (!Object.prototype.hasOwnProperty.call(ROLE_PERMISSIONS, role)) return false;
-  const allowed = ROLE_PERMISSIONS[role];
-  return Array.isArray(allowed) && allowed.includes(permission);
+  const capability = PERMISSION_TO_CAPABILITY[permission];
+  if (!capability) return false;
+  // Default-deny: unknown roles carry no capabilities (prototype keys such as
+  // "constructor" or "__proto__" are never TenantRoles).
+  return hasCapability(role, capability);
 }
 
 export function canApproveRemediation(
