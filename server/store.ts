@@ -791,6 +791,11 @@ function openSqliteStore(databasePath: string): StoreDb {
     } catch {
       // WAL is an optimization; ignore on filesystems that reject it.
     }
+    try {
+      sqlite.exec('PRAGMA busy_timeout = 5000');
+    } catch {
+      // Busy timeout is best-effort; ignore when unsupported.
+    }
   }
   return new StoreDb(new SqliteBackend(sqlite));
 }

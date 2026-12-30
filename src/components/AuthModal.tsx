@@ -27,8 +27,9 @@ export const AuthModal: React.FC = () => {
     const timer = window.setTimeout(() => emailRef.current?.focus(), 30);
     const onKeyDown = (event: KeyboardEvent) => {
       // Never close mid-input: Escape while focus sits in a text control would
-      // discard what the user is typing.
-      if (event.key === 'Escape' && !busy && !isTypingTarget(event.target)) {
+      // discard what the user is typing. Closing is allowed while a request is
+      // in flight (the request completes and reports via toast).
+      if (event.key === 'Escape' && !isTypingTarget(event.target)) {
         closeAuthModal();
       }
     };
@@ -37,7 +38,17 @@ export const AuthModal: React.FC = () => {
       window.clearTimeout(timer);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [authModalOpen, busy, closeAuthModal]);
+  }, [authModalOpen, closeAuthModal]);
+
+  // Lock background scroll while the dialog is open.
+  useEffect(() => {
+    if (!authModalOpen) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [authModalOpen]);
 
   if (!authModalOpen) return null;
 
@@ -82,9 +93,7 @@ export const AuthModal: React.FC = () => {
       role="dialog"
       aria-modal="true"
       aria-labelledby="tg-auth-title"
-      onClick={() => {
-        if (!busy) closeAuthModal();
-      }}
+      onClick={() => closeAuthModal()}
     >
       <div
         className="w-full max-w-md rounded-2xl border border-[#293638] bg-[#11191B] shadow-2xl overflow-hidden"
@@ -108,9 +117,8 @@ export const AuthModal: React.FC = () => {
           <button
             type="button"
             onClick={closeAuthModal}
-            disabled={busy}
             aria-label="Close sign-in dialog"
-            className="p-2 rounded-md border border-[#293638] text-[#A3B1AC] hover:text-[#E9E7DF] hover:bg-[#182326] disabled:opacity-40"
+            className="p-2 rounded-md border border-[#293638] text-[#A3B1AC] hover:text-[#E9E7DF] hover:bg-[#182326]"
           >
             <X className="w-4 h-4" />
           </button>

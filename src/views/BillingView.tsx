@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ShowMoreRows } from '../components/ui';
+import { CardSkeleton, Skeleton, TableSkeleton } from '../components/AsyncBoundary';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -104,12 +105,15 @@ export const BillingView: React.FC = () => {
   const [summary, setSummary] = useState<BillingSummaryResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [interval, setInterval] = useState<BillingInterval>('month');
+  const [billingInterval, setBillingInterval] = useState<BillingInterval>('month');
   const [currency, setCurrency] = useState<PaystackCurrency>('USD');
   const [busy, setBusy] = useState<string | null>(null);
   const [returnBanner, setReturnBanner] = useState<string | null>(null);
   const [billingShow, setBillingShow] = useState(25);
   const verifiedRef = useRef<string | null>(null);
+  // Guards against a slow summary request from tenant A resolving after the
+  // user switched to tenant B and overwriting the screen with A's data.
+  const summarySeq = useRef(0);
 
   const isLocalTenant =
     activeTenant.id === NORTHSTAR_WORKSPACE.id ||
@@ -118,26 +122,31 @@ export const BillingView: React.FC = () => {
 
   const loadSummary = useCallback(
     async (silent = false) => {
+      const tenantId = activeTenant.id;
       if (!user || isLocalTenant) {
+        summarySeq.current += 1;
         setSummary(null);
         setLoading(false);
         setError(null);
         return;
       }
+      const seq = ++summarySeq.current;
       if (!silent) setLoading(true);
       try {
-        const next = await getBillingSummary(activeTenant.id);
+        const next = await getBillingSummary(tenantId);
+        if (seq !== summarySeq.current) return; // stale tenant response
         setSummary(next);
         setError(null);
-        if (next.billing.interval) setInterval(next.billing.interval);
+        if (next.billing.interval) setBillingInterval(next.billing.interval);
         // Keep client-side feature gates aligned with the server's effective plan
         // (trials, expiry, webhook-driven changes).
         if (next.plan !== activeTenant.plan) syncTenantPlan(next.plan);
       } catch (err) {
+        if (seq !== summarySeq.current) return;
         const message = err instanceof Error ? err.message : 'Unable to load billing summary.';
         if (!silent) setError(message);
       } finally {
-        if (!silent) setLoading(false);
+        if (seq === summarySeq.current && !silent) setLoading(false);
       }
     },
     [activeTenant.id, activeTenant.plan, isLocalTenant, syncTenantPlan, user],
@@ -148,19 +157,36 @@ export const BillingView: React.FC = () => {
   }, [loadSummary]);
 
   useEffect(() => {
-    if (!user || isLocalTenant) return;
-    let timer: number | undefined;
+    if (!user || isLocalTenant) return undefined;
     if (typeof window === 'undefined') return undefined;
+    let timer: number | undefined;
+    let cancelled = false;
+    const tenantId = activeTenant.id;
     const params = new URLSearchParams(window.location.search);
     const billingParam = params.get('billing');
     const reference = params.get('reference');
+
+    // Remove one-time Paystack return params once handled so remounts and
+    // in-app navigation cannot re-trigger verification.
+    const clearReturnParams = () => {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.delete('billing');
+        url.searchParams.delete('reference');
+        window.history.replaceState({}, '', url.toString());
+      } catch {
+        // ignore history restrictions
+      }
+    };
+
     if (billingParam === 'success' && reference) {
-      const verifyKey = `${activeTenant.id}:${reference}`;
+      const verifyKey = `${tenantId}:${reference}`;
       if (verifiedRef.current === verifyKey) return undefined;
       verifiedRef.current = verifyKey;
       setReturnBanner('Verifying your Paystack payment…');
-      void verifyBillingPayment({ tenantId: activeTenant.id, reference })
+      void verifyBillingPayment({ tenantId, reference })
         .then((result) => {
+          if (cancelled) return;
           if (result.activated) {
             setReturnBanner(
               result.alreadyProcessed
@@ -177,6 +203,7 @@ export const BillingView: React.FC = () => {
           }
         })
         .catch((err) => {
+          if (cancelled) return;
           setReturnBanner(
             err instanceof Error
               ? `Payment verification pending: ${err.message}`
@@ -184,21 +211,27 @@ export const BillingView: React.FC = () => {
           );
         })
         .finally(() => {
-          void loadSummary(true);
+          clearReturnParams();
+          if (!cancelled) void loadSummary(true);
         });
       return () => {
+        cancelled = true;
         if (timer) window.clearTimeout(timer);
       };
     }
     if (billingParam === 'success') {
       setReturnBanner('Paystack checkout completed. Confirming your subscription…');
       timer = window.setTimeout(() => void loadSummary(true), 2000);
-      return () => {
+      const cleanup = () => {
         if (timer) window.clearTimeout(timer);
       };
+      // Clear the bare success flag after scheduling the summary refresh.
+      window.setTimeout(clearReturnParams, 0);
+      return cleanup;
     }
     if (billingParam === 'canceled') {
       setReturnBanner('Paystack checkout was canceled. No payment was taken.');
+      clearReturnParams();
     }
     return undefined;
   }, [activeTenant.id, activeTenant.plan, isLocalTenant, loadSummary, user]);
@@ -311,7 +344,7 @@ export const BillingView: React.FC = () => {
         const result: PaystackCheckoutResponse = await createBillingCheckout({
           tenantId: activeTenant.id,
           plan: target,
-          interval,
+          interval: billingInterval,
           currency,
           email: user?.email ?? undefined,
         });
@@ -336,7 +369,7 @@ export const BillingView: React.FC = () => {
         const result = await startBillingTrial({
           tenantId: activeTenant.id,
           plan: target,
-          interval,
+          interval: billingInterval,
         });
         showToast(
           'success',
@@ -416,6 +449,36 @@ export const BillingView: React.FC = () => {
   const invoices = summary?.invoices ?? [];
   const events = summary?.events ?? [];
   const currencies = summary?.currencies ?? Object.values(PAYSTACK_CURRENCIES);
+
+  // First cloud load: show a themed skeleton instead of the final-looking
+  // "no subscription" empty state while the summary request is in flight.
+  if (loading && !summary && !error && user && !isLocalTenant) {
+    return (
+      <div className="space-y-6 max-w-6xl mx-auto pb-16" aria-busy="true" aria-label="Loading billing">
+        <div className="flex items-start justify-between gap-4">
+          <div className="space-y-2">
+            <Skeleton className="h-3 w-40" />
+            <Skeleton className="h-7 w-64" />
+            <Skeleton className="h-3 w-96 max-w-full" />
+          </div>
+          <Skeleton className="h-9 w-32 rounded-md" />
+        </div>
+        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          {Array.from({ length: 4 }).map((_, index) => (
+            <CardSkeleton key={index} lines={2} />
+          ))}
+        </div>
+        <div className="grid lg:grid-cols-5 gap-5">
+          <div className="lg:col-span-3 space-y-4">
+            <TableSkeleton rows={5} columns={5} />
+          </div>
+          <div className="lg:col-span-2">
+            <CardSkeleton lines={6} />
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6 max-w-6xl mx-auto pb-16">
@@ -772,9 +835,9 @@ export const BillingView: React.FC = () => {
                 <button
                   key={option}
                   type="button"
-                  onClick={() => setInterval(option)}
+                  onClick={() => setBillingInterval(option)}
                   className={`px-3 py-1.5 rounded text-[11px] font-medium transition-colors ${
-                    interval === option ? 'bg-[#182326] text-[#E9E7DF]' : 'text-[#A3B1AC] hover:text-[#E9E7DF]'
+                    billingInterval === option ? 'bg-[#182326] text-[#E9E7DF]' : 'text-[#A3B1AC] hover:text-[#E9E7DF]'
                   }`}
                 >
                   {option === 'month' ? 'Monthly' : annualToggleLabel}
@@ -787,7 +850,7 @@ export const BillingView: React.FC = () => {
         <div className="grid md:grid-cols-3 gap-4">
           {BILLING_PLAN_ORDER.map((plan) => {
             const definition = BILLING_CATALOG[plan];
-            const quote = computeQuote(plan, interval, 0, currency);
+            const quote = computeQuote(plan, billingInterval, 0, currency);
             const current = plan === effectivePlan;
             const higher = BILLING_PLAN_ORDER.indexOf(plan) > planIndex;
             const isPaid = plan !== 'foundation';
@@ -843,10 +906,10 @@ export const BillingView: React.FC = () => {
                       {definition.paid ? formatCurrencyMinor(quote.totalMinor, currency) : formatUsd(0)}
                     </span>
                     {definition.paid && (
-                      <span className="text-xs text-[#A3B1AC]">/{interval === 'year' ? 'year' : 'month'}</span>
+                      <span className="text-xs text-[#A3B1AC]">/{billingInterval === 'year' ? 'year' : 'month'}</span>
                     )}
                   </div>
-                  {definition.paid && interval === 'year' && (
+                  {definition.paid && billingInterval === 'year' && (
                     <div className="text-[11px] text-[#BCE4D3] mt-1">
                       {formatCurrencyMinor(Math.round(quote.totalMinor / 12), currency)}/mo equivalent
                       {quote.annualSavingsPercent > 0 ? ` · save ${quote.annualSavingsPercent}%` : ''}
@@ -956,7 +1019,7 @@ export const BillingView: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody>
-                    {invoices.map((invoice) => (
+                    {invoices.slice(0, 50).map((invoice) => (
                       <tr key={invoice.invoiceId} className="border-b border-[#293638]/60 last:border-0">
                         <td className="py-2.5 px-1 font-mono text-[#E9E7DF]">
                           {invoice.number ?? invoice.invoiceId}
@@ -992,6 +1055,11 @@ export const BillingView: React.FC = () => {
                   </tbody>
                 </table>
               </div>
+            )}
+            {invoices.length > 50 && (
+              <p className="text-[11px] text-[#A3B1AC] pt-1">
+                Showing the 50 most recent invoices of {invoices.length}. Export or contact support for the full history.
+              </p>
             )}
           </div>
 

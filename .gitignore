@@ -7,6 +7,15 @@ data/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+
+# Agent/tool scratch artifacts
+.sisyphus/
+.playwright-mcp/
+_flow*.cjs
+_pwtest*
+_snap.cjs
+_walk.cjs
+webhooks.html
 .DS_Store
 *.log
 .env*

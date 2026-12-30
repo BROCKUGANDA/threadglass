@@ -10,6 +10,12 @@ import type { Request, Response } from 'express';
 import { getDb } from './store.ts';
 
 export const SESSION_COOKIE = 'tg_session';
+/** __Host- variant used whenever the cookie is Secure (production, req.secure
+ * or forwarded HTTPS): host-only, Secure, Path=/ so it cannot be shadowed by
+ * subdomain cookie injection. */
+export const SECURE_SESSION_COOKIE = '__Host-tg_session';
+export const CSRF_COOKIE = 'csrf_token';
+export const CSRF_HEADER = 'x-csrf-token';
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 /** Sessions are rotated (sliding renewal) when they have this much time left. */
 const SESSION_RENEW_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -322,7 +328,10 @@ export async function rotateSessionIfNeeded(
     return { token, expiresAt: session.expiresAt, rotated: false };
   }
   const next = await createSession(session.user.uid);
-  await revokeSession(token);
+  // Do NOT revoke the presented token here: the request that triggered rotation
+  // is still authenticating with it, and concurrent/in-flight requests may use
+  // it too. The old row keeps its original (near) expiry and disappears on its
+  // own; the new cookie carries the fresh 30-day session.
   return { ...next, rotated: true };
 }
 
@@ -365,19 +374,38 @@ export function parseCookies(req: Request): Record<string, string> {
   return out;
 }
 
+/**
+ * Cookie name for the session cookie on this request: the __Host- variant
+ * whenever the cookie is Secure, the legacy name otherwise (kept so insecure
+ * local dev keeps working).
+ */
+export function sessionCookieName(secure: boolean): string {
+  return secure ? SECURE_SESSION_COOKIE : SESSION_COOKIE;
+}
+
+/** Both session cookie names, legacy first. */
+export function sessionCookieNames(): [string, string] {
+  return [SESSION_COOKIE, SECURE_SESSION_COOKIE];
+}
+
+/**
+ * Session token from the cookie jar, either name. The __Host- cookie wins
+ * when both are present so a subdomain-injected legacy cookie cannot shadow
+ * the hardened one.
+ */
+export function extractCookieSessionToken(req: Request): string | null {
+  const cookies = parseCookies(req);
+  const token = cookies[SECURE_SESSION_COOKIE] ?? cookies[SESSION_COOKIE];
+  return typeof token === 'string' && token ? token : null;
+}
+
 export function extractSessionToken(req: Request): string | null {
   const authHeader = req.headers.authorization;
   if (authHeader?.startsWith('Bearer ')) {
     const token = authHeader.slice('Bearer '.length).trim();
     if (token) return token;
   }
-  const cookies = parseCookies(req);
-  return cookies[SESSION_COOKIE] || null;
-}
-
-export function extractCookieSessionToken(req: Request): string | null {
-  const cookies = parseCookies(req);
-  return cookies[SESSION_COOKIE] || null;
+  return extractCookieSessionToken(req);
 }
 
 /**
@@ -406,40 +434,114 @@ function appendSetCookie(res: Response, cookie: string): void {
   res.setHeader('Set-Cookie', [...list, cookie]);
 }
 
+/**
+ * Max-Age seconds for a cookie lifetime, clamped: non-finite or negative
+ * lifetimes clear immediately instead of emitting a bogus attribute.
+ */
+function cookieMaxAgeSeconds(ttlMs: number): number {
+  const seconds = Math.floor(ttlMs / 1000);
+  if (!Number.isFinite(seconds) || seconds <= 0) return 0;
+  return seconds;
+}
+
+/** Expires attribute that is always a valid HTTP date, never "Invalid Date". */
+function cookieExpiresAttribute(expiresAt: string | undefined, defaultTtlMs: number): string {
+  const expiryMs = expiresAt ? Date.parse(expiresAt) : NaN;
+  const ms = Number.isFinite(expiryMs) ? expiryMs : Date.now() + defaultTtlMs;
+  const date = new Date(ms);
+  return Number.isFinite(date.getTime()) ? date.toUTCString() : new Date(0).toUTCString();
+}
+
 export function setSessionCookie(
   res: Response,
   token: string,
-  isProduction: boolean,
+  secure: boolean,
   expiresAt?: string,
 ): void {
-  const maxAgeSeconds = Math.floor(SESSION_TTL_MS / 1000);
-  const expiryMs = expiresAt ? Date.parse(expiresAt) : NaN;
-  const expiresDate = new Date(
-    Number.isFinite(expiryMs) ? expiryMs : Date.now() + SESSION_TTL_MS,
-  ).toUTCString();
+  const name = sessionCookieName(secure);
+  const maxAgeSeconds = cookieMaxAgeSeconds(SESSION_TTL_MS);
+  const expiresDate = cookieExpiresAttribute(expiresAt, SESSION_TTL_MS);
   const parts = [
-    `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    `${name}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
     'SameSite=Lax',
     `Max-Age=${maxAgeSeconds}`,
     `Expires=${expiresDate}`,
   ];
-  if (isProduction) parts.push('Secure');
+  if (secure) parts.push('Secure');
   appendSetCookie(res, parts.join('; '));
 }
 
-export function clearSessionCookie(res: Response, isProduction: boolean): void {
-  const parts = [
-    `${SESSION_COOKIE}=`,
-    'Path=/',
-    'HttpOnly',
-    'SameSite=Lax',
-    'Max-Age=0',
-    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
-  ];
-  if (isProduction) parts.push('Secure');
+export function clearSessionCookie(res: Response, secure: boolean): void {
+  for (const name of sessionCookieNames()) {
+    const parts = [
+      `${name}=`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      'Max-Age=0',
+      'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    ];
+    if (secure) parts.push('Secure');
+    appendSetCookie(res, parts.join('; '));
+  }
+}
+
+/**
+ * Double-submit CSRF token: a readable csrf_token cookie the browser echoes
+ * back in X-CSRF-Token on state-changing session-authenticated requests.
+ */
+export function generateCsrfToken(): string {
+  return randomBytes(32).toString('hex');
+}
+
+export function setCsrfCookie(res: Response, token: string, secure: boolean): void {
+  const parts = [`${CSRF_COOKIE}=${token}`, 'Path=/', 'SameSite=Lax'];
+  if (secure) parts.push('Secure');
   appendSetCookie(res, parts.join('; '));
+}
+
+/**
+ * Keeps the browser's existing csrf_token when it already sent one (stable
+ * across tabs) and issues a fresh server-random token otherwise.
+ */
+export function ensureCsrfCookie(req: Request, res: Response, secure: boolean): void {
+  if (req.headers.authorization) return;
+  const cookies = parseCookies(req);
+  const existing = cookies[CSRF_COOKIE];
+  if (typeof existing === 'string' && existing) return;
+  setCsrfCookie(res, generateCsrfToken(), secure);
+}
+
+function constantTimeEqualStrings(a: string, b: string): boolean {
+  const left = Buffer.from(String(a ?? ''), 'utf8');
+  const right = Buffer.from(String(b ?? ''), 'utf8');
+  if (left.length === 0 || left.length !== right.length) return false;
+  try {
+    return timingSafeEqual(left, right);
+  } catch {
+    return false;
+  }
+}
+
+function firstHeaderValue(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value) && typeof value[0] === 'string') return value[0];
+  return '';
+}
+
+/** Constant-time double-submit check: X-CSRF-Token must equal csrf_token cookie. */
+export function csrfTokenMatches(cookieValue: unknown, headerValue: unknown): boolean {
+  return constantTimeEqualStrings(
+    typeof cookieValue === 'string' ? cookieValue : firstHeaderValue(cookieValue),
+    firstHeaderValue(headerValue),
+  );
+}
+
+export function verifyCsrfRequest(req: Request): boolean {
+  const cookies = parseCookies(req);
+  return csrfTokenMatches(cookies[CSRF_COOKIE], req.headers[CSRF_HEADER]);
 }
 
 /**
@@ -460,7 +562,7 @@ export async function refreshSessionCookieIfNeeded(
   try {
     const result = await rotateSessionIfNeeded(token);
     if (result?.rotated) {
-      setSessionCookie(res, result.token, isProduction, result.expiresAt);
+      setSessionCookie(res, result.token, shouldUseSecureCookie(req, isProduction), result.expiresAt);
     }
   } catch {
     // Session refresh is best-effort and must never fail a request.

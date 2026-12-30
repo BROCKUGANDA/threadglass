@@ -70,6 +70,7 @@ import {
   signUpWithEmail,
   testConnection,
 } from '../lib/authClient';
+import { csrfTokenHeader } from '../lib/csrf';
 import {
   acceptInviteToken,
   appendAuditAndEvidenceToCloud,
@@ -426,7 +427,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
   }
   const initialTenants = initialTenantsRef.current;
   const sharedInviteTenant = initialUrlTenantSlug
-    ? initialTenants.find((t) => t.slug.toLowerCase() === initialUrlTenantSlug)
+    ? initialTenants.find(
+        (t) =>
+          t.slug.toLowerCase() === initialUrlTenantSlug ||
+          t.id.toLowerCase() === initialUrlTenantSlug,
+      )
     : undefined;
   const initialActiveTenantId =
     sharedInviteTenant?.id ??
@@ -945,7 +950,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
       } catch (err) {
         console.warn('Cloud workspace hydration skipped:', err);
       } finally {
-        if (mountedRef.current) setHydratingTenant(false);
+        // Only the request for the currently active tenant may clear the
+        // progress bar; a stale response must not hide a newer hydration.
+        if (mountedRef.current && activeTenantIdRef.current === tenantId) {
+          setHydratingTenant(false);
+        }
       }
     },
     [user, showToast],
@@ -969,6 +978,15 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
           const existing = await loadUserTenants(fbUser.uid);
           if (!mountedRef.current) return;
           if (existing.length > 0) {
+            // If the active tenant is not accessible to this account
+            // (account switch / expired session), move to a valid cloud
+            // workspace or the local demo instead of showing stale data.
+            const activeId = activeTenantIdRef.current;
+            if (isCloudTenantId(activeId) && !existing.some((t) => t.id === activeId)) {
+              const fallback = existing[0]?.id ?? NORTHSTAR_WORKSPACE.id;
+              setActiveTenantId(fallback);
+              applyTenantSlice(readSliceForTenant(fallback));
+            }
             // Preserve locally created workspaces instead of replacing them.
             setTenants((prev) => mergeTenantLists(prev, existing));
           } else {
@@ -987,6 +1005,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
       }
     });
     return () => unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Deep link `/?signin=1` (used by the error boundary / session expiry) opens
@@ -1010,12 +1029,31 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onAuthExpired = () => {
+      // Shared-device safety: drop cached cloud tenant data so the next
+      // account cannot see the previous user's workspace.
+      setTenants((prev) => {
+        for (const tenant of prev) {
+          if (isCloudTenantId(tenant.id)) {
+            try {
+              storage?.removeItem(tenantKey(STORAGE_KEYS.tenantSlice, tenant.id));
+            } catch {
+              // ignore storage restrictions
+            }
+          }
+        }
+        const retained = prev.filter((tenant) => !isCloudTenantId(tenant.id));
+        return retained.some((tenant) => tenant.id === NORTHSTAR_WORKSPACE.id)
+          ? retained
+          : [NORTHSTAR_WORKSPACE, ...retained];
+      });
+      setActiveTenantId(NORTHSTAR_WORKSPACE.id);
+      applyTenantSlice(readSliceForTenant(NORTHSTAR_WORKSPACE.id));
       setAuthModalOpen(true);
       showToast('info', 'Your session ended. Sign in again to continue.');
     };
     window.addEventListener('tg:auth-expired', onAuthExpired as EventListener);
     return () => window.removeEventListener('tg:auth-expired', onAuthExpired as EventListener);
-  }, [showToast]);
+  }, [showToast, applyTenantSlice, readSliceForTenant]);
 
   const appendLocalAuditAndEvidence = useCallback(
     (
@@ -1120,9 +1158,22 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
     try {
       const current = new URL(window.location.href);
       const target = new URL(path, window.location.origin);
-      // Preserve query parameters (invite tokens, billing callbacks) while
-      // switching between the landing page and workspace routes.
-      target.search = current.search;
+      // Preserve only query parameters that are still actionable: invite
+      // tokens/email and tenant selection always; Paystack return params only
+      // while on the billing route (otherwise they follow the user forever and
+      // can re-trigger verification on remount).
+      const preserved = new URLSearchParams();
+      for (const key of ['inviteToken', 'invite', 'tenant']) {
+        const value = current.searchParams.get(key);
+        if (value) preserved.set(key, value);
+      }
+      if (target.pathname.startsWith('/app/billing')) {
+        for (const key of ['billing', 'reference']) {
+          const value = current.searchParams.get(key);
+          if (value) preserved.set(key, value);
+        }
+      }
+      target.search = preserved.toString();
       if (target.pathname + target.search === current.pathname + current.search) return;
       const state = { path: target.pathname };
       if (mode === 'replace') window.history.replaceState(state, '', target.toString());
@@ -1159,6 +1210,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
       setEnteredWorkspace(true);
       recordPageVisit(page);
       syncBrowserPath(pathForPage(page), opts?.replace === true ? 'replace' : 'push');
+      // Restore scroll position on page change so long views do not carry the
+      // previous page's offset into a shorter view.
+      if (typeof window !== 'undefined') {
+        window.requestAnimationFrame(() => window.scrollTo({ top: 0 }));
+      }
     },
     [recordPageVisit, syncBrowserPath],
   );
@@ -1239,8 +1295,12 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
     signOutBusyRef.current = true;
     try {
       await signOutUser();
-      // Purge cached cloud tenant slices on sign-out (shared-device safety) but
-      // keep locally created workspaces so they remain reachable offline.
+      showToast('info', 'Signed out. Active view uses the local demo workspace.');
+    } catch (err) {
+      showToast('error', friendlyErrorMessage(err, 'Sign-out could not complete.'));
+    } finally {
+      // Always purge cached cloud tenant slices (shared-device safety), even if
+      // the logout network call failed; keep local workspaces for offline use.
       setTenants((prev) => {
         for (const tenant of prev) {
           if (isCloudTenantId(tenant.id)) {
@@ -1258,10 +1318,6 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
       });
       setActiveTenantId(NORTHSTAR_WORKSPACE.id);
       applyTenantSlice(readSliceForTenant(NORTHSTAR_WORKSPACE.id));
-      showToast('info', 'Signed out. Active view uses NORTHSTAR synthetic demo.');
-    } catch (err) {
-      showToast('error', friendlyErrorMessage(err, 'Sign-out could not complete.'));
-    } finally {
       signOutBusyRef.current = false;
     }
   }, [showToast, applyTenantSlice, readSliceForTenant]);
@@ -1338,6 +1394,15 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
   useEffect(() => {
     if (!user || !pendingInviteToken) return;
     let cancelled = false;
+    // The token/URL are cleared only after success or a terminal failure.
+    // Recoverable failures (wrong email, auth required, network/5xx) keep the
+    // invite so the user can switch accounts and retry without the link.
+    let clearToken = true;
+    const TERMINAL_INVITE_CODES = new Set([
+      'invite_not_found',
+      'invite_expired',
+      'invite_not_pending',
+    ]);
     void (async () => {
       try {
         const result = await acceptInviteToken(pendingInviteToken);
@@ -1365,11 +1430,13 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
           }
         }
       } catch (err) {
+        const code = (err as { code?: string } | null)?.code;
+        if (code && !TERMINAL_INVITE_CODES.has(code)) clearToken = false;
         if (!cancelled) {
           showToast('error', friendlyErrorMessage(err, 'Invitation could not be accepted.'));
         }
       } finally {
-        if (!cancelled) {
+        if (!cancelled && clearToken) {
           setPendingInviteToken('');
           try {
             const url = new URL(window.location.href);
@@ -2246,6 +2313,7 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
+            ...csrfTokenHeader('POST', undefined),
           },
           body: JSON.stringify(payload),
         });

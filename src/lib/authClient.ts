@@ -4,6 +4,12 @@
  * Talks to the first-party /api/v1/auth endpoints backed by HttpOnly session
  * cookies — no third-party auth SDK is loaded in the browser.
  */
+import { csrfTokenHeader } from './csrf';
+
+/** JSON content type plus the double-submit CSRF header for state-changing calls. */
+function authHeaders(method: string): Record<string, string> {
+  return { 'Content-Type': 'application/json', ...csrfTokenHeader(method, undefined) };
+}
 
 export interface AuthUser {
   uid: string;
@@ -20,7 +26,42 @@ type AuthListener = (user: AuthUser | null) => void;
 let currentUser: AuthUser | null = null;
 let initialised = false;
 let initPromise: Promise<AuthUser | null> | null = null;
+/**
+ * Bumped by explicit auth actions (sign-in, sign-up, sign-out, expiry). The
+ * initial /me replay checks it so a slow bootstrap can never overwrite a
+ * concurrent successful login.
+ */
+let explicitVersion = 0;
 const listeners = new Set<AuthListener>();
+
+const AUTH_CHANNEL_NAME = 'tg-auth-v1';
+let authChannel: BroadcastChannel | null = null;
+
+function getChannel(): BroadcastChannel | null {
+  if (typeof BroadcastChannel === 'undefined') return null;
+  if (!authChannel) {
+    try {
+      authChannel = new BroadcastChannel(AUTH_CHANNEL_NAME);
+      authChannel.onmessage = (event: MessageEvent<{ type?: string }>) => {
+        if (event.data?.type === 'changed') {
+          // Another tab signed in/out: reconcile from the server session.
+          void refreshAuthUser();
+        }
+      };
+    } catch {
+      authChannel = null;
+    }
+  }
+  return authChannel;
+}
+
+function broadcastAuthChanged(): void {
+  try {
+    getChannel()?.postMessage({ type: 'changed' });
+  } catch {
+    // BroadcastChannel unavailable — same-tab state still works.
+  }
+}
 
 function notify(): void {
   for (const listener of listeners) {
@@ -32,9 +73,10 @@ function notify(): void {
   }
 }
 
-function setUser(user: AuthUser | null): void {
+function setUser(user: AuthUser | null, options: { broadcast?: boolean } = {}): void {
   currentUser = user;
   notify();
+  if (options.broadcast !== false) broadcastAuthChanged();
 }
 
 async function readError(response: Response): Promise<{ error: string; code?: string }> {
@@ -49,14 +91,21 @@ async function ensureInitialised(): Promise<AuthUser | null> {
   if (initialised) return currentUser;
   if (!initPromise) {
     initPromise = (async () => {
+      const versionAtStart = explicitVersion;
       try {
-        const response = await fetch('/api/v1/auth/me', { credentials: 'same-origin' });
+        const response = await fetch('/api/v1/auth/me', {
+          credentials: 'same-origin',
+          signal: AbortSignal.timeout(15_000),
+        });
         if (!response.ok) return null;
         const data = (await response.json()) as { user?: AuthUser | null };
+        // An explicit sign-in/out happened while /me was in flight: the explicit
+        // action is authoritative; do not clobber its user.
+        if (explicitVersion !== versionAtStart) return currentUser;
         currentUser = data.user ?? null;
         return currentUser;
       } catch {
-        return null;
+        return currentUser;
       } finally {
         initialised = true;
       }
@@ -69,28 +118,13 @@ export function getCurrentUser(): AuthUser | null {
   return currentUser;
 }
 
-/**
- * Called when the server rejects a session (expired/revoked): clears the local
- * user, notifies subscribers and broadcasts a window event so the UI can open
- * the sign-in dialog instead of silently failing.
- */
-export function notifyAuthExpired(): void {
-  const hadUser = currentUser !== null;
-  currentUser = null;
-  notify();
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(
-      new CustomEvent('tg:auth-expired', { detail: { hadUser } }),
-    );
-  }
-}
-
 export function onAuthStateChanged(
   callback: (user: AuthUser | null) => void,
 ): () => void {
   listeners.add(callback);
-  void ensureInitialised().then((user) => {
-    if (listeners.has(callback)) callback(user);
+  void ensureInitialised().then(() => {
+    // Always replay the latest value, not the one captured at subscription.
+    if (listeners.has(callback)) callback(currentUser);
   });
   return () => {
     listeners.delete(callback);
@@ -98,11 +132,13 @@ export function onAuthStateChanged(
 }
 
 export async function signInWithEmail(email: string, password: string): Promise<AuthUser> {
+  explicitVersion += 1;
   const response = await fetch('/api/v1/auth/login', {
     method: 'POST',
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders('POST'),
     body: JSON.stringify({ email, password }),
+    signal: AbortSignal.timeout(20_000),
   });
   if (!response.ok) {
     const info = await readError(response);
@@ -118,11 +154,13 @@ export async function signUpWithEmail(
   password: string,
   displayName?: string,
 ): Promise<AuthUser> {
+  explicitVersion += 1;
   const response = await fetch('/api/v1/auth/register', {
     method: 'POST',
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders('POST'),
     body: JSON.stringify({ email, password, displayName }),
+    signal: AbortSignal.timeout(20_000),
   });
   if (!response.ok) {
     const info = await readError(response);
@@ -134,13 +172,31 @@ export async function signUpWithEmail(
 }
 
 export async function signOutUser(): Promise<void> {
+  explicitVersion += 1;
   try {
-    await fetch('/api/v1/auth/logout', {
+    let response = await fetch('/api/v1/auth/logout', {
       method: 'POST',
       credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders('POST'),
       body: '{}',
+      signal: AbortSignal.timeout(10_000),
     });
+    if (!response.ok) {
+      const info = await readError(response).catch(() => ({ error: '', code: '' }));
+      // CSRF bootstrap race: the rejection carries Set-Cookie csrf_token, so
+      // retry once with the freshly readable cookie before giving up.
+      if (info.code === 'CSRF_INVALID') {
+        response = await fetch('/api/v1/auth/logout', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: authHeaders('POST'),
+          body: '{}',
+          signal: AbortSignal.timeout(10_000),
+        });
+      }
+    }
+  } catch {
+    // Local sign-out must complete even if the network call fails.
   } finally {
     setUser(null);
   }
@@ -148,22 +204,44 @@ export async function signOutUser(): Promise<void> {
 
 export async function refreshAuthUser(): Promise<AuthUser | null> {
   try {
-    const response = await fetch('/api/v1/auth/me', { credentials: 'same-origin' });
+    const response = await fetch('/api/v1/auth/me', {
+      credentials: 'same-origin',
+      signal: AbortSignal.timeout(15_000),
+    });
     if (!response.ok) {
-      setUser(null);
+      explicitVersion += 1;
+      setUser(null, { broadcast: false });
       return null;
     }
     const data = (await response.json()) as { user?: AuthUser | null };
-    setUser(data.user ?? null);
+    setUser(data.user ?? null, { broadcast: false });
     return currentUser;
   } catch {
     return currentUser;
   }
 }
 
+/**
+ * Called when the server rejects a session (expired/revoked): clears the local
+ * user, notifies subscribers and broadcasts a window event so the UI can open
+ * the sign-in dialog instead of silently failing.
+ */
+export function notifyAuthExpired(): void {
+  explicitVersion += 1;
+  currentUser = null;
+  notify();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('tg:auth-expired', { detail: { hadUser: true } }));
+  }
+  broadcastAuthChanged();
+}
+
 export async function testConnection(): Promise<boolean> {
   try {
-    const response = await fetch('/api/v1/health', { credentials: 'same-origin' });
+    const response = await fetch('/api/v1/health', {
+      credentials: 'same-origin',
+      signal: AbortSignal.timeout(8_000),
+    });
     return response.ok;
   } catch {
     return false;

@@ -124,8 +124,8 @@ Billing state lives in the server-owned document store (PostgreSQL in production
 
 ## Accounts, sessions & data
 
-- `POST /api/v1/auth/register` — create an account (email, password ≥ 8 chars, optional display name). Sets an HttpOnly `tg_session` cookie.
+- `POST /api/v1/auth/register` — create an account (email, password ≥ 8 chars, optional display name). Sets an HttpOnly `__Host-tg_session` cookie (Secure; legacy `tg_session` in insecure local dev).
 - `POST /api/v1/auth/login` / `POST /api/v1/auth/logout` / `GET /api/v1/auth/me` — session lifecycle.
 - `POST /api/v1/auth/password` — change password and rotate all sessions.
-- Sessions are opaque 256-bit tokens stored hashed (SHA-256) with a 30-day expiry and server-side revocation; the cookie is `HttpOnly`, `SameSite=Lax`, and `Secure` in production. CLI/API clients may alternatively send `Authorization: Bearer <session-token>`.
+- Sessions are opaque 256-bit tokens stored hashed (SHA-256) with a 30-day expiry and server-side revocation; the cookie is `HttpOnly`, `SameSite=Lax`, and `Secure` (`__Host-tg_session`) in production. CLI/API clients may alternatively send `Authorization: Bearer <session-token>`.
 - Anonymous demo mode (`THREADGLASS_ALLOW_ANONYMOUS_DEMO=1`) keeps the synthetic NORTHSTAR workspace usable without an account outside production; production requires sign-in by default.

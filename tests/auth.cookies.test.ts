@@ -140,7 +140,9 @@ test('sliding renewal rotates near-expiry sessions and leaves fresh sessions alo
   assert.ok(rotated);
   assert.equal(rotated!.rotated, true);
   assert.notEqual(rotated!.token, session.token);
-  assert.equal(await getSession(session.token), null);
+  // The presented token stays valid through its natural expiry so the
+  // in-flight request that triggered rotation is not logged out.
+  assert.ok(await getSession(session.token));
   assert.equal((await getSession(rotated!.token))?.user.uid, reg.user.uid);
 
   // Middleware sets a fresh cookie for an expiring cookie session.

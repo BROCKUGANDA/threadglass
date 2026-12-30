@@ -21,9 +21,11 @@ the authorization and protection model that replaces the former Firestore rules.
   `timingSafeEqual`. Plaintext passwords are never stored or logged.
 - Sessions are opaque 256-bit random tokens. Only `SHA-256(token)` is stored in
   `auth_sessions`, with a 30-day expiry.
-- The session cookie `tg_session` is `HttpOnly`, `SameSite=Lax`, `Path=/`, and
-  `Secure` when `NODE_ENV=production`. API/CLI clients may instead send
-  `Authorization: Bearer <token>`.
+- The session cookie is `__Host-tg_session` — `HttpOnly`, `SameSite=Lax`,
+  `Path=/`, `Secure`, host-only — whenever the connection is secure
+  (production, HTTPS or forwarded HTTPS), falling back to the legacy
+  `tg_session` name in insecure local development. API/CLI clients may instead
+  send `Authorization: Bearer <token>`.
 - Sign-out revokes the current session; password change revokes all sessions
   for that account and issues a fresh one.
 - Platform admin privilege comes from `THREADGLASS_PLATFORM_ADMINS`

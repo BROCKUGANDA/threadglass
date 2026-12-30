@@ -13,6 +13,8 @@ import {
 import { useWorkspace } from '../context/WorkspaceContext';
 import { NORTHSTAR_WORKSPACE } from '../engine/seed';
 import { getPlanEntitlements } from '../engine/plans';
+import { csrfTokenHeader } from '../lib/csrf';
+import { notifyAuthExpired } from '../lib/authClient';
 
 interface AnalystOutput {
   summary: string;
@@ -31,6 +33,38 @@ interface AnalystOutput {
     preservesLegitimateAccess: boolean;
   }>;
   draftPathSpecYaml?: string;
+}
+
+/** Defensive normalization: a malformed 2xx payload must never crash the drawer. */
+function normalizeAnalystOutput(raw: unknown): AnalystOutput | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as Record<string, unknown>;
+  const asArray = <T,>(input: unknown): T[] => (Array.isArray(input) ? (input as T[]) : []);
+  const evidence = asArray<Record<string, unknown>>(value.confirmedEvidence)
+    .filter((item) => item && typeof item === 'object')
+    .map((item) => ({
+      evidenceId: String(item.evidenceId ?? 'unknown'),
+      claim: String(item.claim ?? ''),
+      sourceSystem: String(item.sourceSystem ?? 'THREADGLASS'),
+    }));
+  const actions = asArray<Record<string, unknown>>(value.recommendedActions)
+    .filter((item) => item && typeof item === 'object' && typeof item.title === 'string')
+    .map((item) => ({
+      title: String(item.title),
+      targetEdgeId: String(item.targetEdgeId ?? ''),
+      rationale: String(item.rationale ?? ''),
+      preservesLegitimateAccess: item.preservesLegitimateAccess !== false,
+    }));
+  return {
+    summary: typeof value.summary === 'string' ? value.summary : 'The analyst returned an unstructured response.',
+    confirmedEvidence: evidence,
+    inferredLinks: asArray<unknown>(value.inferredLinks).map(String),
+    hypotheses: asArray<unknown>(value.hypotheses).map(String),
+    missingInformation: asArray<unknown>(value.missingInformation).map(String),
+    recommendedActions: actions,
+    draftPathSpecYaml:
+      typeof value.draftPathSpecYaml === 'string' ? value.draftPathSpecYaml : undefined,
+  };
 }
 
 function friendlyStatusCode(status: number, serverError?: unknown): string {
@@ -126,6 +160,12 @@ export const AiAnalystPanel: React.FC = () => {
     controllerRef.current?.abort();
     const controller = new AbortController();
     controllerRef.current = controller;
+    // The analyst can legitimately take a while, but never hang forever.
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 90_000);
     setLoading(true);
     setErrorText(null);
     setResult(null);
@@ -147,6 +187,7 @@ export const AiAnalystPanel: React.FC = () => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          ...csrfTokenHeader('POST', undefined),
         },
         body: JSON.stringify({
           tenantId: analystTenantId,
@@ -156,20 +197,34 @@ export const AiAnalystPanel: React.FC = () => {
         }),
       });
       if (!analystOpenRef.current) return;
-      const data = await resp.json();
+      const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        setErrorText(friendlyStatusCode(resp.status, data.error));
+        if (resp.status === 401) notifyAuthExpired();
+        setErrorText(friendlyStatusCode(resp.status, (data as { error?: unknown }).error));
         setResult(null);
       } else {
-        setResult({
-          model: data.model,
-          analysis: data.analysis as AnalystOutput,
-        });
+        const analysis = normalizeAnalystOutput((data as { analysis?: unknown }).analysis);
+        if (!analysis) {
+          setErrorText('The analyst response was incomplete. Please try the question again.');
+          setResult(null);
+        } else {
+          setResult({
+            model: (data as { model?: string }).model ?? 'ai-analyst',
+            analysis,
+          });
+        }
       }
     } catch (err) {
-      if ((err as { name?: string }).name === 'AbortError') return;
+      if ((err as { name?: string }).name === 'AbortError') {
+        // User closed the panel or a newer query superseded this one.
+        if (timedOut && analystOpenRef.current) {
+          setErrorText('The analyst request timed out. Try a narrower question or retry.');
+        }
+        return;
+      }
       setErrorText(friendlyErrorMessage(err, 'Unable to reach AI Security Analyst endpoint.'));
     } finally {
+      window.clearTimeout(timeoutId);
       if (controllerRef.current === controller) controllerRef.current = null;
       if (mountedRef.current) setLoading(false);
     }

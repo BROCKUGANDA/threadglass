@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { createHash } from 'node:crypto';
+import net from 'node:net';
 import { GoogleGenAI } from '@google/genai';
 import { FieldValue, getDb, type StoreDb } from './server/store.ts';
 import {
@@ -12,6 +13,8 @@ import {
   authenticateUser,
   clearSessionCookie,
   createSession,
+  ensureCsrfCookie,
+  extractCookieSessionToken,
   extractSessionToken,
   getSessionUser,
   getUserByUid,
@@ -24,6 +27,7 @@ import {
   setSessionCookie,
   shouldUseSecureCookie,
   updateUserPassword,
+  verifyCsrfRequest,
 } from './server/auth.ts';
 import type { RateLimitDecision } from './server/httpSecurity.ts';
 import { randomBytes } from 'node:crypto';
@@ -107,6 +111,7 @@ import {
   parseAndValidatePathSpecYaml,
 } from './src/engine/pathspec.ts';
 import {
+  canApproveRemediation,
   computeTamperEvidentHash,
   redactDeepStrings,
   redactSensitiveTokens,
@@ -125,6 +130,7 @@ import {
   type Capability,
 } from './src/engine/rbac.ts';
 import type { GraphEdge, GraphNode, PathSpecRule } from './src/engine/types.ts';
+import { auditChainPayload, evidenceChainPayload } from './src/engine/integrity.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = parsePositiveIntEnv('PORT', 3000, { min: 1, max: 65535 });
@@ -283,11 +289,17 @@ interface RateLimiterLike {
 
 
 /**
- * Store-backed fixed-window limiter shared across instances when the
- * database is configured; falls back to the bounded in-memory limiter.
+ * Bounded in-process fixed-window limiter.
+ *
+ * Rate limiting runs on the hot path of every request; a store transaction
+ * (and its global advisory lock) per request created a throughput ceiling and
+ * pool pressure on the managed database. The in-memory limiter is bounded and
+ * sufficient for the single-instance Render deployment. For horizontal
+ * scaling, replace this with Redis or a shared-store Lua/sliding-window
+ * implementation rather than document transactions.
  */
 function createSharedRateLimiter(
-  scope: string,
+  _scope: string,
   limit: number,
   windowMs: number,
   maxKeys = 5000,
@@ -296,54 +308,8 @@ function createSharedRateLimiter(
   return {
     limit,
     windowMs,
-    async check(key: string): Promise<RateLimitDecision> {
-      const db = getStore();
-      if (!db) return local.check(key);
-      const now = Date.now();
-      const docId = `${scope}:${createHash('sha256').update(key).digest('hex').slice(0, 48)}`;
-      const ref = db.collection('rateLimits').doc(docId);
-      try {
-        return await db.runTransaction(async (tx) => {
-          const snap = await tx.get(ref);
-          const data = snap.exists ? snap.data() : undefined;
-          let count = typeof data?.count === 'number' ? data.count : 0;
-          let prevCount = typeof data?.prevCount === 'number' ? data.prevCount : 0;
-          let resetAt = typeof data?.resetAt === 'number' ? data.resetAt : 0;
-          let windowStart = typeof data?.windowStart === 'number' ? data.windowStart : resetAt - windowMs;
-          if (!snap.exists || resetAt <= now) {
-            // Window rolled: carry the old count forward so a burst straddling
-            // the boundary is accounted for instead of resetting to zero.
-            prevCount = snap.exists ? count : 0;
-            count = 0;
-            windowStart = snap.exists ? resetAt : now;
-            resetAt = now + windowMs;
-          }
-          const elapsed = Math.max(0, now - windowStart);
-          const decay = Math.max(0, 1 - elapsed / windowMs);
-          const effective = prevCount * decay + count;
-          if (effective >= limit) {
-            return {
-              allowed: false,
-              limit,
-              remaining: 0,
-              retryAfterSeconds: Math.max(1, Math.ceil((resetAt - now) / 1000)),
-              resetAt,
-            };
-          }
-          count += 1;
-          await tx.set(ref, { count, prevCount, windowStart, resetAt, scope, updatedAt: FieldValue.serverTimestamp() });
-          return {
-            allowed: true,
-            limit,
-            remaining: Math.max(0, limit - Math.ceil(effective + 1)),
-            retryAfterSeconds: 0,
-            resetAt,
-          };
-        });
-      } catch (err) {
-        console.warn('[tg-rate-limit-shared-fallback]', err instanceof Error ? err.message : String(err));
-        return local.check(key);
-      }
+    check(key: string, now?: number): RateLimitDecision {
+      return local.check(key, now);
     },
   };
 }
@@ -445,6 +411,10 @@ async function resolveCaller(req: Request): Promise<{
       platformAdmin: isPlatformAdmin({ privilege: user.privilege, admin: user.platformAdmin }),
     };
   } catch (err) {
+    // A thrown error here is a store/database outage, not a bad token (an
+    // expired/invalid token resolves to null). Callers must answer 503 rather
+    // than 401 so clients do not wipe cached workspace data on a DB blip.
+    console.error('[tg-session-resolve-error]', err instanceof Error ? err.message : String(err));
     return {
       authenticated: false,
       uid: null,
@@ -452,7 +422,8 @@ async function resolveCaller(req: Request): Promise<{
       emailVerified: false,
       privilege: null,
       platformAdmin: false,
-      tokenError: err instanceof Error ? err.message : 'Invalid session',
+      authUnavailable: true,
+      tokenError: err instanceof Error ? err.message : 'Session store unavailable',
     };
   }
 }
@@ -474,6 +445,16 @@ async function authGate(
       body: {
         error: 'Sign in to continue.',
         code: 'auth_required',
+      },
+    };
+  }
+  if (caller.authUnavailable) {
+    return {
+      status: 503,
+      body: {
+        error: 'The session service is temporarily unavailable. Please retry shortly.',
+        code: 'auth_unavailable',
+        retryable: true,
       },
     };
   }
@@ -539,6 +520,14 @@ async function requireVerifiedCaller(
     res.status(401).json({
       error: 'Sign in to continue.',
       code: 'auth_required',
+    });
+    return null;
+  }
+  if (caller.authUnavailable) {
+    res.status(503).json({
+      error: 'The session service is temporarily unavailable. Please retry shortly.',
+      code: 'auth_unavailable',
+      retryable: true,
     });
     return null;
   }
@@ -824,19 +813,50 @@ function trustedProxyPeers(): string[] {
  * when the direct socket peer is a configured reverse proxy; a client-supplied
  * header is ignored otherwise so spoofed XFF cannot rotate rate-limit buckets.
  */
+function normalizeIp(value: string | undefined | null): string {
+  return String(value ?? '').trim().replace(/^::ffff:/, '').toLowerCase();
+}
+
+function buildTrustedProxyBlockList(): net.BlockList {
+  const list = new net.BlockList();
+  for (const peer of trustedProxyPeers()) {
+    try {
+      if (peer.includes('/')) {
+        const [address, prefixRaw] = peer.split('/');
+        const prefix = Number(prefixRaw);
+        const type = address.includes(':') ? 'ipv6' : 'ipv4';
+        if (Number.isInteger(prefix)) list.addSubnet(address, prefix, type);
+      } else {
+        list.addAddress(peer);
+      }
+    } catch {
+      // Ignore malformed peer entries rather than failing request handling.
+    }
+  }
+  return list;
+}
+
 function clientIp(req: Request): string {
-  const rawDirect = String(req.socket.remoteAddress ?? '');
-  const direct = rawDirect.replace(/^::ffff:/, '').toLowerCase() || 'local';
+  const direct = normalizeIp(req.socket.remoteAddress) || 'local';
   if (!trustProxyEnabled()) return direct;
   const xff = req.headers['x-forwarded-for'];
   if (typeof xff !== 'string' || !xff.trim()) return direct;
   const peers = trustedProxyPeers();
   if (!peers.length) return direct;
-  if (!peers.includes(direct) && !peers.includes(rawDirect.toLowerCase())) return direct;
-  const entries = xff.split(',').map((e) => e.trim()).filter(Boolean);
-  const last = entries[entries.length - 1];
-  if (!last) return direct;
-  return last.replace(/^::ffff:/, '').trim().toLowerCase() || direct;
+  const trusted = buildTrustedProxyBlockList();
+  // The immediate socket peer must itself be a trusted proxy.
+  if (!trusted.check(direct)) return direct;
+  const entries = xff
+    .split(',')
+    .map((entry) => normalizeIp(entry))
+    .filter(Boolean);
+  if (!entries.length) return direct;
+  // Walk right-to-left skipping trusted proxy hops; the first untrusted
+  // address is the real client. If every hop is trusted, use the leftmost.
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (!trusted.check(entries[i])) return entries[i];
+  }
+  return entries[0] || direct;
 }
 
 async function startServer() {
@@ -975,6 +995,37 @@ async function startServer() {
     return next();
   });
 
+  // Double-submit CSRF bootstrap: a cookie-session browser that has not been
+  // issued a csrf_token yet gets one before any state-changing call can fail
+  // verification. Bearer-token clients and unauthenticated requests are left
+  // untouched (no session cookie to protect).
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    if (req.headers.authorization) return next();
+    if (!extractCookieSessionToken(req)) return next();
+    ensureCsrfCookie(req, res, shouldUseSecureCookie(req, isProduction));
+    return next();
+  });
+
+  // Double-submit CSRF check for cookie-session browsers: state-changing
+  // /api calls must echo the readable csrf_token cookie in X-CSRF-Token,
+  // compared in constant time. Exempt: safe methods, Authorization-header
+  // API/CLI clients (not cookie browsers), requests without a session cookie
+  // (public state-changing routes such as sign-in), and signature-verified
+  // webhooks.
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    if (!isStateChangingMethod(req.method)) return next();
+    if (req.headers.authorization) return next();
+    if (!extractCookieSessionToken(req)) return next();
+    if (String(req.path ?? '').split('/').includes('webhook')) return next();
+    if (!verifyCsrfRequest(req)) {
+      return res.status(403).json({
+        error: 'This request could not be verified. Reload the page and try again.',
+        code: 'CSRF_INVALID',
+      });
+    }
+    return next();
+  });
+
   app.use(express.json({ limit: '512kb' }));
 
   // Sliding cookie-session renewal for API calls (skipped on auth transitions
@@ -1070,6 +1121,7 @@ async function startServer() {
         shouldUseSecureCookie(req, isProduction),
         session.expiresAt,
       );
+      ensureCsrfCookie(req, res, shouldUseSecureCookie(req, isProduction));
       return res.status(201).json({
         user: authUserPayload(result.user),
         expiresAt: session.expiresAt,
@@ -1121,6 +1173,7 @@ async function startServer() {
         shouldUseSecureCookie(req, isProduction),
         session.expiresAt,
       );
+      ensureCsrfCookie(req, res, shouldUseSecureCookie(req, isProduction));
       return res.json({ user: authUserPayload(user), expiresAt: session.expiresAt });
     }),
   );
@@ -1179,6 +1232,7 @@ async function startServer() {
         shouldUseSecureCookie(req, isProduction),
         session.expiresAt,
       );
+      ensureCsrfCookie(req, res, shouldUseSecureCookie(req, isProduction));
       return res.json({ updated: true, expiresAt: session.expiresAt });
     }),
   );
@@ -2582,19 +2636,23 @@ Analyst question: ${safeQuery}`;
           });
         }
         plan = parsed.data.plan;
-      } else {
-        plan = inheritedPlan;
       }
+      // Self-serve workspaces always start on Foundation: inheriting a trial or
+      // paid tier onto a child workspace minted permanent paid billing state
+      // with no subscription. The owner's highest effective plan only raises the
+      // workspace COUNT cap; each workspace upgrades through its own Billing.
+      const capPlan: TenantPlan = caller.platformAdmin ? plan : inheritedPlan;
       const entitlements = getPlanEntitlements(plan);
-      if (ownedSnap.size > 0 && !multiWorkspaceAllowed(plan)) {
+      const capEntitlements = getPlanEntitlements(capPlan);
+      if (ownedSnap.size > 0 && !multiWorkspaceAllowed(capPlan)) {
         return res.status(403).json({
-          error: `Your plan (${entitlements.label}) allows a single cloud workspace. Contact AI AZIMARA to upgrade for multi-workspace.`,
+          error: `Your plan (${capEntitlements.label}) allows a single cloud workspace. Contact AI AZIMARA to upgrade for multi-workspace.`,
           code: 'multi_workspace_unavailable',
         });
       }
-      if (ownedSnap.size >= entitlements.maxTenants) {
+      if (ownedSnap.size >= capEntitlements.maxTenants) {
         return res.status(403).json({
-          error: `Your plan (${entitlements.label}) allows ${entitlements.maxTenants} workspace(s). Contact AI AZIMARA to upgrade.`,
+          error: `Your plan (${capEntitlements.label}) allows ${capEntitlements.maxTenants} workspace(s). Contact AI AZIMARA to upgrade.`,
           code: 'plan_limit_reached',
         });
       }
@@ -2612,7 +2670,6 @@ Analyst question: ${safeQuery}`;
         slug,
         ownerId: caller.uid,
         plan,
-        ...(inheritedSourceTenantId ? { inheritedFromTenantId: inheritedSourceTenantId } : {}),
         isDemo: true,
         retentionDays: getDefaultRetentionDays(plan),
         aiEnabled: entitlements.aiAnalyst,
@@ -3081,23 +3138,44 @@ Analyst question: ${safeQuery}`;
           evidenceHead.exists && typeof evidenceHead.data()?.hash === 'string'
             ? String(evidenceHead.data()!.hash)
             : 'GENESIS';
-        const auditHash = computeTamperEvidentHash(
-          `audit|${tenantId}|${caller.uid}|${auditAction}|${targetType}|${targetId}|${summary}`,
-          auditPrevHash,
-        );
-        const evidenceHash = computeTamperEvidentHash(
-          `evidence|${tenantId}|${caller.uid}|${targetType}|${targetId}|${summary}`,
-          evidencePrevHash,
-        );
-        await tx.set(auditRef, {
+        // Chain records must follow the engine payload contract so cloud
+        // records verify cleanly with verifyAuditChain/verifyEvidenceChain.
+        const nowIso = new Date().toISOString();
+        const auditDoc = {
           id: logId,
           tenantId,
-          actorUid: caller.uid,
+          actor: caller.uid,
+          role,
           action: auditAction,
           targetType: targetType.slice(0, 80),
           targetId: targetId.slice(0, 128),
+          timestamp: nowIso,
+          details: summary.slice(0, 500),
+        };
+        const auditPayload = auditChainPayload(auditDoc);
+        const auditHash = computeTamperEvidentHash(auditPayload, auditPrevHash);
+        const evidenceDoc = {
+          id: evId,
+          tenantId,
+          category,
+          sourceSystem: 'THREADGLASS Workspace',
+          sourceObjectId: targetId.slice(0, 128),
+          snapshotId: '',
+          collectedAt: nowIso,
+          observedAt: nowIso,
+          normalizationVersion: 'norm.v2.4',
+          redactionStatus: 'clean',
+          confidence: 'simulated',
+          summary: summary.slice(0, 1000),
+          relatedEntityId: targetId.slice(0, 128),
+        };
+        const evidencePayload = evidenceChainPayload(evidenceDoc);
+        const evidenceHash = computeTamperEvidentHash(evidencePayload, evidencePrevHash);
+        await tx.set(auditRef, {
+          ...auditDoc,
           hash: auditHash,
           prevHash: auditPrevHash,
+          chainPayload: auditPayload,
           correlationId: String(res.locals?.correlationId ?? res.getHeader('X-Correlation-Id') ?? 'tg-none'),
           createdAt: FieldValue.serverTimestamp(),
         });
@@ -3107,15 +3185,10 @@ Analyst question: ${safeQuery}`;
           updatedAt: FieldValue.serverTimestamp(),
         });
         await tx.set(evidenceRef, {
-          id: evId,
-          tenantId,
-          category,
-          sourceSystem: 'THREADGLASS Workspace',
-          summary: summary.slice(0, 1000),
-          confidence: 'simulated',
+          ...evidenceDoc,
           hash: evidenceHash,
           prevHash: evidencePrevHash,
-          relatedEntityId: targetId.slice(0, 128),
+          chainPayload: evidencePayload,
           createdBy: caller.uid,
           correlationId: String(res.locals?.correlationId ?? res.getHeader('X-Correlation-Id') ?? 'tg-none'),
           createdAt: FieldValue.serverTimestamp(),
@@ -3378,7 +3451,38 @@ Analyst question: ${safeQuery}`;
         status: parsed.data.status,
         updatedAt: FieldValue.serverTimestamp(),
       };
-      if (parsed.data.approvedByUid !== undefined) patch.approvedBy = parsed.data.approvedByUid;
+      // Approval is a privileged Separation-of-Duties action: only Owner/CISO
+      // (or platform admin) may approve, the proposer can never self-approve,
+      // and the approver identity comes from the verified session — never the
+      // request body.
+      if (parsed.data.status === 'approved') {
+        const approveVerdict = tenantRoleVerdict(
+          membership?.role,
+          membership?.status,
+          caller.platformAdmin,
+          'approve',
+          {
+            error: 'Owner or CISO approval authority is required.',
+            code: 'insufficient_privilege',
+          },
+        );
+        if (!approveVerdict.allowed) {
+          return res.status(approveVerdict.status).json({ error: approveVerdict.error, code: approveVerdict.code });
+        }
+        const proposedBy = String(existing.data()?.proposedBy ?? '');
+        if (!caller.platformAdmin) {
+          const approverRole = isTenantRole(membership?.role) ? membership.role : 'observer';
+          const sod = canApproveRemediation(caller.uid, approverRole, proposedBy);
+          if (!sod.allowed) {
+            return res.status(403).json({
+              error: sod.reason ?? 'Separation of duties check failed.',
+              code: 'approval_sod_violation',
+            });
+          }
+        }
+        patch.approvedBy = caller.uid;
+        patch.approvedAt = new Date().toISOString();
+      }
       if (parsed.data.beforePathCount !== undefined) patch.beforePathCount = parsed.data.beforePathCount;
       if (parsed.data.afterPathCount !== undefined) patch.afterPathCount = parsed.data.afterPathCount;
       if (parsed.data.preservationPassed !== undefined) patch.preservationPassed = parsed.data.preservationPassed;
@@ -3919,6 +4023,16 @@ Analyst question: ${safeQuery}`;
       if (!caller) return;
       const tenantId = typeof req.query.tenantId === 'string' ? req.query.tenantId : '';
       if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId)) return res.status(400).json({ error: 'Invalid tenant id' });
+      const ssoMembership = await getTenantMembership(caller.uid, tenantId);
+      const ssoVerdict = tenantRoleVerdict(
+        ssoMembership?.role,
+        ssoMembership?.status,
+        caller.platformAdmin,
+        'read_graphs',
+      );
+      if (!ssoVerdict.allowed) {
+        return res.status(ssoVerdict.status).json({ error: ssoVerdict.error, code: ssoVerdict.code });
+      }
       const db = getStore();
       if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
       const context = await getTenantBillingContext(tenantId);

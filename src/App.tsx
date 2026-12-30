@@ -175,7 +175,9 @@ const PAGE_CAPABILITY: Record<WorkspacePageId, Capability> = {
   evidence: 'audit_read',
   integrations: 'manage_integrations',
   reports: 'audit_read',
-  billing: 'billing_admin',
+  // Billing is readable by every tenant role; write actions (checkout, plan
+  // changes) remain owner-only on the server and in BillingView's canManageBilling.
+  billing: 'read_graphs',
   admin: 'invite_members',
 };
 
@@ -854,7 +856,6 @@ const WorkspaceShell: React.FC = () => {
               name={activePage}
               variant="page"
               fallback={<PageSkeleton />}
-              onReset={() => navigate('overview')}
             >
               {renderPage()}
             </AsyncBoundary>
@@ -1081,8 +1082,9 @@ const WorkspaceShell: React.FC = () => {
       )}
 
       <OnboardingTourOverlay />
-      <AiAnalystPanel />
-      <GlobalErrorListeners />
+      <ErrorBoundary name="ai-analyst" variant="section">
+        <AiAnalystPanel />
+      </ErrorBoundary>
     </div>
   );
 };
@@ -1093,6 +1095,7 @@ export default function App({ initialPath }: { initialPath?: string } = {}) {
       <WorkspaceProvider initialPath={initialPath}>
         <WorkspaceShell />
         <AuthModal />
+        <GlobalErrorListeners />
       </WorkspaceProvider>
     </ErrorBoundary>
   );

@@ -2,6 +2,8 @@
  * Shared browser API client.
  *
  * - Sends the HttpOnly session cookie (`credentials: 'same-origin'`).
+ * - Echoes the readable csrf_token cookie in X-CSRF-Token on state-changing
+ *   cookie-session calls without an Authorization header (double-submit CSRF).
  * - Applies a default timeout and turns network/abort/timeout failures into
  *   friendly AppErrors.
  * - Parses the server error envelope `{ error, code, details, correlationId }`
@@ -9,6 +11,7 @@
  */
 import { AppError, isAbortError, isTimeoutError, toFriendlyError } from './errors';
 import { notifyAuthExpired } from './authClient';
+import { csrfTokenHeader, readCsrfToken } from './csrf';
 
 export interface ApiRequestOptions {
   method?: string;
@@ -48,7 +51,23 @@ export function formatErrorDetails(details: unknown): string {
 }
 
 export async function apiRequest<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
+  return apiRequestOnce<T>(path, options, false);
+}
+
+/**
+ * One attempt. The public wrapper retries once when the server answers 403
+ * CSRF_INVALID because the browser had no csrf_token yet: the /api bootstrap
+ * middleware attaches Set-Cookie csrf_token to that very response, so the
+ * cookie lands in document.cookie and the retry can echo it. The guard runs
+ * before any route handler, so the rejected attempt had no side effects.
+ */
+async function apiRequestOnce<T>(
+  path: string,
+  options: ApiRequestOptions = {},
+  retried: boolean,
+): Promise<T> {
   const { method = 'GET', body, headers = {}, signal, timeoutMs = 20_000, raw = false } = options;
+  const tokenBefore = readCsrfToken();
   const controller = new AbortController();
   let timedOut = false;
   const timeout = window.setTimeout(() => {
@@ -70,6 +89,7 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
       signal: controller.signal,
       headers: {
         ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
+        ...csrfTokenHeader(method, headers),
         ...headers,
       },
       body: hasBody ? JSON.stringify(body) : undefined,
@@ -101,6 +121,18 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
   }
   if (!response.ok && !raw) {
     const envelope = (data && typeof data === 'object' ? data : {}) as ApiErrorEnvelope;
+    // CSRF bootstrap race: the browser had no csrf_token when this call went
+    // out; the rejection itself carries Set-Cookie csrf_token, so retry once
+    // with the freshly readable cookie before surfacing the error.
+    if (
+      !retried &&
+      response.status === 403 &&
+      envelope.code === 'CSRF_INVALID' &&
+      tokenBefore === null &&
+      readCsrfToken() !== null
+    ) {
+      return apiRequestOnce<T>(path, options, true);
+    }
     const detailText = formatErrorDetails(envelope.details);
     const rawMessage = detailText || (typeof envelope.error === 'string' ? envelope.error : '');
     const friendly = toFriendlyError({
