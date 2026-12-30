@@ -1,4 +1,5 @@
 import React, { useEffect } from 'react';
+import { useFocusTrap } from './FocusTrap';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -9,6 +10,7 @@ import {
 } from 'lucide-react';
 import { Severity } from '../engine/types';
 import { AppError } from '../lib/errors';
+import { isTypingTarget } from '../lib/dom';
 
 const FRIENDLY_CODES: Array<[RegExp, string]> = [
   [/auth\/popup-closed-by-user/, 'The sign-in window closed before sign-in finished. Try again.'],
@@ -178,10 +180,13 @@ export const DetailDrawer: React.FC<{
   subtitle?: string;
   children: React.ReactNode;
 }> = ({ open, onClose, title, subtitle, children }) => {
+  const drawerTrapRef = useFocusTrap(open, true);
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      // Never close mid-input: Escape while focus sits in a text control inside
+      // the drawer would discard what the user is typing.
+      if (event.key === 'Escape' && !isTypingTarget(event.target)) onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -190,6 +195,7 @@ export const DetailDrawer: React.FC<{
   if (!open) return null;
   return (
     <div
+      ref={drawerTrapRef}
       className="fixed inset-0 z-50 flex justify-end bg-black/60"
       role="dialog"
       aria-modal="true"
@@ -223,6 +229,26 @@ export const DetailDrawer: React.FC<{
         <div className="flex-1 overflow-y-auto p-5 space-y-5">{children}</div>
       </div>
     </div>
+  );
+};
+
+export const ShowMoreRows: React.FC<{
+  total: number;
+  shown: number;
+  onClick: () => void;
+  chunk?: number;
+}> = ({ total, shown, onClick, chunk = 10 }) => {
+  if (shown >= total) return null;
+  const remaining = total - shown;
+  const next = Math.min(chunk, remaining);
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="mt-2 w-full rounded-md border border-[#293638] bg-[#0B1012] px-3 py-1.5 text-xs text-[#86C7CF] hover:border-[#22D3EE]"
+    >
+      Show {next} more · {shown} of {total} shown
+    </button>
   );
 };
 

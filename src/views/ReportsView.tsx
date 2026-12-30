@@ -5,7 +5,7 @@ import { formatPathSpecCliReport } from '../engine/pathspec';
 import { rowsToCsvWithBom } from '../engine/export';
 import { computeWorkspacePosture } from '../engine/posture';
 import { calculateNodeRisk } from '../engine/risk';
-import { PostureGauge, SeverityLabel } from '../components/ui';
+import { PostureGauge, SeverityLabel, ShowMoreRows } from '../components/ui';
 
 type ReportType =
   | 'executive'
@@ -85,6 +85,7 @@ export const ReportsView: React.FC = () => {
   const canExportReports = hasPermission('export_reports');
   const [reportType, setReportType] = useState<ReportType>('executive');
   const [lightPreview, setLightPreview] = useState(false);
+  const [reportsShow, setReportsShow] = useState(8);
 
   const cliSummary = useMemo(
     () =>
@@ -302,12 +303,16 @@ export const ReportsView: React.FC = () => {
     );
   };
 
+  // Light print preview reuses brand tokens (deep ink on paper, steel borders,
+  // ivory-tinted wells) instead of raw slate grays, keeping print contrast readable.
   const surfaceClass = lightPreview
-    ? 'bg-white text-slate-900 border-slate-300'
+    ? 'bg-white text-[#0B1012] border-[#293638]'
     : 'bg-[#11191B] text-[#E9E7DF] border-[#293638]';
-  const mutedText = lightPreview ? 'text-slate-600' : 'text-[#A3B1AC]';
+  const mutedText = lightPreview
+    ? 'text-[rgba(11,16,18,0.62)]'
+    : 'text-[#A3B1AC]';
   const boxClass = lightPreview
-    ? 'border-slate-200 bg-slate-50'
+    ? 'border-[#949A9B] bg-[#FAF9F7]'
     : 'border-[#293638] bg-[#0B1012]';
   const activeReportMeta = REPORT_TYPES.find((r) => r.id === reportType);
 
@@ -462,7 +467,8 @@ export const ReportsView: React.FC = () => {
                   No open exposure findings under active counterfactual mitigations.
                 </div>
               ) : (
-                findings.slice(0, 8).map((f) => (
+                <div className="space-y-2">
+                {findings.slice(0, reportsShow).map((f) => (
                   <div key={f.id} className={`rounded-lg border p-3 space-y-1 ${boxClass}`}>
                     <div className="flex justify-between gap-2 font-semibold">
                       <span>{f.title}</span>
@@ -475,7 +481,13 @@ export const ReportsView: React.FC = () => {
                       {f.recommendedEdgeId || 'n/a'}
                     </div>
                   </div>
-                ))
+                ))}
+                <ShowMoreRows
+                  total={findings.length}
+                  shown={reportsShow}
+                  onClick={() => setReportsShow((prev) => Math.min(findings.length, prev + 10))}
+                />
+                </div>
               )}
             </div>
           </div>

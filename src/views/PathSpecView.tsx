@@ -20,6 +20,7 @@ import {
   friendlyErrorMessage,
   OutcomeLabel,
   SeverityLabel,
+  ShowMoreRows,
 } from '../components/ui';
 import { Environment, PathSpecRule } from '../engine/types';
 
@@ -49,6 +50,7 @@ export const PathSpecView: React.FC = () => {
   const [yamlDraft, setYamlDraft] = useState<string>(activeRule?.yaml ?? '');
   const [showCliModal, setShowCliModal] = useState(false);
   const [savingRule, setSavingRule] = useState(false);
+  const [histShow, setHistShow] = useState(8);
   const mountedRef = useRef(true);
   useEffect(
     () => () => {
@@ -413,7 +415,7 @@ export const PathSpecView: React.FC = () => {
                 />
                 {!liveValidation.valid ? (
                   <div className="rounded border border-[#F07167]/60 bg-[#0B1012] p-2.5 text-xs font-mono text-[#F07167]">
-                    Schema Validation Error: {liveValidation.errors.join(' · ')}
+                    Fix these PathSpec YAML issues: {liveValidation.errors.join(' · ')}
                   </div>
                 ) : (
                   <div className="text-xs font-mono text-[#BCE4D3] inline-flex items-center gap-1.5">
@@ -650,7 +652,7 @@ export const PathSpecView: React.FC = () => {
                   Recent Execution History
                 </div>
                 <div className="max-h-36 overflow-y-auto divide-y divide-[#293638]/60 text-xs">
-                  {executionHistory.slice(0, 8).map((ex) => (
+                  {executionHistory.slice(0, histShow).map((ex) => (
                     <div
                       key={ex.executionId}
                       className="py-1.5 flex items-center justify-between gap-3"
@@ -667,6 +669,11 @@ export const PathSpecView: React.FC = () => {
                     </div>
                   ))}
                 </div>
+                <ShowMoreRows
+                  total={executionHistory.length}
+                  shown={histShow}
+                  onClick={() => setHistShow((prev) => Math.min(executionHistory.length, prev + 10))}
+                />
               </div>
             </div>
           )}

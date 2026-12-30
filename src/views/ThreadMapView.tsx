@@ -26,7 +26,7 @@ import { useWorkspace } from '../context/WorkspaceContext';
 import { findBoundedPaths } from '../engine/graph';
 import { calculateNodeRisk } from '../engine/risk';
 import { EdgeType, GraphEdge, GraphNode } from '../engine/types';
-import { formatDateOnly, SeverityLabel } from '../components/ui';
+import { EmptyState, formatDateOnly, SeverityLabel } from '../components/ui';
 
 interface CartographyNodeData extends Record<string, unknown> {
   graphNode: GraphNode;
@@ -155,6 +155,24 @@ export const ThreadMapView: React.FC = () => {
   const [traceTarget, setTraceTarget] = useState<string>('prod-customer-ledger');
   const [traceActive, setTraceActive] = useState<boolean>(true);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+
+  // Any filter actively narrowing the universe (search, category, edge type,
+  // neighborhood, traced-chain isolation). Empty when the workspace itself is empty.
+  const filtersActive =
+    searchQuery.trim() !== '' ||
+    categoryFilter !== 'all' ||
+    edgeTypeFilter !== 'all' ||
+    focusNeighborhood ||
+    traceOnlyFocus;
+
+  const resetFilters = () => {
+    setSearchQuery('');
+    setCategoryFilter('all');
+    setEdgeTypeFilter('all');
+    setFocusNeighborhood(false);
+    setTraceOnlyFocus(false);
+    setTraceActive(true);
+  };
 
   useEffect(() => {
     if (selectedNodeId && !nodes.some((n) => n.id === selectedNodeId)) {
@@ -518,6 +536,20 @@ export const ThreadMapView: React.FC = () => {
       <div className="grid xl:grid-cols-12 gap-4">
         <div className="xl:col-span-8 rounded-xl border border-[#293638] bg-[#0B1012] overflow-hidden">
           <div className="h-[600px] w-full" data-testid="thread-map-canvas">
+            {flowNodes.length === 0 ? (
+              <div className="h-full flex items-center justify-center p-6">
+                <EmptyState
+                  title={filtersActive ? 'No identities match filter' : 'No identities to map'}
+                  description={
+                    filtersActive
+                      ? 'Category, search, neighborhood, or traced-chain filters left nothing to map. Clear them to see the full universe.'
+                      : 'This workspace has no identities yet.'
+                  }
+                  actionLabel={filtersActive ? 'Reset filters' : undefined}
+                  onAction={filtersActive ? resetFilters : undefined}
+                />
+              </div>
+            ) : (
             <ReactFlow
               key={`${traceOnlyFocus ? 'isolated' : 'full'}-${focusNeighborhood ? 'nbr' : 'all'}-${categoryFilter}-${traceSource}-${traceTarget}`}
               nodes={flowNodes}
@@ -544,6 +576,7 @@ export const ThreadMapView: React.FC = () => {
                 className="!bg-[#11191B] !border-[#293638]"
               />
             </ReactFlow>
+            )}
           </div>
           <div className="border-t border-[#293638] bg-[#11191B] px-4 py-2 flex flex-wrap items-center gap-4 text-[11px] font-mono text-[#A3B1AC]">
             <span className="text-[#F07167]">— Active Attack Chain</span>

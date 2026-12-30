@@ -10,18 +10,18 @@ const Shell: React.FC<{ title: string; eyebrow: string; children: React.ReactNod
 }) => (
   <div className="min-h-screen bg-[#0B1012] text-[#E9E7DF] tg-contour-bg">
     <header className="border-b border-[#293638] bg-[#0B1012]/95">
-      <div className="max-w-5xl mx-auto px-5 h-16 flex items-center justify-between gap-4">
-        <a href="/" className="inline-flex items-center gap-2 text-[#E9E7DF]" aria-label="THREADGLASS home">
+      <div className="max-w-5xl mx-auto px-5 min-h-16 py-2 flex items-center justify-between gap-4">
+        <a href="/" className="inline-flex items-center gap-2 text-[#E9E7DF] shrink-0" aria-label="THREADGLASS home">
           <ThreadglassLogo size="sm" />
         </a>
-        <nav className="flex items-center gap-4 text-xs text-[#A3B1AC]">
-          <a href="/security" className="hover:text-[#E9E7DF]">Security</a>
-          <a href="/pricing" className="hover:text-[#E9E7DF]">Pricing</a>
-          <a href="/privacy" className="hover:text-[#E9E7DF]">Privacy</a>
-          <a href="/terms" className="hover:text-[#E9E7DF]">Terms</a>
+        <nav className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1 text-xs text-[#A3B1AC]">
+          <a href="/security" className="inline-flex items-center min-h-[44px] px-2 py-2 hover:text-[#E9E7DF]">Security</a>
+          <a href="/pricing" className="inline-flex items-center min-h-[44px] px-2 py-2 hover:text-[#E9E7DF]">Pricing</a>
+          <a href="/privacy" className="inline-flex items-center min-h-[44px] px-2 py-2 hover:text-[#E9E7DF]">Privacy</a>
+          <a href="/terms" className="inline-flex items-center min-h-[44px] px-2 py-2 hover:text-[#E9E7DF]">Terms</a>
           <a
             href="/app/overview"
-            className="rounded-md bg-[#E99A65] px-3 py-1.5 font-semibold text-[#0B1012] hover:bg-[#e58a4d]"
+            className="inline-flex items-center rounded-md bg-[#E99A65] px-4 py-2.5 font-semibold text-[#0B1012] hover:bg-[#e58a4d] whitespace-nowrap min-h-[44px]"
           >
             Open workspace
           </a>

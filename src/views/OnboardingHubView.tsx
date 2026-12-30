@@ -40,6 +40,7 @@ export const OnboardingHubView: React.FC = () => {
     activeTenant,
     activeOperator,
     hasPermission,
+    showToast,
   } = useWorkspace();
   const canInvite = hasPermission('manage_members');
   const canInviteOwner = activeOperator.role === 'owner';
@@ -51,7 +52,10 @@ export const OnboardingHubView: React.FC = () => {
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<TenantRole>('engineer');
   const [inviteError, setInviteError] = useState<string | null>(null);
+  const [inviteBusy, setInviteBusy] = useState(false);
   const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
+  const [flippedIds, setFlippedIds] = useState<Record<string, boolean>>({});
+  const [revealIds, setRevealIds] = useState<Record<string, boolean>>({});
   const mountedRef = useRef(true);
   useEffect(
     () => () => {
@@ -74,18 +78,24 @@ export const OnboardingHubView: React.FC = () => {
 
   const handleInviteSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (inviteBusy) return;
     const check = validateTeamInviteEmail(inviteEmail);
     if (!check.valid) {
       setInviteError(check.error);
       return;
     }
-    const res = await inviteTeamMember(inviteEmail, inviteRole);
-    if (!res.ok) {
-      setInviteError(res.message);
-      return;
+    setInviteBusy(true);
+    try {
+      const res = await inviteTeamMember(inviteEmail, inviteRole);
+      if (!res.ok) {
+        setInviteError(res.message);
+        return;
+      }
+      setInviteError(null);
+      setInviteEmail('');
+    } finally {
+      setInviteBusy(false);
     }
-    setInviteError(null);
-    setInviteEmail('');
   };
 
   const copyShareableLink = (id: string, email: string) => {
@@ -95,7 +105,9 @@ export const OnboardingHubView: React.FC = () => {
     const url =
       record?.inviteUrl ??
       `${origin}/?tenant=${encodeURIComponent(activeTenant.slug)}&invite=${encodeURIComponent(email)}`;
-    navigator.clipboard?.writeText(url).catch(() => {});
+    navigator.clipboard?.writeText(url).catch(() => {
+      showToast('error', 'Clipboard copy failed. Copy the invite link manually or allow clipboard access.');
+    });
     setCopiedInviteId(id);
     window.setTimeout(() => {
       if (mountedRef.current) setCopiedInviteId(null);
@@ -120,7 +132,7 @@ export const OnboardingHubView: React.FC = () => {
             <button
               type="button"
               onClick={() => startGuidedTour(1)}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#E99A65] text-[#0B1012] text-xs font-semibold hover:bg-[#e58a4d] whitespace-nowrap"
+              className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2.5 rounded-lg bg-[#E99A65] text-[#0B1012] text-xs font-semibold hover:bg-[#e58a4d] whitespace-nowrap"
             >
               <Compass className="w-3.5 h-3.5" />
               Start 7-Stage Guided Tour
@@ -128,7 +140,7 @@ export const OnboardingHubView: React.FC = () => {
             <button
               type="button"
               onClick={() => navigate(activeProfile.recommendedFirstRoute)}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-[#22D3EE]/45 bg-[#06090D] text-xs font-medium text-[#22D3EE] hover:border-[#22D3EE] whitespace-nowrap"
+              className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2.5 rounded-lg border border-[#22D3EE]/45 bg-[#06090D] text-xs font-medium text-[#22D3EE] hover:border-[#22D3EE] whitespace-nowrap"
             >
               <Play className="w-3.5 h-3.5" />
               {activeProfile.recommendedActionLabel}
@@ -136,7 +148,7 @@ export const OnboardingHubView: React.FC = () => {
             <button
               type="button"
               onClick={() => navigate('config-wizard')}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] hover:border-[#86C7CF] whitespace-nowrap"
+              className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2.5 rounded-lg border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] hover:border-[#86C7CF] whitespace-nowrap"
             >
               <Sliders className="w-3.5 h-3.5 text-[#86C7CF]" />
               Setup Wizard
@@ -170,7 +182,7 @@ export const OnboardingHubView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => navigate(onboardingProgress.nextStep!.targetPage)}
-                className="text-[#E99A65] hover:underline whitespace-nowrap"
+                className="inline-flex items-center min-h-[44px] px-2 py-2 text-[#E99A65] hover:underline whitespace-nowrap"
               >
                 Resume Next →
               </button>
@@ -200,17 +212,28 @@ export const OnboardingHubView: React.FC = () => {
             const active = profile.id === onboardingPersona;
             const roleCaps = roleCapabilities(profile.mappedTenantRole);
             return (
-              <div key={profile.id} className="tg-flip-card" style={{ animationDelay: `${index * 70}ms` }}>
+              <div
+                key={profile.id}
+                className={`tg-flip-card ${flippedIds[profile.id] ? 'is-flipped' : ''}`}
+                style={{ animationDelay: `${index * 70}ms` }}
+                onMouseEnter={() => setRevealIds((prev) => ({ ...prev, [profile.id]: true }))}
+                onMouseLeave={() => setRevealIds((prev) => ({ ...prev, [profile.id]: false }))}
+              >
                 <button
                   type="button"
-                  onClick={() => setOnboardingPersona(profile.id)}
+                  onClick={() => {
+                    setOnboardingPersona(profile.id);
+                    setFlippedIds((prev) => ({ ...prev, [profile.id]: !prev[profile.id] }));
+                  }}
+                  onFocus={() => setRevealIds((prev) => ({ ...prev, [profile.id]: true }))}
+                  onBlur={() => setRevealIds((prev) => ({ ...prev, [profile.id]: false }))}
                   className={`tg-flip-inner w-full text-left rounded-xl border p-3.5 transition-colors space-y-1.5 ${
                     active
                       ? 'border-[#22D3EE] bg-[#15242B]'
                       : 'border-[#293638] bg-[#0B1012] hover:border-[#86C7CF]/50'
                   }`}
                 >
-                  <div className="tg-flip-front">
+                  <div className="tg-flip-front" aria-hidden={flippedIds[profile.id] || revealIds[profile.id] ? true : undefined}>
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-[#E9E7DF]">
                         {profile.label}
@@ -227,7 +250,7 @@ export const OnboardingHubView: React.FC = () => {
                       → {profile.mappedTenantRole.toUpperCase()}
                     </div>
                   </div>
-                  <div className="tg-flip-back">
+                  <div className="tg-flip-back" aria-hidden={flippedIds[profile.id] || revealIds[profile.id] ? undefined : true}>
                     <div className="text-[10px] font-mono uppercase tracking-wide text-[#22D3EE] mb-1.5">
                       Capability badges
                     </div>
@@ -277,7 +300,7 @@ export const OnboardingHubView: React.FC = () => {
                     role="tab"
                     aria-selected={categoryFilter === cat}
                     onClick={() => setCategoryFilter(cat)}
-                    className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    className={`inline-flex items-center min-h-[44px] px-3 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                       categoryFilter === cat
                         ? 'bg-[#22D3EE] text-[#061014] font-semibold'
                         : 'bg-[#0B1012] text-[#A3B1AC] border border-[#293638] hover:text-[#E9E7DF]'
@@ -301,7 +324,7 @@ export const OnboardingHubView: React.FC = () => {
                     type="button"
                     onClick={() => toggleChecklistStepManual(step.id)}
                     aria-label={`Toggle "${step.title}" completion`}
-                    className={`mt-0.5 w-5 h-5 rounded border flex items-center justify-center shrink-0 transition-colors ${
+                    className={`mt-0.5 w-11 h-11 min-w-[44px] min-h-[44px] rounded border flex items-center justify-center shrink-0 transition-colors ${
                       step.completed
                         ? 'bg-[#34D399] border-[#34D399] text-[#061014]'
                         : 'border-[#293638] bg-[#0B1012] text-transparent hover:border-[#22D3EE]'
@@ -408,7 +431,7 @@ export const OnboardingHubView: React.FC = () => {
                   }}
                   placeholder="teammate@company.io"
                   aria-label="Teammate email address"
-                  className="flex-1 min-w-[160px] px-3 py-2 rounded-md border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] focus:outline-none focus:border-[#22D3EE]"
+                  className="flex-1 min-w-[160px] min-h-[44px] px-3 py-2 rounded-md border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] focus:outline-none focus:border-[#22D3EE]"
                 />
                 <div className="flex-1 min-w-[200px] flex flex-wrap gap-1.5">
                   {INVITEABLE_ROLES.map((role) => {
@@ -416,19 +439,29 @@ export const OnboardingHubView: React.FC = () => {
                     const caps = roleCapabilities(role);
                     const ownerLocked = role === 'owner' && activeOperator.role !== 'owner';
                     return (
-                      <div key={role} className="tg-flip-card shrink-0">
+                      <div
+                        key={role}
+                        className={`tg-flip-card shrink-0 ${flippedIds[role] ? 'is-flipped' : ''}`}
+                        onMouseEnter={() => setRevealIds((prev) => ({ ...prev, [role]: true }))}
+                        onMouseLeave={() => setRevealIds((prev) => ({ ...prev, [role]: false }))}
+                      >
                         <button
                           type="button"
-                          onClick={() => setInviteRole(role)}
+                          onClick={() => {
+                            setInviteRole(role);
+                            setFlippedIds((prev) => ({ ...prev, [role]: !prev[role] }));
+                          }}
                           disabled={!canInvite || ownerLocked}
                           title={ownerLocked ? 'Only the workspace owner may invite a co-owner' : ROLE_LABEL[role]}
-                          className={`tg-flip-inner w-[104px] text-left rounded-lg border p-2 transition-colors ${
+                          onFocus={() => setRevealIds((prev) => ({ ...prev, [role]: true }))}
+                          onBlur={() => setRevealIds((prev) => ({ ...prev, [role]: false }))}
+                          className={`tg-flip-inner w-[104px] min-h-[44px] text-left rounded-lg border p-2 transition-colors ${
                             picked && canInvite
                               ? 'border-[#22D3EE] bg-[#15242B]'
                               : 'border-[#293638] bg-[#0B1012] hover:border-[#86C7CF]/50'
                           } ${!canInvite || ownerLocked ? 'opacity-45 cursor-not-allowed' : ''}`}
                         >
-                          <div className="tg-flip-front space-y-0.5">
+                          <div className="tg-flip-front space-y-0.5" aria-hidden={flippedIds[role] || revealIds[role] ? true : undefined}>
                             <div className="text-[10px] font-semibold text-[#E9E7DF] truncate">
                               {ROLE_LABEL[role]}
                             </div>
@@ -436,7 +469,7 @@ export const OnboardingHubView: React.FC = () => {
                               {role.toUpperCase()}
                             </div>
                           </div>
-                          <div className="tg-flip-back space-y-1">
+                          <div className="tg-flip-back space-y-1" aria-hidden={flippedIds[role] || revealIds[role] ? undefined : true}>
                             <div className="flex flex-wrap gap-0.5">
                               {caps.slice(0, 5).map((cap) => (
                                 <span
@@ -455,11 +488,11 @@ export const OnboardingHubView: React.FC = () => {
                 </div>
                 <button
                   type="submit"
-                  disabled={!canInvite}
-                  title={!canInvite ? 'Requires Owner or CISO persona' : undefined}
-                  className="px-3.5 py-2 rounded-md bg-[#22D3EE] text-[#061014] text-xs font-semibold hover:bg-[#67e8f9] disabled:opacity-40 whitespace-nowrap"
+                  disabled={!canInvite || inviteBusy}
+                  title={!canInvite ? 'Requires Owner or CISO persona' : inviteBusy ? 'Sending invite…' : undefined}
+                  className="inline-flex items-center justify-center min-h-[44px] px-4 py-2.5 rounded-md bg-[#22D3EE] text-[#061014] text-xs font-semibold hover:bg-[#67e8f9] disabled:opacity-40 whitespace-nowrap"
                 >
-                  Send Invite
+                  {inviteBusy ? 'Sending…' : 'Send Invite'}
                 </button>
               </div>
               {!canInvite && (
@@ -498,7 +531,7 @@ export const OnboardingHubView: React.FC = () => {
                         onClick={() => copyShareableLink(inv.id, inv.email)}
                         title="Copy invite link"
                         aria-label={`Copy invite link for ${inv.email}`}
-                        className="p-1.5 rounded border border-[#293638] text-[#86C7CF] hover:border-[#22D3EE]"
+                        className="inline-flex items-center justify-center w-11 h-11 min-w-[44px] min-h-[44px] p-2 rounded border border-[#293638] text-[#86C7CF] hover:border-[#22D3EE]"
                       >
                         {copiedInviteId === inv.id ? (
                           <Check className="w-3.5 h-3.5 text-[#34D399]" />
@@ -511,7 +544,7 @@ export const OnboardingHubView: React.FC = () => {
                         onClick={() => toggleTeamInviteStatus(inv.id)}
                         title="Toggle accepted status"
                         aria-label={`Mark ${inv.email} status`}
-                        className="p-1.5 rounded border border-[#293638] text-[#34D399] hover:border-[#34D399]"
+                        className="inline-flex items-center justify-center w-11 h-11 min-w-[44px] min-h-[44px] p-2 rounded border border-[#293638] text-[#34D399] hover:border-[#34D399]"
                       >
                         <UserCheck className="w-3.5 h-3.5" />
                       </button>
@@ -520,7 +553,7 @@ export const OnboardingHubView: React.FC = () => {
                         onClick={() => removeTeamInvite(inv.id)}
                         title="Revoke invite"
                         aria-label={`Revoke invite for ${inv.email}`}
-                        className="p-1.5 rounded border border-[#293638] text-[#FB7185] hover:border-[#FB7185]"
+                        className="inline-flex items-center justify-center w-11 h-11 min-w-[44px] min-h-[44px] p-2 rounded border border-[#293638] text-[#FB7185] hover:border-[#FB7185]"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -546,9 +579,10 @@ export const OnboardingHubView: React.FC = () => {
                   key={st.id}
                   type="button"
                   onClick={() => startGuidedTour(st.stage)}
-                  className="text-left px-2.5 py-2 rounded-md border border-[#293638] bg-[#0B1012] hover:border-[#22D3EE] text-[11px] text-[#E9E7DF] truncate"
+                  aria-label={`${st.title}, stage ${st.stage} of ${GUIDED_TOUR_STAGES.length}`}
+                  className="text-left inline-flex items-center min-h-[44px] px-3 py-2 rounded-md border border-[#293638] bg-[#0B1012] hover:border-[#22D3EE] text-xs text-[#E9E7DF] truncate"
                 >
-                  <span className="font-mono text-[#22D3EE] mr-1.5">
+                  <span className="font-mono text-[#22D3EE] mr-1.5" aria-hidden="true">
                     0{st.stage}
                   </span>
                   {st.title}

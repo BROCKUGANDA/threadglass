@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, ArrowRight, Lock, Mail, ShieldCheck, UserPlus, X } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { useFocusTrap } from './FocusTrap';
+import { isTypingTarget } from '../lib/dom';
 import { ONBOARDING_ROLE_PROFILES } from '../engine/onboarding';
 import type { OnboardingPersonaId } from '../engine/onboarding';
 import { CAPABILITY_META, roleCapabilities } from '../engine/rbac';
@@ -14,14 +16,21 @@ export const AuthModal: React.FC = () => {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [signupPersona, setSignupPersona] = useState<OnboardingPersonaId>('sec_eng');
+  const [flippedIds, setFlippedIds] = useState<Record<string, boolean>>({});
+  const [revealIds, setRevealIds] = useState<Record<string, boolean>>({});
   const emailRef = useRef<HTMLInputElement>(null);
+  const authTrapRef = useFocusTrap(authModalOpen, true);
 
   useEffect(() => {
     if (!authModalOpen) return;
     setError('');
     const timer = window.setTimeout(() => emailRef.current?.focus(), 30);
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) closeAuthModal();
+      // Never close mid-input: Escape while focus sits in a text control would
+      // discard what the user is typing.
+      if (event.key === 'Escape' && !busy && !isTypingTarget(event.target)) {
+        closeAuthModal();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
@@ -68,6 +77,7 @@ export const AuthModal: React.FC = () => {
 
   return (
     <div
+      ref={authTrapRef}
       className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
@@ -203,22 +213,35 @@ export const AuthModal: React.FC = () => {
                   {signupPersona ? 'assigned → role assigned at sign-up' : 'pick one'}
                 </span>
               </div>
-              <div className="grid grid-cols-5 gap-1.5 tg-flip-cards">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 tg-flip-cards">
                 {ONBOARDING_ROLE_PROFILES.map((profile) => {
                   const picked = signupPersona === profile.id;
                   const roleCaps = roleCapabilities(profile.mappedTenantRole);
                   return (
-                    <div key={profile.id} className="tg-flip-card">
+                    <div
+                      key={profile.id}
+                      className={`tg-flip-card ${flippedIds[profile.id] ? 'is-flipped' : ''}`}
+                      onMouseEnter={() => setRevealIds((prev) => ({ ...prev, [profile.id]: true }))}
+                      onMouseLeave={() => setRevealIds((prev) => ({ ...prev, [profile.id]: false }))}
+                    >
                       <button
                         type="button"
-                        onClick={() => setSignupPersona(profile.id)}
-                        className={`tg-flip-inner w-full text-left rounded-lg border p-1.5 transition-colors ${
+                        onClick={() => {
+                          setSignupPersona(profile.id);
+                          setFlippedIds((prev) => ({ ...prev, [profile.id]: !prev[profile.id] }));
+                        }}
+                        onFocus={() => setRevealIds((prev) => ({ ...prev, [profile.id]: true }))}
+                        onBlur={() => setRevealIds((prev) => ({ ...prev, [profile.id]: false }))}
+                        className={`tg-flip-inner w-full min-h-[44px] text-left rounded-lg border p-2 transition-colors ${
                           picked
                             ? 'border-[#22D3EE] bg-[#15242B]'
                             : 'border-[#293638] bg-[#0B1012] hover:border-[#86C7CF]/50'
                         }`}
                       >
-                        <div className="tg-flip-front space-y-0.5">
+                        <div
+                          className="tg-flip-front space-y-0.5"
+                          aria-hidden={flippedIds[profile.id] || revealIds[profile.id] ? true : undefined}
+                        >
                           <div className="text-[9px] font-semibold text-[#E9E7DF] leading-tight line-clamp-2">
                             {profile.label}
                           </div>
@@ -226,12 +249,15 @@ export const AuthModal: React.FC = () => {
                             {profile.mappedTenantRole.toUpperCase()}
                           </div>
                         </div>
-                        <div className="tg-flip-back space-y-1">
+                        <div
+                          className="tg-flip-back space-y-1"
+                          aria-hidden={flippedIds[profile.id] || revealIds[profile.id] ? undefined : true}
+                        >
                           <div className="flex flex-wrap gap-0.5">
                             {roleCaps.slice(0, 4).map((cap) => (
                               <span
                                 key={cap}
-                                className="tg-badge rounded-full border border-[#22D3EE]/30 px-1 py-0.5 text-[7px] font-mono text-[#A3B1AC]"
+                                className="tg-badge rounded-full border border-[#22D3EE]/30 px-1.5 py-1 text-[8px] font-mono text-[#A3B1AC]"
                               >
                                 {CAPABILITY_META[cap].short}
                               </span>

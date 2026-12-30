@@ -7,6 +7,7 @@ import {
   X,
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { useFocusTrap } from './FocusTrap';
 import { GUIDED_TOUR_STAGES } from '../engine/onboarding';
 
 export const OnboardingTourOverlay: React.FC = () => {
@@ -25,12 +26,14 @@ export const OnboardingTourOverlay: React.FC = () => {
     GUIDED_TOUR_STAGES[0];
   const isFirst = current.stage <= 1;
   const isLast = current.stage >= GUIDED_TOUR_STAGES.length;
+  const tourTrapRef = useFocusTrap(guidedTourActive, false);
 
   return (
     <aside
-      aria-label="Interactive product guided tour"
-      className="fixed bottom-4 right-4 z-40 w-[min(390px,calc(100vw-2rem))] rounded-2xl border border-[#22D3EE]/45 bg-[#0A1216] p-4 shadow-[0_16px_48px_rgba(0,0,0,0.65)] space-y-3"
+      aria-label={`Guided tour stage ${current.stage} of ${GUIDED_TOUR_STAGES.length} — ${current.title}`}
+      className="fixed bottom-4 right-4 z-40 w-[min(390px,calc(100vw-2rem))] rounded-2xl border border-[#22D3EE]/45 bg-[#0A1216] p-4 shadow-[0_16px_48px_rgba(0,0,0,0.65)]"
     >
+      <div ref={tourTrapRef} className="space-y-3">
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="inline-flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-[0.12em] text-[#22D3EE]">
@@ -84,7 +87,12 @@ export const OnboardingTourOverlay: React.FC = () => {
             type="button"
             disabled={isFirst}
             onClick={() => setGuidedTourStage(current.stage - 1)}
-            aria-label="Previous tour stage"
+            aria-label={
+              isFirst
+                ? 'Previous tour stage — you are already on the first stage'
+                : 'Previous tour stage'
+            }
+            title={isFirst ? 'You are already on the first stage' : 'Previous tour stage'}
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] disabled:opacity-35 whitespace-nowrap"
           >
             <ArrowLeft className="w-3 h-3" /> Prev
@@ -108,6 +116,7 @@ export const OnboardingTourOverlay: React.FC = () => {
             </button>
           )}
         </div>
+      </div>
       </div>
     </aside>
   );

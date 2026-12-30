@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
+  Copy,
   Download,
   Lock,
   RefreshCw,
@@ -29,7 +30,7 @@ function triggerDownload(filename: string, content: string, type: string): void 
 }
 
 export const EvidenceVaultView: React.FC = () => {
-  const { evidence, auditLogs, hasPermission } = useWorkspace();
+  const { evidence, auditLogs, hasPermission, showToast } = useWorkspace();
   const canExport = hasPermission('export_reports');
   const [tab, setTab] = useState<'evidence' | 'audit'>('evidence');
   const [search, setSearch] = useState('');
@@ -37,6 +38,19 @@ export const EvidenceVaultView: React.FC = () => {
   const [selectedEvidence, setSelectedEvidence] =
     useState<EvidenceRecord | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
+
+  useEffect(() => {
+    if (refreshTick === 0) return;
+    if (verification.valid) {
+      showToast('success', 'Evidence chain re-verified — all records intact.');
+    } else {
+      showToast(
+        'error',
+        `Chain re-verify found ${verification.issueCount} issue(s). Review the tamper list below.`,
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshTick]);
 
   const filteredEvidence = useMemo(() => {
     return evidence.filter((ev) => {
@@ -145,6 +159,22 @@ export const EvidenceVaultView: React.FC = () => {
     ...verification.audit.issues,
   ];
 
+  const copyVaultDiagnostics = () => {
+    const lines = [
+      'THREADGLASS Evidence Vault diagnostics',
+      `checkedAt: ${verification.checkedAt}`,
+      `chainValid: ${verification.valid ? 'true' : 'false'}`,
+      '',
+      ...verificationIssues.map((issue) => `[${issue.code}] ${issue.message}`),
+    ];
+    navigator.clipboard
+      ?.writeText(lines.join('\n'))
+      .then(() => showToast('success', 'Verification diagnostics copied.'))
+      .catch(() =>
+        showToast('error', 'Clipboard copy failed. Copy the issue list manually or allow clipboard access.'),
+      );
+  };
+
   return (
     <div className="space-y-4">
       <div className="rounded-xl border border-[#293638] bg-[#11191B] p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -167,6 +197,15 @@ export const EvidenceVaultView: React.FC = () => {
           >
             <RefreshCw className="w-3.5 h-3.5 text-[#86C7CF]" />
             Re-Verify Chain
+          </button>
+          <button
+            type="button"
+            onClick={copyVaultDiagnostics}
+            aria-label="Copy verification diagnostics including issue codes"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] hover:border-[#86C7CF]"
+          >
+            <Copy className="w-3.5 h-3.5 text-[#A3B1AC]" />
+            Copy diagnostics
           </button>
           <button
             type="button"
@@ -246,7 +285,7 @@ export const EvidenceVaultView: React.FC = () => {
           <div className="rounded-lg border border-[#F07167]/50 bg-[#0B1012] p-3 space-y-1.5 text-[11px] font-mono text-[#F07167]">
             {verificationIssues.slice(0, 5).map((issue, idx) => (
               <div key={`${issue.recordId}-${issue.code}-${idx}`}>
-                · [{issue.code}] {issue.message}
+                · {issue.message}
               </div>
             ))}
             {verificationIssues.length > 5 && (

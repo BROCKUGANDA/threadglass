@@ -26,7 +26,6 @@
     font-family: 'Manrope', -apple-system, BlinkMacSystemFont, sans-serif;
     background-color: var(--tg-deep-ink);
     color: var(--tg-ivory);
-    overflow-x: hidden;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -209,6 +208,8 @@
   perspective: 760px;
 }
 .tg-flip-card:hover .tg-flip-inner,
+.tg-flip-card:focus-within .tg-flip-inner,
+.tg-flip-inner:focus-visible,
 .tg-flip-card.is-flipped .tg-flip-inner {
   transform: rotateY(180deg);
 }

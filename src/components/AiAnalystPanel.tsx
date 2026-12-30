@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { friendlyErrorMessage } from './ui';
+import { useFocusTrap } from './FocusTrap';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -86,6 +87,7 @@ export const AiAnalystPanel: React.FC = () => {
   const [ruleBusy, setRuleBusy] = useState(false);
 
   const controllerRef = useRef<AbortController | null>(null);
+  const analystTrapRef = useFocusTrap(analystOpen, true);
   const analystOpenRef = useRef(analystOpen);
   useEffect(() => {
     analystOpenRef.current = analystOpen;
@@ -208,6 +210,7 @@ export const AiAnalystPanel: React.FC = () => {
 
   return (
     <div
+      ref={analystTrapRef}
       className="fixed inset-0 z-50 flex justify-end bg-black/60"
       role="dialog"
       aria-modal="true"

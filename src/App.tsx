@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -39,12 +39,14 @@ import { ThreadglassLogo } from './components/ThreadglassLogo';
 import { AiAnalystPanel } from './components/AiAnalystPanel';
 import { PlanFeatureGate } from './components/PlanFeatureGate';
 import { getPlanEntitlements } from './engine/plans';
-import { roleCapabilities } from './engine/rbac';
+import { CAPABILITY_META, roleCapabilities } from './engine/rbac';
 import type { Capability } from './engine/rbac';
 import type { TenantRole } from './engine/types';
 import { OnboardingTourOverlay } from './components/OnboardingTourOverlay';
 import { AuthModal } from './components/AuthModal';
+import { useFocusTrap } from './components/FocusTrap';
 import { AsyncBoundary, PageSkeleton, TopProgressBar } from './components/AsyncBoundary';
+import { isTypingTarget } from './lib/dom';
 import { GlobalErrorListeners } from './components/GlobalErrorListeners';
 
 // Workspace views are code-split so the landing page and first paint stay light;
@@ -207,6 +209,7 @@ const WorkspaceShell: React.FC = () => {
     findings,
     toastMessage,
     dismissToast,
+    showToast,
     onboardingProgress,
     alertNotifications,
     acknowledgeAlert,
@@ -225,6 +228,10 @@ const WorkspaceShell: React.FC = () => {
   const [cmdQuery, setCmdQuery] = useState('');
   const [alertsDrawerOpen, setAlertsDrawerOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+
+  const cmdTrapRef = useFocusTrap(cmdOpen, true);
+  const shortcutsTrapRef = useFocusTrap(shortcutsOpen, true);
+  const alertsTrapRef = useFocusTrap(alertsDrawerOpen, false);
 
   const openAlerts = useMemo(
     () => alertNotifications.filter((a) => a.status === 'open'),
@@ -323,7 +330,9 @@ const WorkspaceShell: React.FC = () => {
         setShortcutsOpen((v) => !v);
         setAlertsDrawerOpen(false);
       }
-      if (e.key === 'Escape') {
+      // Escape closes overlays unless focus is inside a text control mid-input
+      // (command palette query, drawer editors), so typed text is never lost.
+      if (!isTypingTarget(e.target) && e.key === 'Escape') {
         setCmdOpen(false);
         setMobileNavOpen(false);
         setAlertsDrawerOpen(false);
@@ -393,12 +402,46 @@ const WorkspaceShell: React.FC = () => {
   const pageAllowed = pageCap ? roleCaps.includes(pageCap) : false;
   const roleHome = ROLE_HOME[activeOperator.role as TenantRole] ?? 'overview';
   const effectivePage: WorkspacePageId = pageAllowed ? activePage : roleHome;
+  const handleUpgradeBilling = () => {
+    if (roleCaps.includes('billing_admin')) {
+      navigate('billing');
+      return;
+    }
+    if (!user) {
+      handleSignIn();
+      return;
+    }
+    showToast(
+      'error',
+      'Upgrade and billing need the Owner or Billing admin role. Ask your workspace owner, or switch persona in Administration.',
+    );
+  };
+  const redirectNotified = useRef<string | null>(null);
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (!pageAllowed && effectivePage !== activePage) {
+      const pageLabel = NAV_ITEMS.find((n) => n.id === activePage)?.label ?? activePage;
+      const homeLabel = NAV_ITEMS.find((n) => n.id === roleHome)?.label ?? roleHome;
+      if (redirectNotified.current !== activePage) {
+        redirectNotified.current = activePage;
+        const cap = PAGE_CAPABILITY[activePage];
+        const capLabel = cap ? CAPABILITY_META[cap]?.label ?? cap : '';
+        if (!user) {
+          showToast(
+            'info',
+            `Sign in to open “${pageLabel}”. Redirected to ${homeLabel} — your role may need the ${capLabel || 'right'} permission.`,
+          );
+        } else {
+          showToast(
+            'info',
+            `“${pageLabel}” needs the ${capLabel || 'required'} permission, which your role does not have. Redirected to ${homeLabel}.`,
+          );
+        }
+      }
       navigate(roleHome, { replace: true });
+      redirectNotified.current = null;
     }
-  }, [pageAllowed, effectivePage, activePage, roleHome, navigate]);
+  }, [pageAllowed, effectivePage, activePage, roleHome, navigate, user, showToast]);
 
   if (!enteredWorkspace) {
     return (
@@ -425,7 +468,7 @@ const WorkspaceShell: React.FC = () => {
       <PlanFeatureGate
         feature={gatedFeature}
         plan={(activeTenant as any).effectivePlan ?? activeTenant.plan}
-        onUpgrade={() => navigate('billing')}
+        onUpgrade={handleUpgradeBilling}
       />
     );
   }
@@ -694,6 +737,7 @@ const WorkspaceShell: React.FC = () => {
             {/* Live Header Alert Drawer Popover */}
             {alertsDrawerOpen && (
               <div
+                ref={alertsTrapRef}
                 role="dialog"
                 aria-label="Live alert queue"
                 className="absolute right-0 top-11 w-[340px] sm:w-[380px] rounded-xl border border-[#293638] bg-[#11191B] shadow-2xl p-4 space-y-3 z-50"
@@ -821,6 +865,7 @@ const WorkspaceShell: React.FC = () => {
       {/* Command Palette Modal */}
       {cmdOpen && (
         <div
+          ref={cmdTrapRef}
           className="fixed inset-0 z-50 flex items-start justify-center pt-16 px-4 bg-black/65"
           role="dialog"
           aria-modal="true"
@@ -987,6 +1032,7 @@ const WorkspaceShell: React.FC = () => {
       {/* Keyboard Shortcuts Modal */}
       {shortcutsOpen && (
         <div
+          ref={shortcutsTrapRef}
           className="fixed inset-0 z-50 flex items-center justify-center px-4 bg-black/65"
           role="dialog"
           aria-modal="true"

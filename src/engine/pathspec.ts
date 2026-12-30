@@ -52,6 +52,56 @@ export interface ParseValidationResult {
   errors: string[];
 }
 
+
+const FIELD_LABELS: Record<string, string> = {
+  id: 'Rule ID',
+  name: 'Name',
+  version: 'Version',
+  description: 'Description',
+  'subject.identity': 'Subject identity',
+  'target.resource': 'Target resource',
+  'condition.type': 'Condition type',
+  'condition.maximum_hops': 'Maximum hops',
+  'condition.environment': 'Environment',
+  'verification.require_evidence': 'Require evidence',
+  'verification.include_indirect_access': 'Include indirect access',
+  severity: 'Severity',
+  enabled: 'Enabled',
+};
+
+/** Turns a zod issue into plain-language copy with a fix hint. */
+function friendlyPathSpecIssue(issue: any): string {
+  const rawPath = (issue.path ?? []).map((seg: string | number | symbol) => String(seg)).join('.');
+  const label = FIELD_LABELS[rawPath] ?? rawPath ?? 'document';
+  const code = issue.code ?? '';
+  const valueList = (v: unknown[]) => (Array.isArray(v) ? v.map((x) => String(x)).join(', ') : String(v));
+  switch (code) {
+    case 'invalid_type':
+      if (issue.received === 'undefined') return `${label} is required. Add a value for ${label.toLowerCase()}.`;
+      return `${label} must be ${issue.expected ? valueList([issue.expected]) : 'valid'}. Check the type and try again.`;
+    case 'too_small':
+      if (issue.minimum !== undefined) {
+        if (rawPath === 'condition.maximum_hops') return 'Maximum hops must be a whole number between 1 and 12.';
+        if (rawPath === 'version') return 'Version must be a whole number between 1 and 1000.';
+        return `${label} must be at least ${issue.minimum}${issue.inclusive === false ? ' (exclusive)' : ''}. Increase the value.`;
+      }
+      break;
+    case 'too_big':
+      if (issue.maximum !== undefined) {
+        if (rawPath === 'condition.maximum_hops') return 'Maximum hops must be a whole number between 1 and 12.';
+        if (rawPath === 'version') return 'Version must be a whole number between 1 and 1000.';
+        return `${label} must be at most ${issue.maximum}. Lower the value.`;
+      }
+      break;
+    case 'invalid_enum_value':
+      return `${label} must be one of: ${issue.values ? valueList(issue.values) : 'the allowed options'}.`;
+    default:
+      break;
+  }
+  const fallback = issue.message ?? 'This field is invalid.';
+  return `${label}: ${fallback}`;
+}
+
 export function parseAndValidatePathSpecYaml(yamlText: string): ParseValidationResult {
   if (!yamlText || yamlText.trim().length === 0) {
     return { valid: false, errors: ['PathSpec YAML document cannot be empty.'] };
@@ -79,7 +129,9 @@ export function parseAndValidatePathSpecYaml(yamlText: string): ParseValidationR
   } catch (err) {
     return {
       valid: false,
-      errors: [`YAML syntax error: ${err instanceof Error ? err.message : String(err)}`],
+      errors: [
+        `YAML syntax error: ${err instanceof Error ? err.message : String(err)} — fix the indentation or structure at the line shown and re-check.`,
+      ],
     };
   }
 
@@ -87,9 +139,7 @@ export function parseAndValidatePathSpecYaml(yamlText: string): ParseValidationR
   if (!result.success) {
     return {
       valid: false,
-      errors: result.error.issues.map(
-        (issue) => `${issue.path.join('.') || 'root'}: ${issue.message}`,
-      ),
+      errors: result.error.issues.map((issue) => friendlyPathSpecIssue(issue)),
     };
   }
 

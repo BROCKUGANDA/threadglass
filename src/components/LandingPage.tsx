@@ -180,7 +180,7 @@ export const LandingPage: React.FC = () => {
                   className="inline-flex items-center gap-2 px-5 py-3 rounded-md bg-[#E99A65] text-[#0B1012] text-sm font-semibold hover:bg-[#e58a4d] transition-colors"
                 >
                   <Play className="w-4 h-4" />
-                  <span>Launch Exposure Lab</span>
+                  <span>Launch Counterfactual Lab</span>
                 </button>
                 <button
                   type="button"

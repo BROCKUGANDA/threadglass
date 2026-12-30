@@ -945,7 +945,9 @@ export const CapabilitiesSuiteView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
-                  navigator.clipboard?.writeText(policyArtifact.content).catch(() => {});
+                  navigator.clipboard?.writeText(policyArtifact.content).catch(() => {
+                    showToast('error', 'Clipboard copy failed. Copy the policy manually or allow clipboard access.');
+                  });
                   setCopiedPolicy(true);
                   window.setTimeout(() => {
                     if (mountedRef.current) setCopiedPolicy(false);

@@ -248,9 +248,6 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, State> {
         </div>
 
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-[#A3B1AC]/80">
-          <span className="rounded bg-[#0B1012] border border-[#293638] px-1.5 py-0.5 text-[#86C7CF]">
-            {friendly.code}
-          </span>
           {friendly.correlationId && <span>ref {friendly.correlationId}</span>}
         </div>
 

@@ -862,6 +862,7 @@ async function startServer() {
   }
   const securityHeaders = buildSecurityHeaders({
     production: isProduction,
+    dev: process.env.NODE_ENV === 'development' || process.env.NODE_ENV === undefined,
     extraScriptSrc: inlineScriptHashes || undefined,
   });
 

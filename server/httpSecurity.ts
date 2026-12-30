@@ -5,6 +5,8 @@
 
 export interface SecurityHeaderOptions {
   production?: boolean;
+  /** True only in local development, where the Vite dev preamble and HMR websocket must run. */
+  dev?: boolean;
   /** Optional extra connect-src origins (space separated origins). */
   extraConnectSrc?: string;
   /** Optional extra script-src sources (e.g. CSP hashes for inline JSON-LD). */
@@ -15,6 +17,7 @@ export function buildSecurityHeaders(
   options: SecurityHeaderOptions = {},
 ): Record<string, string> {
   const production = Boolean(options.production);
+  const dev = Boolean(options.dev);
   const headers: Record<string, string> = {
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
@@ -34,6 +37,12 @@ export function buildSecurityHeaders(
     if (options.extraConnectSrc) connectSrc.push(options.extraConnectSrc);
     const scriptSrc = ["'self'"];
     if (options.extraScriptSrc) scriptSrc.push(options.extraScriptSrc);
+    if (dev) {
+      // Local development only: the Vite React Refresh preamble is an inline
+      // script and HMR talks over a websocket. Production/staging CSP stays strict.
+      scriptSrc.push("'unsafe-inline'");
+      connectSrc.push('ws:', 'wss:');
+    }
     headers['Content-Security-Policy'] = [
       "default-src 'self'",
       `script-src ${scriptSrc.join(' ')}`,

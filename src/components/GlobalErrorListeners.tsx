@@ -9,25 +9,50 @@ import { toFriendlyError } from '../lib/errors';
  * the workspace provider.
  */
 export const GlobalErrorListeners: React.FC = () => {
-  const { showToast } = useWorkspace();
+  const { showToast, toastMessage } = useWorkspace();
   const [offline, setOffline] = useState(
     typeof navigator !== 'undefined' ? navigator.onLine === false : false,
   );
-  const lastToastRef = useRef<{ message: string; at: number }>({ message: '', at: 0 });
+  const lastToastRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
+  const pendingToastsRef = useRef<string[]>([]);
+  const toastActiveRef = useRef(false);
+  const DEDUPE_WINDOW_MS = 1000;
+
+  useEffect(() => {
+    toastActiveRef.current = Boolean(toastMessage);
+  }, [toastMessage]);
+
+  // Drain queued distinct errors one at a time so a burst still surfaces every
+  // distinct failure instead of the last one overwriting the rest.
+  const drainPendingToast = () => {
+    if (toastActiveRef.current) return;
+    const next = pendingToastsRef.current.shift();
+    if (!next) return;
+    toastActiveRef.current = true;
+    showToast('error', next);
+  };
+  useEffect(() => {
+    if (toastMessage) drainPendingToast();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [toastMessage]);
 
   useEffect(() => {
     const notify = (error: unknown) => {
       const friendly = toFriendlyError(error);
       const now = Date.now();
-      // Deduplicate noisy repeated rejections within 4 seconds.
+      // Deduplicate only identical repeats (same message and same correlation id)
+      // inside a short window so distinct failures with the same copy still surface.
+      const ref = friendly.correlationId ? ` · ref ${friendly.correlationId}` : '';
+      const key = `${friendly.message}|${friendly.correlationId ?? ''}`;
       if (
-        lastToastRef.current.message === friendly.message &&
-        now - lastToastRef.current.at < 4000
+        lastToastRef.current.key === key &&
+        now - lastToastRef.current.at < DEDUPE_WINDOW_MS
       ) {
         return;
       }
-      lastToastRef.current = { message: friendly.message, at: now };
-      showToast('error', friendly.message);
+      lastToastRef.current = { key, at: now };
+      pendingToastsRef.current.push(`${friendly.message}${ref}`);
+      drainPendingToast();
     };
 
     const onError = (event: ErrorEvent) => {

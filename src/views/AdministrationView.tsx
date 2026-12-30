@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Building2,
   CheckCircle2,
   Loader2,
@@ -8,6 +9,7 @@ import {
   Shield,
   Sparkles,
   Users,
+  X,
 } from 'lucide-react';
 import {
   OPERATOR_PERSONAS,
@@ -18,6 +20,8 @@ import {
 import { browserStorage, resetPersistedWorkspace } from '../engine/persistence';
 import { getPlanEntitlements } from '../engine/plans';
 import { TenantWorkspace } from '../engine/types';
+import { useFocusTrap } from '../components/FocusTrap';
+import { isTypingTarget } from '../lib/dom';
 
 export const AdministrationView: React.FC = () => {
   const {
@@ -44,14 +48,12 @@ export const AdministrationView: React.FC = () => {
   const planEntitlements = getPlanEntitlements((activeTenant as any).effectivePlan ?? activeTenant.plan);
   const aiAnalystOn = planEntitlements.aiAnalyst && activeTenant.aiEnabled;
 
-  const handleResetLocalState = () => {
-    if (
-      !window.confirm(
-        'Reset all locally persisted THREADGLASS workspace state on this device (theme, mitigations, alerts, snapshots, evidence chain)? Cloud workspaces are not deleted.',
-      )
-    ) {
-      return;
-    }
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [resetConfirmWord, setResetConfirmWord] = useState('');
+  const RESET_CONFIRM_WORD = 'RESET-LOCAL';
+
+  const executeResetLocalState = () => {
+    if (!canManageSettings) return;
     resetPersistedWorkspace(browserStorage());
     showToast('info', 'Local workspace state cleared. Reloading...');
     window.location.reload();
@@ -454,11 +456,129 @@ export const AdministrationView: React.FC = () => {
               Clears locally persisted theme, mitigations, alert rules, snapshots, and the
               evidence chain on this browser. Cloud workspaces are not deleted.
             </div>
+            {!canManageSettings && (
+              <div className="text-[11px] text-[#E8BF73] mt-1.5">
+                Reset requires the Owner or CISO persona.
+              </div>
+            )}
           </div>
           <button
             type="button"
-            onClick={handleResetLocalState}
-            className="px-3.5 py-2 rounded-md border border-[#F07167]/60 text-[#F07167] hover:bg-[#F07167] hover:text-[#0B1012] transition-colors whitespace-nowrap shrink-0 font-medium"
+            onClick={() => {
+              setResetConfirmWord('');
+              setResetConfirmOpen(true);
+            }}
+            disabled={!canManageSettings}
+            title={!canManageSettings ? 'Requires Owner or CISO role' : undefined}
+            className="px-3.5 py-2 rounded-md border border-[#F07167]/60 text-[#F07167] hover:bg-[#F07167] hover:text-[#0B1012] transition-colors whitespace-nowrap shrink-0 font-medium disabled:opacity-40"
+          >
+            Reset Local State
+          </button>
+        </div>
+      </div>
+
+      {resetConfirmOpen && (
+        <DestructiveResetConfirm
+          confirmWord={RESET_CONFIRM_WORD}
+          typedWord={resetConfirmWord}
+          setTypedWord={setResetConfirmWord}
+          onCancel={() => setResetConfirmOpen(false)}
+          onConfirm={() => {
+            setResetConfirmOpen(false);
+            executeResetLocalState();
+          }}
+        />
+      )}
+    </div>
+  );
+};
+
+const DestructiveResetConfirm: React.FC<{
+  confirmWord: string;
+  typedWord: string;
+  setTypedWord: (value: string) => void;
+  onCancel: () => void;
+  onConfirm: () => void;
+}> = ({ confirmWord, typedWord, setTypedWord, onCancel, onConfirm }) => {
+  const trapRef = useFocusTrap(true, true);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !isTypingTarget(event.target)) onCancel();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onCancel]);
+
+  const match = typedWord.trim().toUpperCase() === confirmWord;
+
+  return (
+    <div
+      ref={trapRef}
+      role="alertdialog"
+      aria-modal="true"
+      aria-label="Confirm reset local workspace state"
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      onClick={onCancel}
+    >
+      <div
+        className="w-full max-w-md rounded-2xl border border-[#F07167]/50 bg-[#11191B] p-6 shadow-2xl space-y-4"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <div className="inline-flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-[#F07167]">
+              <AlertTriangle className="w-3.5 h-3.5" />
+              Destructive action
+            </div>
+            <h3 className="text-base font-display font-semibold text-[#E9E7DF] mt-1">
+              Reset Local Workspace Data
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onCancel}
+            aria-label="Cancel reset"
+            className="p-1 rounded-md text-[#A3B1AC] hover:text-[#E9E7DF]"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <p className="text-xs text-[#A3B1AC] leading-relaxed">
+          This clears all locally persisted THREADGLASS workspace state on this device: theme,
+          mitigations, alert rules, snapshots, and the evidence chain. Cloud workspaces are not
+          deleted. Type{' '}
+          <span className="font-mono text-[#F07167]">{confirmWord}</span> to enable Reset Local
+          State.
+        </p>
+        <input
+          type="text"
+          value={typedWord}
+          onChange={(e) => setTypedWord(e.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && match) {
+              event.preventDefault();
+              onConfirm();
+            }
+          }}
+          placeholder={`Type ${confirmWord}`}
+          aria-label="Type the confirm word to enable reset"
+          autoComplete="off"
+          spellCheck="false"
+          className="w-full px-3 py-2 rounded-md border border-[#293638] bg-[#0B1012] text-xs text-[#E9E7DF] font-mono uppercase tracking-wider focus:outline-none focus:border-[#F07167]"
+        />
+        <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#293638]">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="px-3 py-1.5 rounded-md border border-[#293638] text-xs text-[#E9E7DF]"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            disabled={!match}
+            className="px-3 py-1.5 rounded-md bg-[#F07167] text-[#0B1012] text-xs font-semibold disabled:opacity-40"
           >
             Reset Local State
           </button>

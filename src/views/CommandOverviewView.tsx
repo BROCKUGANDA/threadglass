@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -19,7 +19,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import { PostureGauge, MetricCard, OutcomeLabel, SeverityLabel } from '../components/ui';
+import { PostureGauge, MetricCard, OutcomeLabel, SeverityLabel, ShowMoreRows } from '../components/ui';
 import { computeWorkspacePosture, estimateSnapshotPosture } from '../engine/posture';
 
 export const CommandOverviewView: React.FC = () => {
@@ -42,6 +42,8 @@ export const CommandOverviewView: React.FC = () => {
     resetMitigations,
     snapshots,
   } = useWorkspace();
+  const [auditShow, setAuditShow] = useState(5);
+  const [findingsShow, setFindingsShow] = useState(4);
 
   const posture = useMemo(
     () =>
@@ -273,7 +275,7 @@ export const CommandOverviewView: React.FC = () => {
                 >
                   <TrendingUp className="w-3.5 h-3.5" />
                   {trendDelta >= 0 ? '+' : ''}
-                  {trendDelta} pts vs baseline
+                  {trendDelta} pts vs window start
                 </div>
               )}
             </div>
@@ -321,8 +323,10 @@ export const CommandOverviewView: React.FC = () => {
           {postureTrend.length >= 2 && (
             <div className="rounded-lg border border-[#293638] bg-[#0B1012] p-3">
               <div className="flex items-center justify-between text-[11px] font-mono text-[#A3B1AC] mb-2">
-                <span>Posture Snapshot Trend</span>
-                <span>{postureTrend.length} captures</span>
+                <span>Posture Snapshot Trend (latest {postureTrend.length})</span>
+                <span>
+                  {postureTrend.length} of {snapshots.length} captures shown
+                </span>
               </div>
               <svg
                 viewBox="0 0 200 44"
@@ -493,7 +497,7 @@ export const CommandOverviewView: React.FC = () => {
             </div>
           ) : (
             <div className="space-y-2.5">
-              {findings.slice(0, 4).map((f) => (
+              {findings.slice(0, findingsShow).map((f) => (
                 <button
                   key={f.id}
                   type="button"
@@ -516,6 +520,11 @@ export const CommandOverviewView: React.FC = () => {
                   )}
                 </button>
               ))}
+              <ShowMoreRows
+                total={findings.length}
+                shown={findingsShow}
+                onClick={() => setFindingsShow((prev) => Math.min(findings.length, prev + 10))}
+              />
             </div>
           )}
         </div>
@@ -600,7 +609,7 @@ export const CommandOverviewView: React.FC = () => {
             </button>
           </div>
           <div className="divide-y divide-[#293638]/70 text-xs">
-            {auditLogs.slice(0, 5).map((ev) => (
+            {auditLogs.slice(0, auditShow).map((ev) => (
               <div key={ev.id} className="py-2.5 space-y-1">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-mono text-[#E99A65]">{ev.action}</span>
@@ -618,6 +627,11 @@ export const CommandOverviewView: React.FC = () => {
               </div>
             ))}
           </div>
+          <ShowMoreRows
+            total={auditLogs.length}
+            shown={auditShow}
+            onClick={() => setAuditShow((prev) => Math.min(auditLogs.length, prev + 10))}
+          />
         </div>
       </div>
     </div>

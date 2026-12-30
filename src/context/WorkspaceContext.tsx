@@ -2254,8 +2254,14 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
           return { ok: false, message: 'Workspace view closed before the import finished.' };
         }
         if (!resp.ok) {
+          const detailText = (d: unknown): string => {
+            if (d && typeof d === 'object' && typeof (d as { message?: unknown }).message === 'string') {
+              return (d as { message: string }).message;
+            }
+            return String(d);
+          };
           const rawMsg = data.details
-            ? data.details.map((d: unknown) => String(d)).join('; ')
+            ? data.details.map((d: unknown) => detailText(d)).join('; ')
             : data.error;
           const errMsg = friendlyErrorMessage(rawMsg ?? '', 'Import validation failed.');
           showToast('error', errMsg);

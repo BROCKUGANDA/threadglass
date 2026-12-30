@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ShowMoreRows } from '../components/ui';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -107,6 +108,7 @@ export const BillingView: React.FC = () => {
   const [currency, setCurrency] = useState<PaystackCurrency>('USD');
   const [busy, setBusy] = useState<string | null>(null);
   const [returnBanner, setReturnBanner] = useState<string | null>(null);
+  const [billingShow, setBillingShow] = useState(25);
   const verifiedRef = useRef<string | null>(null);
 
   const isLocalTenant =
@@ -1006,8 +1008,9 @@ export const BillingView: React.FC = () => {
                 Billing events will appear as Paystack checkouts, invoices, payments and plan changes occur.
               </div>
             ) : (
+              <>
               <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1">
-                {events.slice(0, 25).map((event) => (
+                {events.slice(0, billingShow).map((event) => (
                   <div key={event.id} className="rounded-lg border border-[#293638] bg-[#0B1012] p-3">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-[10px] text-[#E99A65] break-all">{event.type}</span>
@@ -1018,6 +1021,13 @@ export const BillingView: React.FC = () => {
                   </div>
                 ))}
               </div>
+              <ShowMoreRows
+                total={events.length}
+                shown={billingShow}
+                onClick={() => setBillingShow((prev) => Math.min(events.length, prev + 25))}
+                chunk={25}
+              />
+              </>
             )}
           </div>
         </div>
