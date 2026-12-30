@@ -11,14 +11,19 @@ import { FieldValue, getDb, type StoreDb } from './server/store.ts';
 import {
   SESSION_COOKIE,
   authenticateUser,
+  cleanupExpiredAuthRecords,
   clearSessionCookie,
+  consumeAuthToken,
+  createAuthToken,
   createSession,
   ensureCsrfCookie,
   extractCookieSessionToken,
   extractSessionToken,
   getSessionUser,
+  getUserByEmail,
   getUserByUid,
   isValidEmail,
+  markEmailVerified,
   normalizeEmail,
   refreshSessionCookieIfNeeded,
   registerUser,
@@ -29,6 +34,12 @@ import {
   updateUserPassword,
   verifyCsrfRequest,
 } from './server/auth.ts';
+import {
+  buildPasswordResetEmail,
+  buildVerificationEmail,
+  canDeliverToUsers,
+  sendTransactionalEmail,
+} from './server/emailDelivery.ts';
 import type { RateLimitDecision } from './server/httpSecurity.ts';
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
@@ -41,6 +52,8 @@ import {
   type TenantPlan,
 } from './src/engine/plans.ts';
 import {
+  BILLING_ADDONS,
+  BILLING_ADDON_ORDER,
   BILLING_CATALOG,
   BILLING_PLAN_ORDER,
   DEFAULT_TENANT_BILLING_STATE,
@@ -49,10 +62,12 @@ import {
   computeRetainedValueCreditUsdCents,
   convertUsdCentsToMinor,
   evaluatePlanUsage,
+  getBillingAddonQuote,
   getEffectivePlan,
   getPlanPrice,
   normalizeBillingInterval,
   normalizePaystackCurrency,
+  type BillingAddonKey,
   type TenantBillingState,
 } from './src/engine/billing.ts';
 import type { BillingEventRecord } from './src/engine/billing.ts';
@@ -1068,6 +1083,44 @@ async function startServer() {
     email: z.string().trim().email().max(254),
     password: z.string().min(1).max(200),
   });
+  const publicAppUrl = (): string =>
+    (process.env.APP_URL || 'https://threadglass.aizimara.com').replace(/\/+$/, '');
+
+  type EmailUser = { uid: string; email: string; displayName: string };
+
+  const sendEmailVerificationFor = async (user: EmailUser): Promise<boolean> => {
+    if (!canDeliverToUsers()) return false;
+    const { token } = await createAuthToken(user.uid, user.email, 'verify_email', 24 * 60 * 60 * 1000);
+    const link = `${publicAppUrl()}/?verifyEmail=${encodeURIComponent(token)}`;
+    const result = await sendTransactionalEmail({
+      to: user.email,
+      ...buildVerificationEmail(link, user.displayName),
+    });
+    if (!result.sent) {
+      console.warn('[tg-email-verify-send-failed]', result.error ?? 'unknown');
+    }
+    return result.sent;
+  };
+
+  const sendPasswordResetFor = async (user: EmailUser): Promise<boolean> => {
+    const { token } = await createAuthToken(user.uid, user.email, 'reset_password', 60 * 60 * 1000);
+    const link = `${publicAppUrl()}/?resetToken=${encodeURIComponent(token)}`;
+    if (!canDeliverToUsers()) {
+      if (!isProduction) {
+        console.info('[tg-password-reset-link-dev]', link);
+      }
+      return false;
+    }
+    const result = await sendTransactionalEmail({
+      to: user.email,
+      ...buildPasswordResetEmail(link, user.displayName),
+    });
+    if (!result.sent) {
+      console.warn('[tg-password-reset-send-failed]', result.error ?? 'unknown');
+    }
+    return result.sent;
+  };
+
   const authUserPayload = (user: {
     uid: string;
     email: string;
@@ -1122,9 +1175,13 @@ async function startServer() {
         session.expiresAt,
       );
       ensureCsrfCookie(req, res, shouldUseSecureCookie(req, isProduction));
+      if (result.verificationRequired) {
+        await sendEmailVerificationFor(result.user).catch(() => undefined);
+      }
       return res.status(201).json({
         user: authUserPayload(result.user),
         expiresAt: session.expiresAt,
+        verificationRequired: result.verificationRequired,
       });
     }),
   );
@@ -1234,6 +1291,134 @@ async function startServer() {
       );
       ensureCsrfCookie(req, res, shouldUseSecureCookie(req, isProduction));
       return res.json({ updated: true, expiresAt: session.expiresAt });
+    }),
+  );
+
+  // --- Email verification ------------------------------------------------
+  app.post(
+    '/api/v1/auth/verify-email/send',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (
+        !(await enforceRateLimit(res, authRateLimiter, `auth:${clientIp(req)}`, 'Too many authentication attempts. Please wait a minute.'))
+      ) {
+        return;
+      }
+      const caller = await resolveCaller(req);
+      if (!caller.authenticated || !caller.uid) {
+        return res.status(401).json({ error: 'Sign in to verify your email.', code: 'auth_required' });
+      }
+      const user = await getUserByUid(caller.uid);
+      if (!user) {
+        return res.status(401).json({ error: 'Sign in to verify your email.', code: 'auth_required' });
+      }
+      if (user.emailVerified) {
+        return res.json({ sent: false, verified: true });
+      }
+      const sent = await sendEmailVerificationFor(user);
+      return res.json({
+        sent,
+        verified: false,
+        message: sent
+          ? 'Verification email sent. Check your inbox.'
+          : 'Email delivery is not configured on this deployment. Contact your administrator to verify the account.',
+      });
+    }),
+  );
+
+  app.post(
+    '/api/v1/auth/verify-email/confirm',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (
+        !(await enforceRateLimit(res, authRateLimiter, `auth:${clientIp(req)}`, 'Too many verification attempts. Please wait a minute.'))
+      ) {
+        return;
+      }
+      const parsed = z.object({ token: z.string().trim().min(16).max(128).regex(/^[a-f0-9]+$/i) }).safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'This verification link is invalid.', code: 'verification_invalid' });
+      }
+      const consumed = await consumeAuthToken(parsed.data.token, 'verify_email');
+      if (!consumed) {
+        return res.status(400).json({
+          error: 'This verification link is invalid or has expired. Request a new one from the workspace.',
+          code: 'verification_invalid',
+        });
+      }
+      const user = await markEmailVerified(consumed.uid);
+      if (!user) {
+        return res.status(400).json({ error: 'Account not found for this verification link.', code: 'verification_invalid' });
+      }
+      return res.json({ verified: true, user: authUserPayload(user) });
+    }),
+  );
+
+  // --- Password reset ------------------------------------------------------
+  app.post(
+    '/api/v1/auth/password/forgot',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (
+        !(await enforceRateLimit(res, authRateLimiter, `auth-forgot:${clientIp(req)}`, 'Too many password reset requests. Please wait a minute.'))
+      ) {
+        return;
+      }
+      const parsed = z.object({ email: z.string().trim().email().max(254) }).safeParse(req.body ?? {});
+      // Always answer 200 with generic copy so account existence is not revealed.
+      if (parsed.success) {
+        const user = await getUserByEmail(parsed.data.email);
+        if (user) {
+          await sendPasswordResetFor(user).catch(() => false);
+        }
+      }
+      return res.json({
+        accepted: true,
+        message: 'If an account exists for that email, a password reset link has been sent.',
+      });
+    }),
+  );
+
+  app.post(
+    '/api/v1/auth/password/reset',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (
+        !(await enforceRateLimit(res, authRateLimiter, `auth-reset:${clientIp(req)}`, 'Too many password reset attempts. Please wait a minute.'))
+      ) {
+        return;
+      }
+      const parsed = z
+        .object({
+          token: z.string().trim().min(16).max(128).regex(/^[a-f0-9]+$/i),
+          newPassword: z.string().min(8).max(200),
+        })
+        .safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: 'Choose a password with at least 8 characters, or request a new reset link.',
+          code: 'reset_invalid',
+        });
+      }
+      const consumed = await consumeAuthToken(parsed.data.token, 'reset_password');
+      if (!consumed) {
+        return res.status(400).json({
+          error: 'This password reset link is invalid or has expired. Request a new one.',
+          code: 'reset_invalid',
+        });
+      }
+      await updateUserPassword(consumed.uid, parsed.data.newPassword);
+      await revokeAllSessions(consumed.uid);
+      const user = await getUserByUid(consumed.uid);
+      const session = await createSession(consumed.uid);
+      setSessionCookie(
+        res,
+        session.token,
+        shouldUseSecureCookie(req, isProduction),
+        session.expiresAt,
+      );
+      ensureCsrfCookie(req, res, shouldUseSecureCookie(req, isProduction));
+      return res.json({
+        reset: true,
+        user: user ? authUserPayload(user) : null,
+        expiresAt: session.expiresAt,
+      });
     }),
   );
 
@@ -1983,7 +2168,7 @@ Strict rules:
 Analyst question: ${safeQuery}`;
 
     const callWithTimeout = async <T,>(
-      promise: Promise<T>,
+      start: (options: { timeout_ms: number }) => Promise<T>,
       ms: number,
     ): Promise<T> => {
       let timeoutId: ReturnType<typeof setTimeout>;
@@ -1994,7 +2179,10 @@ Analyst question: ${safeQuery}`;
         );
       });
       try {
-        return await Promise.race([promise, timeoutPromise]);
+        // Pass timeout_ms into the SDK so the upstream HTTP request is actually
+        // cancelled on timeout instead of continuing to run (and bill) in the
+        // background after the race below rejects.
+        return await Promise.race([start({ timeout_ms: ms }), timeoutPromise]);
       } finally {
         clearTimeout(timeoutId!);
       }
@@ -2008,13 +2196,13 @@ Analyst question: ${safeQuery}`;
     for (const modelName of candidateModels) {
       try {
         const turn1 = await callWithTimeout(
-          ai.interactions.create({
+          (options) => ai.interactions.create({
             model: modelName,
             input: promptInput,
             system_instruction: systemInstruction,
             tools,
             generation_config: { thinking_level: 'low' },
-          }),
+          }, options),
           14_000,
         );
 
@@ -2045,7 +2233,7 @@ Analyst question: ${safeQuery}`;
           });
 
           const nextTurn = await callWithTimeout(
-            ai.interactions.create({
+            (options) => ai.interactions.create({
               model: modelName,
               previous_interaction_id: prevId,
               input: resultSteps,
@@ -2057,7 +2245,7 @@ Analyst question: ${safeQuery}`;
                 schema: AnalystResponseJsonSchema,
               },
               generation_config: { thinking_level: 'low' },
-            }),
+            }, options),
             14_000,
           );
           prevId = nextTurn.id;
@@ -2080,7 +2268,7 @@ Analyst question: ${safeQuery}`;
                   },
                 ];
           const turnStructured = await callWithTimeout(
-            ai.interactions.create({
+            (options) => ai.interactions.create({
               model: modelName,
               input: `${promptInput}\n\nRetrieved deterministic graph & PathSpec context:\n${JSON.stringify(contextPayload)}`,
               system_instruction: systemInstruction,
@@ -2091,7 +2279,7 @@ Analyst question: ${safeQuery}`;
               },
               store: false,
               generation_config: { thinking_level: 'low' },
-            }),
+            }, options),
             14_000,
           );
           finalText = turnStructured.output_text ?? '';
@@ -2287,11 +2475,44 @@ Analyst question: ${safeQuery}`;
       if (!/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId)) return res.status(400).json({ error: 'Invalid tenant id' });
       const db = getStore();
       if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
-      const body = (req.body ?? {}) as { transaction?: string; amountMinor?: number; currency?: string; reason?: string };
+      const parsedRefund = z
+        .object({
+          transaction: z.string().trim().min(4).max(160).optional(),
+          amountMinor: z.number().int().positive().max(1_000_000_000).optional(),
+          currency: z.enum(['USD', 'NGN', 'GHS', 'KES', 'ZAR']).optional(),
+          reason: z.string().trim().min(2).max(500).optional(),
+        })
+        .safeParse(req.body ?? {});
+      if (!parsedRefund.success) {
+        return res.status(400).json({
+          error: 'Invalid refund request: amountMinor must be a positive integer and currency/ reason must be valid.',
+          code: 'invalid_refund_request',
+          details: parsedRefund.error.issues,
+        });
+      }
+      const body = parsedRefund.data;
       const billing = await getTenantBillingState(db, tenantId).catch(() => null);
       const transaction = body.transaction ?? billing?.paystackReference ?? null;
       if (!transaction) {
         return res.status(400).json({ error: 'No transaction reference to refund.', code: 'refund_transaction_missing' });
+      }
+      // Validate against the stored transaction when available: never refund
+      // more than was paid or in a different currency.
+      const storedTxSnap = await db.collection('billingTransactions').doc(transaction).get().catch(() => null);
+      if (storedTxSnap?.exists) {
+        const storedTx = storedTxSnap.data() as { tenantId?: string; amountMinor?: number; currency?: string; status?: string };
+        if (storedTx.tenantId && storedTx.tenantId !== tenantId) {
+          return res.status(400).json({ error: 'Transaction does not belong to this workspace.', code: 'refund_transaction_mismatch' });
+        }
+        if (storedTx.status !== 'success') {
+          return res.status(409).json({ error: 'Only successful payments can be refunded.', code: 'refund_not_refundable' });
+        }
+        if (typeof storedTx.amountMinor === 'number' && body.amountMinor !== undefined && body.amountMinor > storedTx.amountMinor) {
+          return res.status(400).json({ error: 'Refund amount exceeds the original payment amount.', code: 'refund_amount_exceeds_charge' });
+        }
+        if (body.currency && storedTx.currency && body.currency !== storedTx.currency) {
+          return res.status(400).json({ error: 'Refund currency must match the original payment currency.', code: 'refund_currency_mismatch' });
+        }
       }
       const config = readPaystackConfig(process.env);
       let refunded = false;
@@ -2307,6 +2528,12 @@ Analyst question: ${safeQuery}`;
         } catch {
           refunded = false;
         }
+      }
+      if (refunded) {
+        await db.collection('billingTransactions').doc(transaction).set(
+          { status: 'refunded', refundedAmountMinor: body.amountMinor ?? null, refundedAt: new Date().toISOString() },
+          { merge: true },
+        ).catch(() => undefined);
       }
       await appendBillingEvent(db, {
         tenantId,
@@ -2444,7 +2671,7 @@ Analyst question: ${safeQuery}`;
       const db = getStore();
       if (!db) return res.status(503).json({ error: 'Workspace storage is not configured.', code: 'storage_unavailable' });
       const auditSnap = await db.collection('tenants').doc(tenantId).collection('auditLogs').limit(500).get().catch(() => null);
-      const headSnap = await db.collection('tenants').doc(tenantId).collection('auditHead').doc('auditLogs').get().catch(() => null);
+      const headSnap = await db.collection('tenants').doc(tenantId).collection('chainHeads').doc('auditLogs').get().catch(() => null);
       const records = auditSnap ? auditSnap.docs.map((d) => d.data()) : [];
       return res.json({
         tenantId,
@@ -2632,15 +2859,22 @@ Analyst question: ${safeQuery}`;
       const capPlan: TenantPlan = caller.platformAdmin ? plan : inheritedPlan;
       const entitlements = getPlanEntitlements(plan);
       const capEntitlements = getPlanEntitlements(capPlan);
-      if (ownedSnap.size > 0 && !multiWorkspaceAllowed(capPlan)) {
+      // Purchased workspace add-ons (on any workspace the owner owns) extend
+      // the workspace allowance and unlock multi-workspace creation.
+      const workspaceAddonAllowance = ownedSnap.docs.reduce((max, doc) => {
+        const value = Number(doc.data()?.workspacesAddon ?? 0);
+        return Number.isFinite(value) && value > max ? Math.floor(value) : max;
+      }, 0);
+      const allowedWorkspaces = capEntitlements.maxTenants + workspaceAddonAllowance;
+      if (ownedSnap.size > 0 && !multiWorkspaceAllowed(capPlan) && workspaceAddonAllowance <= 0) {
         return res.status(403).json({
           error: `Your plan (${capEntitlements.label}) allows a single cloud workspace. Contact AI AZIMARA to upgrade for multi-workspace.`,
           code: 'multi_workspace_unavailable',
         });
       }
-      if (ownedSnap.size >= capEntitlements.maxTenants) {
+      if (ownedSnap.size >= allowedWorkspaces) {
         return res.status(403).json({
-          error: `Your plan (${capEntitlements.label}) allows ${capEntitlements.maxTenants} workspace(s). Contact AI AZIMARA to upgrade.`,
+          error: `Your plan (${capEntitlements.label}) allows ${allowedWorkspaces} workspace(s) including add-ons. Contact AI AZIMARA to upgrade.`,
           code: 'plan_limit_reached',
         });
       }
@@ -2669,6 +2903,7 @@ Analyst question: ${safeQuery}`;
         tenantId,
         role: 'owner',
         displayName: (caller.email || 'Workspace Owner').slice(0, 100),
+        email: caller.email,
         status: 'active',
         createdAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
@@ -3034,6 +3269,7 @@ Analyst question: ${safeQuery}`;
           tenantId,
           role,
           displayName,
+          email: caller.email,
           status: 'active',
           createdAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
@@ -3062,6 +3298,159 @@ Analyst question: ${safeQuery}`;
         throw txError;
       });
       return res.json({ accepted: true, tenantId, role, tenant: tenantToApiRecord(tenantId, tenantSnap.data() as Record<string, unknown>) });
+    }),
+  );
+
+  // --- Member management (list / change role / remove) ---------------------
+  const MemberRoleUpdateSchema = z.object({
+    role: z.enum(['owner', 'ciso', 'analyst', 'engineer', 'integration_admin', 'auditor', 'observer']),
+  });
+  const MemberUidParam = z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/);
+
+  app.get(
+    '/api/v1/tenants/:tenantId/members',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, tenantApiRateLimiter, `tenant:${clientIp(req)}`, 'Too many workspace requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const parsedTenant = TenantIdParam.safeParse(req.params.tenantId);
+      if (!parsedTenant.success) return res.status(400).json({ error: 'Invalid tenant id', code: 'invalid_tenant' });
+      const tenantId = parsedTenant.data;
+      const membership = await getTenantMembership(caller.uid, tenantId);
+      const verdict = tenantRoleVerdict(membership?.role, membership?.status, caller.platformAdmin, 'read_graphs');
+      if (!verdict.allowed) {
+        return res.status(verdict.status).json({ error: verdict.error, code: verdict.code });
+      }
+      const db = getStore();
+      const snap = await db.collection('tenants').doc(tenantId).collection('members').get();
+      const members = snap.docs
+        .map((doc) => {
+          const data = doc.data() ?? {};
+          return {
+            uid: String(data.uid ?? doc.id),
+            role: String(data.role ?? 'observer'),
+            status: String(data.status ?? 'revoked'),
+            displayName: String(data.displayName ?? ''),
+            email: typeof data.email === 'string' ? data.email : null,
+            createdAt: typeof data.createdAt === 'string' ? data.createdAt : null,
+          };
+        })
+        .sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')));
+      return res.json({
+        members: members.filter((member) => member.status === 'active'),
+        callerUid: caller.uid,
+        callerRole: caller.platformAdmin ? 'owner' : membership?.role ?? 'observer',
+      });
+    }),
+  );
+
+  app.patch(
+    '/api/v1/tenants/:tenantId/members/:uid',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, tenantApiRateLimiter, `tenant:${clientIp(req)}`, 'Too many workspace requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const parsedTenant = TenantIdParam.safeParse(req.params.tenantId);
+      const parsedUid = MemberUidParam.safeParse(req.params.uid);
+      const parsed = MemberRoleUpdateSchema.safeParse(req.body ?? {});
+      if (!parsedTenant.success || !parsedUid.success) {
+        return res.status(400).json({ error: 'Invalid member reference', code: 'invalid_payload' });
+      }
+      if (!parsed.success) return res.status(400).json({ error: 'Invalid role', code: 'invalid_payload', details: parsed.error.issues });
+      const tenantId = parsedTenant.data;
+      const targetUid = parsedUid.data;
+      const newRole = parsed.data.role;
+      const membership = await getTenantMembership(caller.uid, tenantId);
+      const verdict = tenantRoleVerdict(membership?.role, membership?.status, caller.platformAdmin, 'invite_members', {
+        error: 'Owner or CISO membership is required to change member roles.',
+        code: 'tenant_admin_required',
+      });
+      if (!verdict.allowed) return res.status(verdict.status).json({ error: verdict.error, code: verdict.code });
+      const isOwnerCaller = caller.platformAdmin || (membership?.status === 'active' && membership?.role === 'owner');
+      const db = getStore();
+      const tenantRef = db.collection('tenants').doc(tenantId);
+      const memberRef = tenantRef.collection('members').doc(targetUid);
+      const targetSnap = await memberRef.get();
+      if (!targetSnap.exists || targetSnap.data()?.status !== 'active') {
+        return res.status(404).json({ error: 'Member not found in this workspace.', code: 'member_not_found' });
+      }
+      const targetRole = String(targetSnap.data()?.role ?? 'observer');
+      if ((targetRole === 'owner' || newRole === 'owner') && !isOwnerCaller) {
+        return res.status(403).json({ error: 'Only a workspace owner can grant or revoke the owner role.', code: 'insufficient_privilege' });
+      }
+      if (targetRole === 'owner' && newRole !== 'owner') {
+        const membersSnap = await tenantRef.collection('members').get();
+        const activeOwners = membersSnap.docs.filter((d) => d.data()?.status === 'active' && d.data()?.role === 'owner');
+        if (activeOwners.length <= 1) {
+          return res.status(409).json({ error: 'A workspace must keep at least one active owner.', code: 'last_owner' });
+        }
+      }
+      const batch = db.batch();
+      batch.set(memberRef, { role: newRole, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      batch.set(
+        db.collection('users').doc(targetUid).collection('memberships').doc(tenantId),
+        { tenantId, role: newRole, status: 'active', updatedAt: FieldValue.serverTimestamp() },
+        { merge: true },
+      );
+      await batch.commit();
+      return res.json({ updated: true, uid: targetUid, role: newRole });
+    }),
+  );
+
+  app.delete(
+    '/api/v1/tenants/:tenantId/members/:uid',
+    asyncHandler(async (req: Request, res: Response) => {
+      if (!(await enforceRateLimit(res, tenantApiRateLimiter, `tenant:${clientIp(req)}`, 'Too many workspace requests.'))) return;
+      const caller = await requireVerifiedCaller(req, res);
+      if (!caller) return;
+      const parsedTenant = TenantIdParam.safeParse(req.params.tenantId);
+      const parsedUid = MemberUidParam.safeParse(req.params.uid);
+      if (!parsedTenant.success || !parsedUid.success) {
+        return res.status(400).json({ error: 'Invalid member reference', code: 'invalid_payload' });
+      }
+      const tenantId = parsedTenant.data;
+      const targetUid = parsedUid.data;
+      if (targetUid === caller.uid) {
+        return res.status(400).json({ error: 'You cannot remove yourself from the workspace.', code: 'cannot_remove_self' });
+      }
+      const membership = await getTenantMembership(caller.uid, tenantId);
+      const verdict = tenantRoleVerdict(membership?.role, membership?.status, caller.platformAdmin, 'invite_members', {
+        error: 'Owner or CISO membership is required to remove members.',
+        code: 'tenant_admin_required',
+      });
+      if (!verdict.allowed) return res.status(verdict.status).json({ error: verdict.error, code: verdict.code });
+      const isOwnerCaller = caller.platformAdmin || (membership?.status === 'active' && membership?.role === 'owner');
+      const db = getStore();
+      const tenantRef = db.collection('tenants').doc(tenantId);
+      const memberRef = tenantRef.collection('members').doc(targetUid);
+      const targetSnap = await memberRef.get();
+      if (!targetSnap.exists || targetSnap.data()?.status !== 'active') {
+        return res.status(404).json({ error: 'Member not found in this workspace.', code: 'member_not_found' });
+      }
+      const targetRole = String(targetSnap.data()?.role ?? 'observer');
+      if (targetRole === 'owner') {
+        if (!isOwnerCaller) {
+          return res.status(403).json({ error: 'Only a workspace owner can remove another owner.', code: 'insufficient_privilege' });
+        }
+        const membersSnap = await tenantRef.collection('members').get();
+        const activeOwners = membersSnap.docs.filter((d) => d.data()?.status === 'active' && d.data()?.role === 'owner');
+        if (activeOwners.length <= 1) {
+          return res.status(409).json({ error: 'A workspace must keep at least one active owner.', code: 'last_owner' });
+        }
+      }
+      const batch = db.batch();
+      batch.set(
+        memberRef,
+        { status: 'revoked', revokedBy: caller.uid, revokedAt: new Date().toISOString(), updatedAt: FieldValue.serverTimestamp() },
+        { merge: true },
+      );
+      batch.set(
+        db.collection('users').doc(targetUid).collection('memberships').doc(tenantId),
+        { status: 'revoked', updatedAt: FieldValue.serverTimestamp() },
+        { merge: true },
+      );
+      await batch.commit();
+      return res.json({ removed: true, uid: targetUid });
     }),
   );
 
@@ -4124,11 +4513,19 @@ Analyst question: ${safeQuery}`;
       }
       const context = await getTenantBillingContext(parsed.data.tenantId);
       if (!context) return res.status(404).json({ error: 'Tenant not found' });
-      const entitlements = getPlanEntitlements(context.effectivePlan);
-      const unitCents = Math.round((entitlements.priceMonthlyCents / Math.max(1, entitlements.maxMembers)) * (parsed.data.addon === 'seats' ? 1 : 1));
-      const totalUsdCents = Math.max(100, unitCents * parsed.data.quantity);
+      const addonDef = BILLING_ADDONS[parsed.data.addon as BillingAddonKey];
+      if (!addonDef) {
+        return res.status(400).json({ error: 'Unknown add-on.', code: 'invalid_addon' });
+      }
+      if (parsed.data.quantity > addonDef.maxQuantity) {
+        return res.status(400).json({
+          error: `A single order can include at most ${addonDef.maxQuantity} ${addonDef.unitLabel}.`,
+          code: 'addon_quantity_exceeded',
+        });
+      }
       const currency = normalizePaystackCurrency(parsed.data.currency);
-      const amountMinor = convertUsdCentsToMinor(totalUsdCents, currency);
+      const quote = getBillingAddonQuote(parsed.data.addon as BillingAddonKey, parsed.data.quantity, currency);
+      const amountMinor = quote.totalMinor;
       const config = readPaystackConfig(process.env);
       if (!isPaystackConfigured(config)) {
         return res.status(503).json({ error: 'Paystack billing is not configured on this deployment.', code: 'billing_not_configured', retryable: true });
@@ -4755,6 +5152,13 @@ Analyst question: ${safeQuery}`;
       purgeAgedRecords(purgeDb).catch(() => undefined);
     }
   }, 24 * 60 * 60 * 1000);
+  // Housekeeping: drop expired sessions and password-reset/verification tokens.
+  const AUTH_CLEANUP_MS = 60 * 60 * 1000;
+  const authCleanupTimer = setInterval(() => {
+    cleanupExpiredAuthRecords().catch(() => undefined);
+  }, AUTH_CLEANUP_MS);
+  authCleanupTimer.unref?.();
+  cleanupExpiredAuthRecords().catch(() => undefined);
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`THREADGLASS server listening on http://localhost:${PORT}`);
@@ -4776,6 +5180,7 @@ Analyst question: ${safeQuery}`;
   const shutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearInterval(authCleanupTimer);
     console.log(`[tg-shutdown] received ${signal}; closing HTTP server.`);
     // Stop accepting new connections, drop idle keep-alive sockets, then drain
     // in-flight work before touching the email queue.

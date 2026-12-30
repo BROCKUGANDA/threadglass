@@ -87,7 +87,7 @@ async function readError(response: Response): Promise<{ error: string; code?: st
   };
 }
 
-async function ensureInitialised(): Promise<AuthUser | null> {
+export async function ensureInitialised(): Promise<AuthUser | null> {
   if (initialised) return currentUser;
   if (!initPromise) {
     initPromise = (async () => {
@@ -246,4 +246,52 @@ export async function testConnection(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+// --- Account lifecycle: email verification & password reset ---------------
+
+async function postAuthJson<T>(path: string, body: unknown): Promise<T> {
+  const response = await fetch(path, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...(authHeaders('POST') ?? {}) },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(20_000),
+  });
+  const data = (await response.json().catch(() => ({}))) as T & { error?: string; code?: string };
+  if (!response.ok) {
+    throw Object.assign(new Error(data.error || `Request failed (${response.status}).`), {
+      status: response.status,
+      code: data.code,
+    });
+  }
+  return data;
+}
+
+export async function sendVerificationEmail(): Promise<{ sent: boolean; verified?: boolean; message?: string }> {
+  return postAuthJson('/api/v1/auth/verify-email/send', {});
+}
+
+export async function verifyEmailToken(token: string): Promise<{ verified: boolean; user?: AuthUser }> {
+  const result = await postAuthJson<{ verified: boolean; user?: AuthUser }>('/api/v1/auth/verify-email/confirm', { token });
+  if (result.user) setUser(result.user);
+  return result;
+}
+
+export async function requestPasswordReset(email: string): Promise<{ accepted: boolean; message?: string }> {
+  return postAuthJson('/api/v1/auth/password/forgot', { email });
+}
+
+export async function resetPasswordWithToken(token: string, newPassword: string): Promise<AuthUser | null> {
+  explicitVersion += 1;
+  const result = await postAuthJson<{ reset: boolean; user?: AuthUser | null }>('/api/v1/auth/password/reset', {
+    token,
+    newPassword,
+  });
+  if (result.user) setUser(result.user);
+  return result.user ?? null;
+}
+
+export async function changePassword(currentPassword: string, newPassword: string): Promise<{ updated: boolean }> {
+  return postAuthJson('/api/v1/auth/password', { currentPassword, newPassword });
 }

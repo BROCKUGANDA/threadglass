@@ -834,3 +834,82 @@ export function summarizeBillingEventData(
       return `Billing event: ${type.replace(/\./g, ' ')}.`;
   }
 }
+
+// --- Add-on catalog ---------------------------------------------------------
+export type BillingAddonKey = 'seats' | 'identities' | 'workspaces';
+
+export interface BillingAddonDefinition {
+  id: BillingAddonKey;
+  label: string;
+  unitLabel: string;
+  /** Price in USD cents per quantity unit, per month. */
+  unitUsdCents: number;
+  /** How many entitlement units one purchased quantity grants. */
+  unitsPerQuantity: number;
+  maxQuantity: number;
+  description: string;
+}
+
+export const BILLING_ADDONS: Record<BillingAddonKey, BillingAddonDefinition> = {
+  seats: {
+    id: 'seats',
+    label: 'Additional member seats',
+    unitLabel: 'seat / month',
+    unitUsdCents: 700,
+    unitsPerQuantity: 1,
+    maxQuantity: 500,
+    description: 'Adds one workspace member seat beyond your plan allowance.',
+  },
+  identities: {
+    id: 'identities',
+    label: 'Additional identity packs',
+    unitLabel: '1,000 identities / month',
+    unitUsdCents: 1900,
+    unitsPerQuantity: 1000,
+    maxQuantity: 200,
+    description: 'Each pack raises the identity & resource limit by 1,000.',
+  },
+  workspaces: {
+    id: 'workspaces',
+    label: 'Additional workspaces',
+    unitLabel: 'workspace / month',
+    unitUsdCents: 1500,
+    unitsPerQuantity: 1,
+    maxQuantity: 100,
+    description: 'Adds one cloud workspace beyond your plan allowance.',
+  },
+};
+
+export const BILLING_ADDON_ORDER: BillingAddonKey[] = ['seats', 'identities', 'workspaces'];
+
+export interface BillingAddonQuote {
+  addon: BillingAddonKey;
+  quantity: number;
+  units: number;
+  currency: PaystackCurrency;
+  unitUsdCents: number;
+  totalUsdCents: number;
+  totalMinor: number;
+}
+
+export function getBillingAddonQuote(
+  addon: BillingAddonKey,
+  quantity: number,
+  currency: PaystackCurrency = 'USD',
+): BillingAddonQuote {
+  const definition = BILLING_ADDONS[addon];
+  const safeQuantity = Math.min(
+    definition.maxQuantity,
+    Math.max(1, Math.floor(Number.isFinite(quantity) ? quantity : 1)),
+  );
+  const totalUsdCents = definition.unitUsdCents * safeQuantity;
+  return {
+    addon,
+    quantity: safeQuantity,
+    units: safeQuantity * definition.unitsPerQuantity,
+    currency,
+    unitUsdCents: definition.unitUsdCents,
+    totalUsdCents,
+    totalMinor: convertUsdCentsToMinor(totalUsdCents, currency),
+  };
+}

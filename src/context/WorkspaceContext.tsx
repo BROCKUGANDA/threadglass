@@ -65,10 +65,13 @@ import {
 } from '../engine/persistence';
 import {
   onAuthStateChanged,
+  refreshAuthUser,
+  sendVerificationEmail,
   signInWithEmail,
   signOutUser,
   signUpWithEmail,
   testConnection,
+  verifyEmailToken,
 } from '../lib/authClient';
 import { csrfTokenHeader } from '../lib/csrf';
 import {
@@ -253,6 +256,8 @@ interface WorkspaceContextValue {
     password: string;
     displayName?: string;
   }) => Promise<ActionResult>;
+  verificationRequired: boolean;
+  resendVerificationEmail: () => Promise<ActionResult>;
 
   // Tenant & RBAC Persona
   tenants: TenantWorkspace[];
@@ -313,7 +318,7 @@ interface WorkspaceContextValue {
 
   // Onboarding & Guided Tour
   onboardingPersona: OnboardingPersonaId;
-  setOnboardingPersona: (persona: OnboardingPersonaId) => void;
+  setOnboardingPersona: (persona: OnboardingPersonaId, quiet?: boolean) => void;
   visitedPages: WorkspacePageId[];
   onboardingChecklist: OnboardingChecklistStep[];
   onboardingProgress: ReturnType<typeof computeOnboardingProgress>;
@@ -911,7 +916,13 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
         const cloudRuleIds = new Set(cloud.rules.map((r) => r.id));
         const cloudSimIds = new Set(cloud.simulations.map((s) => s.id));
         const cloudRemIds = new Set(cloud.remediations.map((r) => r.id));
-        if (cloud.rules.length === 0 && cloud.simulations.length === 0 && cloud.remediations.length === 0) {
+        if (
+          cloud.rules.length === 0 &&
+          cloud.simulations.length === 0 &&
+          cloud.remediations.length === 0 &&
+          cloud.evidence.length === 0 &&
+          cloud.auditLogs.length === 0
+        ) {
           return;
         }
         if (cloud.rules.length > 0) {
@@ -943,9 +954,36 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
             ...prev.filter((r) => !cloudRemIds.has(r.id)),
           ]);
         }
+        // For cloud tenants the server-side hash chain is authoritative: replace
+        // the local vault arrays so verifyEvidenceChain/verifyAuditChain run
+        // against one continuous chain instead of an interleaved local chain.
+        if (cloud.evidence.length > 0) {
+          const seen = new Set<string>();
+          setEvidence(
+            cloud.evidence
+              .filter((record) => {
+                if (seen.has(record.id)) return false;
+                seen.add(record.id);
+                return true;
+              })
+              .slice(0, 300),
+          );
+        }
+        if (cloud.auditLogs.length > 0) {
+          const seen = new Set<string>();
+          setAuditLogs(
+            cloud.auditLogs
+              .filter((record) => {
+                if (seen.has(record.id)) return false;
+                seen.add(record.id);
+                return true;
+              })
+              .slice(0, 300),
+          );
+        }
         showToast(
           'info',
-          `Hydrated ${cloud.rules.length} rule(s), ${cloud.simulations.length} scenario(s), ${cloud.remediations.length} remediation record(s) from cloud storage.`,
+          `Hydrated ${cloud.rules.length} rule(s), ${cloud.simulations.length} scenario(s), ${cloud.remediations.length} remediation record(s), ${cloud.evidence.length} evidence and ${cloud.auditLogs.length} audit record(s) from cloud storage.`,
         );
       } catch (err) {
         console.warn('Cloud workspace hydration skipped:', err);
@@ -1054,6 +1092,58 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
     window.addEventListener('tg:auth-expired', onAuthExpired as EventListener);
     return () => window.removeEventListener('tg:auth-expired', onAuthExpired as EventListener);
   }, [showToast, applyTenantSlice, readSliceForTenant]);
+
+  // Email verification link: /?verifyEmail=<token>
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let token = '';
+    try {
+      const url = new URL(window.location.href);
+      const raw = url.searchParams.get('verifyEmail');
+      if (raw && /^[a-f0-9]{16,128}$/i.test(raw)) token = raw;
+      if (raw) {
+        url.searchParams.delete('verifyEmail');
+        window.history.replaceState({}, '', url.toString());
+      }
+    } catch {
+      // ignore malformed URLs
+    }
+    if (!token) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const result = await verifyEmailToken(token);
+        if (cancelled) return;
+        if (result.verified) {
+          showToast('success', 'Email verified. Your account is fully activated.');
+          await refreshAuthUser();
+        }
+      } catch (err) {
+        if (!cancelled) {
+          showToast(
+            'error',
+            friendlyErrorMessage(err, 'This verification link is invalid or has expired.'),
+          );
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [showToast]);
+
+  // Password reset link: /?resetToken=<token> (raw token may start with any hex)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get('resetToken')) {
+        setAuthModalOpen(true);
+      }
+    } catch {
+      // ignore malformed URLs
+    }
+  }, []);
 
   const appendLocalAuditAndEvidence = useCallback(
     (
@@ -1321,6 +1411,22 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
       signOutBusyRef.current = false;
     }
   }, [showToast, applyTenantSlice, readSliceForTenant]);
+
+  const resendVerificationEmail = useCallback(async (): Promise<ActionResult> => {
+    try {
+      const result = await sendVerificationEmail();
+      if (result.verified) {
+        await refreshAuthUser();
+        return { ok: true, message: 'Your email is already verified.' };
+      }
+      if (result.sent) {
+        return { ok: true, message: 'Verification email sent. Check your inbox.' };
+      }
+      return { ok: false, message: result.message ?? 'Email delivery is not configured on this deployment.' };
+    } catch (err) {
+      return { ok: false, message: friendlyErrorMessage(err, 'Could not send verification email.') };
+    }
+  }, []);
 
   const syncTenantPlan = useCallback(
     (plan: TenantWorkspace['plan']) => {
@@ -2703,24 +2809,29 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
     ],
   );
 
-  const setOnboardingPersona = useCallback((persona: OnboardingPersonaId) => {
-    setOnboardingPersonaState(persona);
-    try {
-      localStorage.setItem('threadglass_onboarding_persona', persona);
-    } catch {
-      // ignore
-    }
-    const profile = ONBOARDING_ROLE_PROFILES.find((p) => p.id === persona);
-    if (profile) {
-      const matchingOp = OPERATOR_PERSONAS.find(
-        (op) => op.role === profile.mappedTenantRole,
-      );
-      if (matchingOp) {
-        setActiveOperatorId(matchingOp.id);
+  const setOnboardingPersona = useCallback(
+    (persona: OnboardingPersonaId, quiet?: boolean) => {
+      setOnboardingPersonaState(persona);
+      try {
+        localStorage.setItem('threadglass_onboarding_persona', persona);
+      } catch {
+        // ignore
       }
-      showToast('info', `Onboarding profile set to ${profile.label}.`);
-    }
-  }, [showToast]);
+      const profile = ONBOARDING_ROLE_PROFILES.find((p) => p.id === persona);
+      if (profile) {
+        const matchingOp = OPERATOR_PERSONAS.find(
+          (op) => op.role === profile.mappedTenantRole,
+        );
+        if (matchingOp) {
+          setActiveOperatorId(matchingOp.id);
+        }
+        if (!quiet) {
+          showToast('info', `Onboarding profile set to ${profile.label}.`);
+        }
+      }
+    },
+    [showToast],
+  );
 
   const toggleChecklistStepManual = useCallback((stepId: string) => {
     setManualChecklistIds((prev) => {
@@ -3135,6 +3246,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode; initialPat
     authModalOpen,
     closeAuthModal,
     submitAuth,
+    verificationRequired: Boolean(user && !user.emailVerified),
+    resendVerificationEmail,
     tenants,
     activeTenant,
     switchTenant,

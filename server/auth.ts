@@ -8,6 +8,7 @@
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { getDb } from './store.ts';
+import { canDeliverToUsers } from './emailDelivery.ts';
 
 export const SESSION_COOKIE = 'tg_session';
 /** __Host- variant used whenever the cookie is Secure (production, req.secure
@@ -65,6 +66,15 @@ async function ensureSchema(): Promise<void> {
       expires_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_auth_sessions_uid ON auth_sessions(uid);
+    CREATE TABLE IF NOT EXISTS auth_tokens (
+      token_hash TEXT PRIMARY KEY,
+      uid TEXT NOT NULL,
+      email TEXT NOT NULL,
+      purpose TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_auth_tokens_uid ON auth_tokens(uid);
   `);
   schemaReady.add(store);
 }
@@ -122,6 +132,9 @@ function rowToUser(row: UserRow): AuthUser {
  */
 async function syncEnvPlatformAdmin(user: AuthUser): Promise<AuthUser> {
   if (user.platformAdmin && user.privilege === 'admin') return user;
+  // Admin promotion requires a verified email address: otherwise an attacker
+  // could pre-register an allow-listed address before its owner signs up.
+  if (!user.emailVerified) return user;
   if (!platformAdminEmails().has(user.email)) return user;
   await ensureSchema();
   await getDb().sql.run(
@@ -188,7 +201,7 @@ export interface RegisterInput {
 }
 
 export type RegisterResult =
-  | { ok: true; user: AuthUser }
+  | { ok: true; user: AuthUser; verificationRequired: boolean }
   | { ok: false; code: string; error: string };
 
 export async function registerUser(input: RegisterInput): Promise<RegisterResult> {
@@ -212,12 +225,18 @@ export async function registerUser(input: RegisterInput): Promise<RegisterResult
     };
   }
   const admins = platformAdminEmails();
+  // When transactional email delivery is configured, new accounts must verify
+  // their email address before privileged/cloud actions are allowed. Without a
+  // deliverable sender (local dev / unconfigured deployments) accounts are
+  // auto-verified so the product remains usable.
+  const verificationRequired = canDeliverToUsers();
   // Platform admins come from THREADGLASS_PLATFORM_ADMINS. When that list is
   // not configured, the very first registered account bootstraps the install
   // as platform admin so a fresh deployment is immediately manageable.
   const isFirstUser = (await userCount()) === 0;
-  const platformAdmin = admins.has(email) || (admins.size === 0 && isFirstUser);
-  const emailVerified = 1;
+  const willBeAdmin = admins.has(email) || (admins.size === 0 && isFirstUser);
+  const platformAdmin = willBeAdmin && !verificationRequired;
+  const emailVerified = verificationRequired ? 0 : 1;
   const uid = `u-${randomBytes(12).toString('hex')}`;
   const displayName =
     (input.displayName ?? '').trim().slice(0, 100) || email.split('@')[0].slice(0, 100) || 'Operator';
@@ -253,7 +272,76 @@ export async function registerUser(input: RegisterInput): Promise<RegisterResult
   if (!user) {
     return { ok: false, code: 'registration_failed', error: 'Could not create the account.' };
   }
-  return { ok: true, user };
+  return { ok: true, user, verificationRequired };
+}
+
+export type AuthTokenPurpose = 'verify_email' | 'reset_password';
+
+/** Creates a single-use, hashed, time-limited token for email verification or password reset. */
+export async function createAuthToken(
+  uid: string,
+  email: string,
+  purpose: AuthTokenPurpose,
+  ttlMs: number,
+): Promise<{ token: string; expiresAt: string }> {
+  await ensureSchema();
+  const token = randomBytes(32).toString('hex');
+  const now = Date.now();
+  const expiresAt = new Date(now + ttlMs).toISOString();
+  // Only the most recent token per account+purpose stays valid.
+  await getDb().sql.run('DELETE FROM auth_tokens WHERE uid = ? AND purpose = ?', [uid, purpose]);
+  await getDb().sql.run(
+    'INSERT INTO auth_tokens (token_hash, uid, email, purpose, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
+    [hashToken(token), uid, normalizeEmail(email), purpose, new Date(now).toISOString(), expiresAt],
+  );
+  return { token, expiresAt };
+}
+
+/** Validates and consumes a single-use token. Returns the bound account or null. */
+export async function consumeAuthToken(
+  token: string,
+  purpose: AuthTokenPurpose,
+): Promise<{ uid: string; email: string } | null> {
+  if (!token || token.length < 32) return null;
+  await ensureSchema();
+  const tokenHash = hashToken(token);
+  const row = await getDb().sql.get<{ uid: string; email: string; purpose: string; expires_at: string }>(
+    'SELECT uid, email, purpose, expires_at FROM auth_tokens WHERE token_hash = ?',
+    [tokenHash],
+  );
+  if (!row || row.purpose !== purpose) return null;
+  await getDb().sql.run('DELETE FROM auth_tokens WHERE token_hash = ?', [tokenHash]);
+  if (Date.parse(row.expires_at) <= Date.now()) return null;
+  return { uid: row.uid, email: row.email };
+}
+
+/** Marks an account email verified and applies admin bootstrap/promotion rules. */
+export async function markEmailVerified(uid: string): Promise<AuthUser | null> {
+  await ensureSchema();
+  await getDb().sql.run('UPDATE auth_users SET email_verified = 1 WHERE uid = ?', [uid]);
+  const user = await getUserByUid(uid);
+  if (!user) return null;
+  const admins = platformAdminEmails();
+  const shouldBootstrap =
+    !user.platformAdmin &&
+    (admins.has(user.email) || (admins.size === 0 && (await userCount()) === 1));
+  if (shouldBootstrap) {
+    await getDb().sql.run(
+      "UPDATE auth_users SET privilege = 'admin', platform_admin = 1 WHERE uid = ?",
+      [uid],
+    );
+    return getUserByUid(uid);
+  }
+  return user;
+}
+
+/** Housekeeping: removes expired sessions and auth tokens. */
+export async function cleanupExpiredAuthRecords(nowMs: number = Date.now()): Promise<{ sessions: number; tokens: number }> {
+  await ensureSchema();
+  const nowIso = new Date(nowMs).toISOString();
+  const sessions = await getDb().sql.run('DELETE FROM auth_sessions WHERE expires_at <= ?', [nowIso]);
+  const tokens = await getDb().sql.run('DELETE FROM auth_tokens WHERE expires_at <= ?', [nowIso]);
+  return { sessions: sessions.changes, tokens: tokens.changes };
 }
 
 export async function authenticateUser(email: string, password: string): Promise<AuthUser | null> {

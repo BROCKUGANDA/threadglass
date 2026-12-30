@@ -339,6 +339,8 @@ export async function loadTenantCloudWorkspace(
     .filter((e) => typeof e.id === 'string' && typeof e.hash === 'string')
     .map((e) => {
       const created = cloudTimestampToIso(e.createdAt);
+      // Preserve server-stored canonical fields verbatim so the cloud hash
+      // chain verifies with evidenceChainPayload (no field rewrites).
       return {
         id: String(e.id).slice(0, 128),
         category: (['observation', 'pathspec_run', 'simulation', 'remediation', 'report'].includes(
@@ -347,14 +349,17 @@ export async function loadTenantCloudWorkspace(
           ? e.category
           : 'observation') as EvidenceRecord['category'],
         sourceSystem: String(e.sourceSystem ?? 'Cloud Workspace').slice(0, 120),
-        sourceObjectId: String(e.relatedEntityId ?? e.id).slice(0, 200),
-        snapshotId: 'cloud',
-        collectedAt: created,
-        observedAt: created,
-        normalizationVersion: 'cloud.v1',
+        sourceObjectId: String(e.sourceObjectId ?? e.relatedEntityId ?? e.id).slice(0, 200),
+        snapshotId: typeof e.snapshotId === 'string' ? e.snapshotId : 'cloud',
+        collectedAt: typeof e.collectedAt === 'string' ? e.collectedAt : created,
+        observedAt: typeof e.observedAt === 'string' ? e.observedAt : created,
+        normalizationVersion:
+          typeof e.normalizationVersion === 'string' ? e.normalizationVersion : 'cloud.v1',
         hash: String(e.hash).slice(0, 128),
         prevHash: String(e.prevHash ?? 'GENESIS').slice(0, 128),
-        redactionStatus: 'clean',
+        redactionStatus: (['clean', 'redacted', 'failed'].includes(String(e.redactionStatus))
+          ? e.redactionStatus
+          : 'clean') as EvidenceRecord['redactionStatus'],
         confidence: (['confirmed', 'inferred', 'simulated'].includes(String(e.confidence))
           ? e.confidence
           : 'confirmed') as EvidenceRecord['confidence'],
@@ -369,7 +374,6 @@ export async function loadTenantCloudWorkspace(
       const rawAction = String(a.action ?? 'event');
       const colonIdx = rawAction.indexOf(':');
       const rolePrefix = colonIdx > 0 ? rawAction.slice(0, colonIdx) : '';
-      const action = colonIdx > 0 ? rawAction.slice(colonIdx + 1) : rawAction;
       const validRoles = new Set([
         'owner',
         'ciso',
@@ -378,18 +382,28 @@ export async function loadTenantCloudWorkspace(
         'integration_admin',
         'auditor',
         'observer',
+        'observer',
       ]);
+      const storedRole = typeof a.role === 'string' && validRoles.has(a.role) ? a.role : null;
+      // Preserve canonical fields verbatim when the server provided them so
+      // auditChainPayload recomputation matches the server digest.
+      const action = storedRole ? rawAction : colonIdx > 0 ? rawAction.slice(colonIdx + 1) : rawAction;
+      const role = storedRole ?? (validRoles.has(rolePrefix) ? rolePrefix : 'integration_admin');
+      const created = cloudTimestampToIso(a.createdAt ?? a.timestamp);
       return {
         id: String(a.id).slice(0, 128),
-        actor: String(a.actorUid ?? 'Cloud Operator').slice(0, 160),
-        role: (validRoles.has(rolePrefix) ? rolePrefix : 'integration_admin') as AuditEvent['role'],
+        actor: String(a.actor ?? a.actorUid ?? 'Cloud Operator').slice(0, 160),
+        role: role as AuditEvent['role'],
         action: action.slice(0, 160),
         targetType: String(a.targetType ?? 'record').slice(0, 80),
         targetId: String(a.targetId ?? '').slice(0, 160),
-        timestamp: cloudTimestampToIso(a.createdAt),
+        timestamp: typeof a.timestamp === 'string' && a.timestamp ? a.timestamp : created,
         hash: String(a.hash).slice(0, 128),
         prevHash: String(a.prevHash ?? 'GENESIS').slice(0, 128),
-        details: `Cloud audit event (${action}).`,
+        details:
+          typeof a.details === 'string' && a.details
+            ? a.details.slice(0, 1000)
+            : `Cloud audit event (${action}).`,
       };
     });
 
@@ -466,4 +480,41 @@ export async function updateTenantPlanAsAdmin(
     method: 'POST',
     body: JSON.stringify({ plan }),
   });
+}
+
+// --- Member management ----------------------------------------------------
+
+export interface TenantMemberRecord {
+  uid: string;
+  role: TenantRole;
+  status: string;
+  displayName: string;
+  email: string | null;
+  createdAt: string | null;
+}
+
+export async function listTenantMembers(tenantId: string): Promise<{
+  members: TenantMemberRecord[];
+  callerUid: string;
+  callerRole: string;
+}> {
+  return apiRequest(`/api/v1/tenants/${encodeURIComponent(tenantId)}/members`);
+}
+
+export async function updateTenantMemberRole(
+  tenantId: string,
+  uid: string,
+  role: TenantRole,
+): Promise<void> {
+  await apiRequest(
+    `/api/v1/tenants/${encodeURIComponent(tenantId)}/members/${encodeURIComponent(uid)}`,
+    { method: 'PATCH', body: JSON.stringify({ role }) },
+  );
+}
+
+export async function removeTenantMember(tenantId: string, uid: string): Promise<void> {
+  await apiRequest(
+    `/api/v1/tenants/${encodeURIComponent(tenantId)}/members/${encodeURIComponent(uid)}`,
+    { method: 'DELETE' },
+  );
 }

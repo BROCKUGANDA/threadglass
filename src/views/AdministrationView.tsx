@@ -21,6 +21,7 @@ import { browserStorage, resetPersistedWorkspace } from '../engine/persistence';
 import { getPlanEntitlements } from '../engine/plans';
 import { TenantWorkspace } from '../engine/types';
 import { useFocusTrap } from '../components/FocusTrap';
+import { TeamMembersPanel } from '../components/TeamMembersPanel';
 import { isTypingTarget } from '../lib/dom';
 
 export const AdministrationView: React.FC = () => {
@@ -210,6 +211,8 @@ export const AdministrationView: React.FC = () => {
             )}
           </form>
         </div>
+
+        <TeamMembersPanel />
 
         {/* Auth & RBAC Operator Control */}
         <div className="rounded-xl border border-[#293638] bg-[#11191B] p-5 space-y-4">

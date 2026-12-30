@@ -34,6 +34,7 @@ import {
   useWorkspace,
 } from './context/WorkspaceContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { ensureInitialised, getCurrentUser } from './lib/authClient';
 import { LandingPage } from './components/LandingPage';
 import { ThreadglassLogo } from './components/ThreadglassLogo';
 import { AiAnalystPanel } from './components/AiAnalystPanel';
@@ -202,6 +203,8 @@ const WorkspaceShell: React.FC = () => {
     user,
     authLoading,
     hydratingTenant,
+    verificationRequired,
+    resendVerificationEmail,
     handleSignIn,
     setAnalystOpen,
     analystPrompt,
@@ -421,14 +424,18 @@ const WorkspaceShell: React.FC = () => {
   const redirectNotified = useRef<string | null>(null);
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    if (!pageAllowed && effectivePage !== activePage) {
+    let cancelled = false;
+    void ensureInitialised().finally(() => {
+      if (cancelled) return;
+      if (!pageAllowed && effectivePage !== activePage) {
       const pageLabel = NAV_ITEMS.find((n) => n.id === activePage)?.label ?? activePage;
       const homeLabel = NAV_ITEMS.find((n) => n.id === roleHome)?.label ?? roleHome;
       if (redirectNotified.current !== activePage) {
         redirectNotified.current = activePage;
         const cap = PAGE_CAPABILITY[activePage];
         const capLabel = cap ? CAPABILITY_META[cap]?.label ?? cap : '';
-        if (!user) {
+        const effectiveUser = user ?? getCurrentUser();
+        if (!effectiveUser) {
           showToast(
             'info',
             `Sign in to open “${pageLabel}”. Redirected to ${homeLabel} — your role may need the ${capLabel || 'right'} permission.`,
@@ -440,16 +447,38 @@ const WorkspaceShell: React.FC = () => {
           );
         }
       }
-      navigate(roleHome, { replace: true });
-      redirectNotified.current = null;
-    }
+        navigate(roleHome, { replace: true });
+        redirectNotified.current = null;
+      }
+    });
   }, [pageAllowed, effectivePage, activePage, roleHome, navigate, user, showToast]);
 
   if (!enteredWorkspace) {
     return (
-      <ErrorBoundary name="landing">
-        <LandingPage />
-      </ErrorBoundary>
+      <>
+        <ErrorBoundary name="landing">
+          <LandingPage />
+        </ErrorBoundary>
+        {toastMessage && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="fixed top-4 left-1/2 -translate-x-1/2 z-[70] mx-4 rounded-lg border border-[#293638] bg-[#182326] px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
+          >
+            <div className="flex items-center gap-2">
+              {toastMessage.type === 'error' ? (
+                <AlertTriangle className="w-4 h-4 text-[#F07167] shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 text-[#BCE4D3] shrink-0" />
+              )}
+              <span className="text-[#E9E7DF]">{toastMessage.text}</span>
+            </div>
+            <button type="button" onClick={dismissToast} className="text-[#A3B1AC] hover:text-[#E9E7DF]">
+              Dismiss
+            </button>
+          </div>
+        )}
+      </>
     );
   }
 
@@ -733,6 +762,21 @@ const WorkspaceShell: React.FC = () => {
                 className="hidden sm:inline-flex px-3 py-1.5 rounded-md border border-[#293638] bg-[#11191B] text-xs text-[#E9E7DF] hover:border-[#86C7CF] whitespace-nowrap"
               >
                 Sign in
+              </button>
+            )}
+
+            {user && verificationRequired && (
+              <button
+                type="button"
+                onClick={() => {
+                  void resendVerificationEmail().then((result) =>
+                    showToast(result.ok ? 'success' : 'error', result.message),
+                  );
+                }}
+                className="inline-flex px-3 py-1.5 rounded-md border border-[#E8BF73]/50 bg-[#E8BF73]/10 text-xs text-[#E8BF73] hover:bg-[#E8BF73]/20 whitespace-nowrap"
+                title="Your email address is not verified yet. Click to resend the verification email."
+              >
+                Verify email
               </button>
             )}
 

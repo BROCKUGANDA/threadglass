@@ -1055,16 +1055,53 @@ export async function fulfillPaystackTransaction(
       channel: transaction.channel,
     },
   });
-  await txRef.set(
-    {
-      status: 'success',
-      channel: transaction.channel,
-      gatewayResponse: transaction.gatewayResponse,
-      paidAt,
-      updatedAt: FieldValue.serverTimestamp(),
-    },
-    { merge: true },
-  );
+  // Atomic claim of the transaction: concurrent /billing/verify + webhook
+  // deliveries serialize on the row; only the winner proceeds to credit
+  // add-ons or write invoices, the loser reports alreadyProcessed.
+  const claim = await db.runTransaction(async (tx) => {
+    const fresh = await tx.get(txRef);
+    const current = fresh.exists ? (fresh.data() as unknown as BillingTransactionRecord) : null;
+    if (!current) return { won: false, alreadyProcessed: false };
+    if (current.status === 'success') return { won: false, alreadyProcessed: true };
+    await tx.set(
+      txRef,
+      {
+        status: 'success',
+        channel: transaction.channel,
+        gatewayResponse: transaction.gatewayResponse,
+        paidAt,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+    if (expected.kind === 'addon') {
+      const addonMeta = expected as unknown as { addon?: string; quantity?: number };
+      const addonQuantity = typeof addonMeta.quantity === 'number' && addonMeta.quantity > 0 ? addonMeta.quantity : 0;
+      const addonField =
+        addonMeta.addon === 'seats'
+          ? 'seatsAddon'
+          : addonMeta.addon === 'identities'
+            ? 'identitiesAddon'
+            : addonMeta.addon === 'workspaces'
+              ? 'workspacesAddon'
+              : null;
+      if (addonField && addonQuantity > 0) {
+        const units = addonQuantity * (addonMeta.addon === 'identities' ? 1000 : 1);
+        await tx.set(
+          db.collection('tenants').doc(tenantId),
+          { [addonField]: FieldValue.increment(units) },
+          { merge: true },
+        );
+      }
+    }
+    return { won: true, alreadyProcessed: false };
+  });
+  if (!claim.won) {
+    if (claim.alreadyProcessed) {
+      return { activated: true, alreadyProcessed: true, tenantId, plan: expected.plan };
+    }
+    return { activated: false, alreadyProcessed: false, tenantId, reason: 'transaction_not_found' };
+  }
   if (transaction.customerCode) {
     await db.collection('billingCustomers').doc(transaction.customerCode).set(
       {
@@ -1078,23 +1115,8 @@ export async function fulfillPaystackTransaction(
   }
   if (expected.kind === 'addon') {
     const addonMeta = expected as unknown as { addon?: string; quantity?: number };
-    const addonQuantity = typeof addonMeta.quantity === 'number' && addonMeta.quantity > 0 ? addonMeta.quantity : 0;
-    if (addonQuantity > 0) {
-      const field =
-        addonMeta.addon === 'seats'
-          ? 'seatsAddon'
-          : addonMeta.addon === 'identities'
-            ? 'identitiesAddon'
-            : addonMeta.addon === 'workspaces'
-              ? 'workspacesAddon'
-              : null;
-      if (field) {
-        await db
-          .collection('tenants')
-          .doc(tenantId)
-          .set({ [field]: FieldValue.increment(addonQuantity) }, { merge: true });
-      }
-    }
+    // Add-on counters were already incremented atomically inside the claim
+    // transaction above, so this block only records the ledger event/email.
     await appendBillingEvent(db, {
       tenantId,
       type: 'payment.succeeded',
